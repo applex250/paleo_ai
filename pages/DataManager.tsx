@@ -20,7 +20,7 @@ const TYPE_ICON: Record<DataType, React.FC<any>> = {
   '地震数据': Waves,
   '切片数据': LayoutGrid,
 };
-// 单井数据后端会统一转成 .xlsx 存储
+// 单井数据：仅 XLS/XLSX 导入，后端统一存为 .xlsx
 const TO_XLSX: Record<DataType, boolean> = {
   '单井数据': true,
   '地震数据': false,
@@ -141,7 +141,7 @@ const DataManager: React.FC = () => {
       return;
     }
     let ok = 0;
-    let fail = 0;
+    const failures: string[] = [];
     for (const file of Array.from(list)) {
       try {
         const qs = new URLSearchParams({ filename: file.name });
@@ -150,24 +150,48 @@ const DataManager: React.FC = () => {
           method: 'POST',
           body: file, // 直接把文件字节作为请求体
         });
-        if (res.ok) ok++;
-        else fail++;
-      } catch {
-        fail++;
+        if (res.ok) {
+          ok++;
+        } else {
+          let reason = `HTTP ${res.status}`;
+          try {
+            const body = (await res.json()) as { error?: string };
+            if (body?.error && String(body.error).trim()) reason = String(body.error).trim();
+          } catch {
+            // 非 JSON 响应时保留 HTTP 状态
+          }
+          failures.push(`「${file.name}」：${reason}`);
+        }
+      } catch (err) {
+        const reason = err instanceof Error && err.message ? err.message : '网络或请求异常';
+        failures.push(`「${file.name}」：${reason}`);
       }
     }
     e.target.value = '';
     setPendingProject(null);
     await fetchFiles();
-    const conv = TO_XLSX[activeType] ? '（统一存储为 .xlsx；.xlsx 原样入库、.xml 自动转换）' : '';
+    const conv = isDanjing
+      ? '（仅 .xls/.xlsx；.xls 转换为 .xlsx，.xlsx 原样保留）'
+      : '';
     const projHint = isDanjing && project ? `（项目：${project}）` : '';
-    if (ok > 0) {
+    const failDetail = failures.length > 0 ? `失败：${failures.join('；')}` : '';
+    if (ok > 0 && failures.length === 0) {
       flash({
         type: 'success',
-        text: `已导入 ${ok} 个文件到「${activeType}」${projHint}${conv}${fail ? `，${fail} 个失败` : ''}`,
+        text: `已导入 ${ok} 个文件到「${activeType}」${projHint}${conv}`,
+      });
+    } else if (ok > 0) {
+      flash({
+        type: 'error',
+        text: `已导入 ${ok} 个文件到「${activeType}」${projHint}${conv}；${failDetail}`,
       });
     } else {
-      flash({ type: 'error', text: '导入失败，请确认文件为 .xml 或 .xlsx 后重试。' });
+      flash({
+        type: 'error',
+        text: isDanjing
+          ? `导入失败。单井仅支持 .xls / .xlsx。${failDetail || '请检查文件后重试。'}`
+          : `导入失败。${failDetail || '请检查文件后重试。'}`,
+      });
     }
   };
 
@@ -375,7 +399,7 @@ const DataManager: React.FC = () => {
         </div>
         {TO_XLSX[activeType] && (
           <span className="text-xs text-blue-600 bg-blue-50 border border-blue-100 px-2.5 py-1 rounded-full">
-            本类数据后端统一存储为 .xlsx | 导出为 .xlsx
+            单井仅支持 .xls / .xlsx 导入，统一存储为 .xlsx | 导出为 .xlsx
           </span>
         )}
       </div>
@@ -399,7 +423,7 @@ const DataManager: React.FC = () => {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".xml,.xlsx"
+              accept={activeType === '单井数据' ? '.xls,.xlsx' : undefined}
               multiple
               onChange={handleFileChange}
               className="hidden"
@@ -407,7 +431,11 @@ const DataManager: React.FC = () => {
             <button
               onClick={handleImportClick}
               className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm font-medium flex items-center gap-2 shadow-sm transition-colors"
-              title="支持 .xml 和 .xlsx 文件"
+              title={
+                activeType === '单井数据'
+                  ? '仅支持 .xls 和 .xlsx 文件'
+                  : '选择要导入的文件'
+              }
             >
               <UploadCloud size={16} />
               数据导入
@@ -487,7 +515,11 @@ const DataManager: React.FC = () => {
           <div className="p-12 text-center text-slate-400">
             <FileText size={40} className="mx-auto mb-3 text-slate-300" />
             <p>data01/{TYPE_KEY[activeType]}/ 文件夹暂无数据集</p>
-            <p className="text-xs mt-1">点击右上角「数据导入」上传本地 .xml / .xlsx 文件</p>
+            <p className="text-xs mt-1">
+              {activeType === '单井数据'
+                ? '点击右上角「数据导入」上传本地 .xls / .xlsx 文件（.xls 将转换为 .xlsx 存储，.xlsx 原样保留）'
+                : '点击右上角「数据导入」上传本地文件'}
+            </p>
           </div>
         )}
       </div>

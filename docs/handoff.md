@@ -25,14 +25,16 @@
 
 入口：`pages/Annotation.tsx` 的 `previewing` 分支 → `<WellLogViewer fileId name />`（全屏只读层，无锁/无心跳/不写后端）。
 
-- **全曲线解析**：读 `测井曲线` sheet 的**所有数值列**（除深度 + `井号/TVD/TVDSS/道名/道`）；`-9999/-999.25` → null。
+- **测井曲线白名单解析**（预览与编辑共用 `welllog/transform.ts`）：仅 `CAL/BS/GR/RXO/RT/AC/TNPL/DEN/PE/DT/ZDEN` 中、表头存在且至少有一个有效数值的列；**保持测井 sheet 表头顺序**；`-9999/-999.25` → null。
+- **离散曲线**：`离散曲线` sheet 中所有有效数值非保留列（排除井号/深度/TVD/TVDSS/道名/道）；与测井同名时**测井优先**（不论 workbook sheet 顺序）。
+- **DT 与 AC、RT 与 RXO 独立列名**，不做别名折叠；`MLR1C/MLR4C` 不会仅因历史别名进入测井集。
+- **非曲线轨道收敛**：仅解析 岩性（岩性道）· 组/段（地层单位道）· 微相/亚相/相（文本道）；`DEFAULT_TRACKS` 仅此六条；其它 sheet/道不渲染。
 - **右侧曲线选择面板**：勾选主曲线显隐；**横轴范围 `[min,max]` 行内双击编辑**（校验/红闪/Esc）。
 - **固定列宽 + 横向滚动**：track 永不被压缩（`effectiveWidth = max(naturalWidth, viewport)`，scale≥1）；**深度尺固定左侧**不随横向滚动。
 - **深度交互**：滚轮 = 上下平移；**Ctrl+滚轮 = 缩放**（以光标深度为锚）；拖拽平移；十字光标读深度。
 - **列头 ➕ 多曲线叠加**：每道可叠任意副曲线（无独占，同曲线可重复），**同道主+副共享主曲线量程**。
 - **列头×2（112px）+ 线型示意**（实/虚/点）。
 - **光标数值读出框**：跟随光标，线性插值显示各可见曲线在该深度的值。
-- **轨道集照搬 GeoViz `laolong1`/`build_qpainter_tracks`**：系/统/组（地层系统）·曲线·深度·岩性(纹样)·岩性描述·沉积相·体系域·层序；缺数据的道自动过滤不占位。
 
 ## 4. 模块结构（`welllog/`，自包含）
 
@@ -44,9 +46,10 @@ welllog/
 │                            #   matchDict/interpAtDepth(二分+线性插值)
 ├── config.ts                # CURVE_META/CURVE_ALIASES/DISPLAY_RANGES/LOG_CURVES/
 │                            #   getDisplayRange(子串查找+min/max)/TRACK_WIDTH/CURVE_FALLBACK_PALETTE/
-│                            #   THEME(含 trackHeaderH=112)/DEFAULT_TRACKS/PATTERN 映射表
-├── transform.ts             # SheetJS 矩阵→WellLogData；readCurves 枚举全部列+别名；readLithology/readFormation；
-│                            #   hasTrackData/resolveTrackItems
+│                            #   THEME(含 trackHeaderH=112)/DEFAULT_TRACKS(组/段/岩性/微相/亚相/相)/PATTERN 映射表
+├── transform.ts             # SheetJS 矩阵→WellLogData（预览/编辑共用）；测井白名单+离散数值列；
+│                            #   非曲线仅岩性/组/段/微相/亚相/相；hasTrackData/resolveTrackItems
+├── transform.selftest.ts    # transform 收敛自测（npx tsx welllog/transform.selftest.ts）
 ├── useWellLogData.ts        # hook：apiFetch→XLSX.read→transform；按 fileId 模块级缓存
 ├── patterns.ts              # import.meta.glob('?raw') 取 18 个 SVG→dataURL（<image> 注入，规避命名空间）
 ├── patterns/*.svg           # 18 个岩性纹样（复制自 geo-viz-engine）
@@ -95,13 +98,13 @@ GeoViz 是 **Python/PySide6 桌面应用**，其 web 渲染器（ECharts）**源
 
 1. **编辑抽屉仍是占位**：`pages/Annotation.tsx` 的 `editing` 分支主体是 `TODO: xlsx 解析表格组件`（预览已接 `WellLogViewer`，编辑未接）。→ 可把 `WellLogViewer` 复用成**可编辑版**（双向改曲线值 + 经编辑锁 `lock/save/finish/exit` 回写 `<id>.xlsx`）。这是最大的一块未完成。
 2. **跨类型曲线叠加的量纲冲突**：同道共享主曲线量程时，把 RT(对数,0.1–2000) 叠进 GR(0–150) 道会让 RT 贴边/出界。→ 可加「每曲线独立量程」或「按曲线自身量程分道」选项。
-3. **display_range 用原始 min/max**（与 GeoViz 一致），气体曲线 TG/C1… 带异常负下限（接近 -999 的脏值）。→ 可加「分位稳健量程（5–95%）」开关。
+3. **display_range 用原始 min/max**（与 GeoViz 一致）；未知曲线走数据 min/max。→ 可加「分位稳健量程（5–95%）」开关。
 4. **列头 chip 是 SVG 行式**（非 flex-wrap）：副曲线多时截断 `+N`，下拉里看全量。→ 想要更丰富布局可换 `foreignObject`（注意命名空间/裁剪）。
 5. **下拉锚点不跟随横向滚动**：`TrackHeaderDropdown` 打开时若横向滚动画布，位置不更新（v1 未处理，关后重开即可）。
 6. **CurveSelectionPanel 仍是「色块+名」**：列头已加线型示意，右侧面板未加（可统一）。
 7. **未做**：合并/拆分曲线道、track 拖拽排序（GeoViz 有）、SVG 矢量导出（`export_svg`）、多井同步对比（`SyncManager`/`ConnectionOverlay`）。
-8. **小优化**：`visibleCurves` 的 `name→CurveData` 用 `.find`（O(C²)，C≈21 无感；曲线上百换 `Map`）；`WellLogCanvas` 未 `React.memo`（mousemove 时其 memo'd 子组件已跳过，影响很小）。
-9. **无自动化测试**：仅 `tsc` + `vite build` + 一次性 smoke（读真实 xlsx 打印解析结果，已删）。可补 vitest 对 `geo.ts`/`transform.ts` 的单测。
+8. **小优化**：`visibleCurves` 的 `name→CurveData` 用 `.find`（O(C²)，曲线少时无感；曲线上百换 `Map`）；`WellLogCanvas` 未 `React.memo`（mousemove 时其 memo'd 子组件已跳过，影响很小）。
+9. **自测**：`npx tsx welllog/transform.selftest.ts`（曲线白名单/离散/非曲线收敛）、`intervalEdits.selftest.ts`、`faciesColors.selftest.ts`；构建用 `npm run build` + `npm run typecheck:server`。
 
 ## 7. 运行与验证
 
@@ -117,13 +120,25 @@ npm run typecheck:server # 后端 tsc
 - **端口占用**（常见坑）：`netstat -ano | grep -E ':3000|:5173' | grep LISTENING` → `taskkill //PID <pid> //F`。
 - 数据在 `data01/danjing/*.xlsx`（样本井 HZ19-1-1A，4 份相同副本）。
 
-## 8. 单井 xlsx 数据格式（9 sheet）
+## 8. 单井 Excel 数据格式（新导入约定）
 
-- `测井曲线`：`井号,深度,TVD,TVDSS,CAL,BS,GR,MLR1C,MLR4C,DT,CNCF,ZDEN,PE,TG,C1…CO2,孔隙度,渗透率,SUWI`；步长 0.125m；缺测 `-9999`。
-- `岩性道`：`顶深/底深/岩性`（自由中文，如「深灰色粉砂质泥岩」）。
-- `地层单位道`：`道名="组"` + `层号`(组名) + 顶/底深（**只有组级**，无系/统）。
-- 其余：`砂层组道/标准层道/取心数据道/文本道/坐标`（**GeoViz 轨道集没有，本期不渲染**）。
-- **曲线别名**（GeoViz 名 ↔ 我们的列）：`AC↔DT`、`GR↔GR`、`RT↔MLR4C`、`RXO↔MLR1C`。
+**导入 UI / 后端**：仅接受 **`.xls` / `.xlsx`**（不再支持 XML 导入）；一井一文件；校验失败返回具体原因，前端按文件名展示。
+
+**必需 sheet**（名可带井号后缀，如 `测井曲线-HZ19`）：
+
+| 分类 | 基名 | 用途 |
+|---|---|---|
+| measuredCurves | 测井曲线 | 测井白名单曲线 |
+| lithology | 岩性道 | 岩性区间 |
+| formation | 地层单位道 | 组 / 段（按道名） |
+| text | 文本道 | 微相 / 亚相 / 相（按道名） |
+
+**可选 sheet**：`离散曲线` — 全部有效数值非保留列。
+
+- **测井展示白名单**：`CAL, BS, GR, RXO, RT, AC, TNPL, DEN, PE, DT, ZDEN`（表头交集 + 至少一有效数值；保表头序）。
+- **DT/AC、RT/RXO** 为独立曲线名；视觉量程可共享语义键，但 **name 不改写**。
+- **非曲线仅六轨**：组、段、岩性、微相、亚相、相；砂层组/体系域/层序/岩性描述等不解析、不渲染。
+- 格式常量与校验逻辑：`shared/wellWorkbookSchema.ts`（前后端共用）；服务端校验：`server/convertCore.ts`。
 
 ## 9. 给 Codex 的切入建议
 

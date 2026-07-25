@@ -22,21 +22,6 @@ export const formatBytes = (bytes: number): string => {
 export const sanitize = (s: string): string =>
   s.replace(/[\\/:*?"<>|]/g, '_').trim() || 'untitled';
 
-// 解析我们导出格式的 XML（<dataset><field>value</field>...</dataset>）为行
-export const parseDatasetXml = (xml: string): Record<string, string>[] => {
-  const rows: Record<string, string>[] = [];
-  const blockRe = /<dataset>([\s\S]*?)<\/dataset>/g;
-  let m: RegExpExecArray | null;
-  while ((m = blockRe.exec(xml))) {
-    const row: Record<string, string> = {};
-    const tagRe = /<(\w+)>([^<]*)<\/\1>/g;
-    let t: RegExpExecArray | null;
-    while ((t = tagRe.exec(m[1]))) row[t[1]] = t[2].trim();
-    if (Object.keys(row).length) rows.push(row);
-  }
-  return rows;
-};
-
 // 文件夹扫描（用于 dizhen / qiepian，无数据库）
 export const listFiles = (key: FolderKey): FileMeta[] => {
   const dir = path.join(DATA_DIR, key);

@@ -1,6 +1,6 @@
 // SheetJS 解析出的"表名 → 二维数组(首行表头)" → WellLogData。
 // 输入：XLSX.utils.sheet_to_json(sheet, {header:1, raw:true, defval:null}) 的聚合。
-// 对齐 GeoViz load_well_log_converted：多测井/离散曲线 sheet + 区间道按道名分类。
+// 预览/编辑共用：测井白名单 + 离散有效数值列；非曲线仅岩性/组/段/微相/亚相/相。
 
 import {
   CURVE_FALLBACK_PALETTE,
@@ -18,6 +18,12 @@ import type {
   WellIntervals,
   WellLogData,
 } from './types';
+import {
+  MEASURED_CURVE_ALLOWLIST_SET,
+  classifySheetNames,
+  isReservedCurveColumn,
+  type SheetCategory,
+} from '../shared/wellWorkbookSchema';
 
 type Matrix = unknown[][];
 
@@ -54,18 +60,6 @@ function indexOf(header: string[], names: string[]): number {
   return -1;
 }
 
-/** 按表名取二维数组（精确优先，其次包含匹配）；缺失返回 []。 */
-function matrixOf(sheets: Record<string, Matrix>, names: string[]): Matrix {
-  for (const n of names) if (sheets[n]) return sheets[n];
-  for (const k of Object.keys(sheets)) {
-    if (names.some((n) => k.includes(n))) return sheets[k];
-  }
-  return [];
-}
-
-/** 非曲线列：精确名命中则跳过（对齐 GeoViz loaders.py:336）。 */
-const SKIP_COLUMNS = new Set(['井号', 'TVD', 'TVDSS', '道名', '道']);
-
 /** 深度列：精确"深度"优先，其次含"深度"/"depth"。 */
 function findDepthIdx(header: string[]): number {
   const exact = header.indexOf('深度');
@@ -76,18 +70,28 @@ function findDepthIdx(header: string[]): number {
   return -1;
 }
 
-/** sheet 名是否为测井/离散曲线表。 */
-function isCurveSheetName(name: string): boolean {
-  return name.includes('测井曲线') || name.includes('离散曲线');
+/** 按分类取 workbook 中第一个匹配 sheet（名可带井号后缀）。 */
+function sheetByCategory(
+  sheets: Record<string, Matrix>,
+  category: SheetCategory,
+): { sheetName: string; matrix: Matrix } | null {
+  const names = Object.keys(sheets).filter((n) => !isInternalSheetName(n));
+  const { byCategory } = classifySheetNames(names);
+  const list = byCategory[category];
+  if (!list || list.length === 0) return null;
+  const sheetName = list[0]!;
+  return { sheetName, matrix: sheets[sheetName] ?? [] };
 }
 
 /**
- * 单 sheet 测井/离散曲线：枚举所有列（除深度列 + 精确名 井号/TVD/TVDSS/道名/道）。
+ * 单 sheet 曲线列：columnFilter 控制候选；跳过保留列与全缺测列。
  * CurveData.name = xlsx 原列名（绝不 DT→AC / MLR4C→RT / MLR1C→RXO）；
- * 色/线型/量程按语义键（DT→AC、MLR4C→RT、MLR1C→RXO）或 CURVE_META/DISPLAY_RANGES 命中。
- * 全缺测列跳过。深度按本 sheet 独立读取。
+ * 色/线型/量程按语义键或 CURVE_META/DISPLAY_RANGES 命中。
  */
-function readCurvesFromSheet(matrix: Matrix): CurveData[] {
+function readCurvesFromSheet(
+  matrix: Matrix,
+  columnFilter: (colName: string) => boolean,
+): CurveData[] {
   if (matrix.length === 0) return [];
   const header = headerOf(matrix);
   const depthIdx = findDepthIdx(header);
@@ -108,7 +112,9 @@ function readCurvesFromSheet(matrix: Matrix): CurveData[] {
   for (let col = 0; col < header.length; col++) {
     if (col === depthIdx) continue;
     const colName = header[col];
-    if (!colName || SKIP_COLUMNS.has(colName)) continue;
+    if (!colName) continue;
+    if (isReservedCurveColumn(colName)) continue;
+    if (!columnFilter(colName)) continue;
     const values: (number | null)[] = depths.map((_, i) => parseNum(matrix[rows[i]]?.[col]));
     if (!values.some((v) => v != null)) continue; // 全缺测列跳过
 
@@ -127,28 +133,35 @@ function readCurvesFromSheet(matrix: Matrix): CurveData[] {
 }
 
 /**
- * 循环全部含「测井曲线」或「离散曲线」的 sheet，各自独立 depth；
- * 跨表同名曲线 first-wins（先出现的 sheet 保留）。
+ * 测井优先、再离散；同名 first-wins（测井先处理，故测井覆盖离散，与 sheet 键序无关）。
+ * 测井：白名单 ∩ 表头 ∩ 至少一有效数值，保测井 sheet 表头顺序。
+ * 离散：全部有效数值非保留列；MLR1C/MLR4C 不因别名进入测井集。
  */
 function readAllCurves(sheets: Record<string, Matrix>): CurveData[] {
   const seen = new Set<string>();
   const out: CurveData[] = [];
-  for (const sn of Object.keys(sheets)) {
-    if (!isCurveSheetName(sn)) continue;
-    for (const c of readCurvesFromSheet(sheets[sn] ?? [])) {
+  const pushUnique = (curves: CurveData[]): void => {
+    for (const c of curves) {
       if (seen.has(c.name)) continue;
       seen.add(c.name);
       out.push(c);
     }
+  };
+
+  const measured = sheetByCategory(sheets, 'measuredCurves');
+  if (measured) {
+    pushUnique(
+      readCurvesFromSheet(measured.matrix, (name) => MEASURED_CURVE_ALLOWLIST_SET.has(name)),
+    );
   }
-  // 兼容：若 sheet 名未命中，回退单表「测井曲线」
-  if (out.length === 0) {
-    for (const c of readCurvesFromSheet(matrixOf(sheets, ['测井曲线']))) {
-      if (seen.has(c.name)) continue;
-      seen.add(c.name);
-      out.push(c);
-    }
+
+  const discrete = sheetByCategory(sheets, 'discreteCurves');
+  if (discrete) {
+    pushUnique(
+      readCurvesFromSheet(discrete.matrix, (name) => !isReservedCurveColumn(name)),
+    );
   }
+
   return out;
 }
 
@@ -275,269 +288,79 @@ function readChildSheetGrouped(
   return out;
 }
 
-/** 简单区间表（无道名分组）：顶/底 + 名称。 */
-function readSimpleIntervals(matrix: Matrix, sheetName?: string): IntervalItem[] {
-  const grouped = readChildSheetGrouped(matrix, '_', sheetName);
-  const all: IntervalItem[] = [];
-  for (const items of Object.values(grouped)) all.push(...items);
-  return all;
-}
-
 /**
- * 层序块格式（老龙1 / 层序 sheet）：以「井号」表头行分段，
- * block1 → systemsTract，block2 → sequence。
- * 行布局：井号, 名称, 顶深, 底深, …, 层序名(可选 col5)。
+ * 非曲线仅三类 sheet（分类名可带井号后缀）：
+ * - 岩性道 → 岩性
+ * - 地层单位道 → 组 / 段
+ * - 文本道 → 微相 / 亚相 / 相
+ * 其余 sheet（砂层组、体系域、层序、岩性描述…）不解析。
+ * 保留 rehydrateCreateSources 所需的 source 字段语义。
  */
-function readSequenceBlocks(matrix: Matrix): { systemsTract: IntervalItem[]; sequence: IntervalItem[] } {
-  const systemsTract: IntervalItem[] = [];
-  const sequence: IntervalItem[] = [];
-  if (matrix.length === 0) return { systemsTract, sequence };
-
-  let block = 0;
-  for (let r = 0; r < matrix.length; r++) {
-    const row = matrix[r] ?? [];
-    if (row.length < 4) continue;
-    if (String(row[0] ?? '').trim() === '井号') {
-      block += 1;
-      continue;
-    }
-    if (block < 1) continue;
-    const top = parseNum(row[2]);
-    const bottom = parseNum(row[3]);
-    if (top == null || bottom == null) continue;
-    // 优先 col5 层序名，否则 col1 名称
-    const nm = row[5] != null && String(row[5]).trim() !== '' ? row[5] : row[1];
-    if (nm == null || nm === '') continue;
-    const item: IntervalItem = { top, bottom, name: String(nm).trim() };
-    if (block === 1) systemsTract.push(item);
-    else if (block === 2) sequence.push(item);
-  }
-  return { systemsTract, sequence };
-}
-
-/** 是否像层序块格式（表头行含「井号」且重复出现或首行即井号布局）。 */
-function looksLikeSequenceBlock(matrix: Matrix): boolean {
-  if (matrix.length < 2) return false;
-  let headers = 0;
-  for (const row of matrix) {
-    if (String(row?.[0] ?? '').trim() === '井号') headers++;
-  }
-  return headers >= 1 && !headerOf(matrix).includes('道名');
-}
-
-/**
- * 把道名/sheet 名映射到区间桶。对齐 GeoViz loaders.py:460-490 + 任务要求的
- * 系/统/组/段、明确命名微相/亚相/相/沉积相、体系域/Systems Tract、层序、岩性描述。
- */
-function classifyTrackItems(
-  trackName: string,
-  sheetName: string,
-  items: IntervalItem[],
-  buckets: {
-    series: IntervalItem[];
-    system: IntervalItem[];
-    formation: IntervalItem[];
-    member: IntervalItem[];
-    lithology: IntervalItem[];
-    lithologyDesc: IntervalItem[];
-    systemsTract: IntervalItem[];
-    sequence: IntervalItem[];
-    phase: IntervalItem[];
-    subPhase: IntervalItem[];
-    microPhase: IntervalItem[];
-  },
-  opts?: { fromTextSheet?: boolean },
-): void {
-  if (items.length === 0) return;
-  const tn = trackName;
-  const sn = sheetName;
-
-  // 文本道：仅保留相/沉积相关
-  if (opts?.fromTextSheet) {
-    if (!tn.includes('相') && !tn.includes('沉积')) return;
-  }
-
-  if (tn.includes('岩性道') || tn === '岩性' || (sn.includes('岩性') && !sn.includes('描述') && !tn.includes('描述'))) {
-    // 岩性主数据走 data.lithology；此处 intervals.lithology 仅作补充
-    if (sn.includes('岩性道') || tn.includes('岩性')) {
-      buckets.lithology.push(...items);
-      return;
-    }
-  }
-  if (tn.includes('岩性描述') || sn.includes('岩性描述') || tn.includes('描述')) {
-    buckets.lithologyDesc.push(...items);
-    return;
-  }
-  if (tn.includes('微相') || sn === '微相' || sn.includes('微相')) {
-    buckets.microPhase.push(...items);
-    return;
-  }
-  if (tn.includes('亚相') || sn === '亚相' || sn.includes('亚相')) {
-    buckets.subPhase.push(...items);
-    return;
-  }
-  // 「沉积相」或精确「相」→ phase（避免误伤「相类型」列名场景；道名侧已是分类键）
-  if (
-    tn.includes('沉积相') ||
-    tn === '相' ||
-    sn === '相' ||
-    sn === '沉积相' ||
-    (sn.includes('沉积相') && !sn.includes('亚') && !sn.includes('微'))
-  ) {
-    buckets.phase.push(...items);
-    return;
-  }
-  if (tn.includes('相') && (tn.includes('沉积') || opts?.fromTextSheet)) {
-    // 文本道里仅「相」且未命中微/亚时
-    if (!tn.includes('微') && !tn.includes('亚')) {
-      buckets.phase.push(...items);
-      return;
-    }
-  }
-  if (
-    tn.includes('体系域') ||
-    sn.includes('体系域') ||
-    /systems\s*tract/i.test(tn) ||
-    /systems\s*tract/i.test(sn)
-  ) {
-    buckets.systemsTract.push(...items);
-    return;
-  }
-  // 仅当道名/sheet 名明确标识「层序」时归入 sequence；禁止 砂层组 自动映射
-  if (tn.includes('层序') || sn.includes('层序')) {
-    buckets.sequence.push(...items);
-    return;
-  }
-  if (tn === '段' || (tn.includes('段') && !tn.includes('组'))) {
-    buckets.member.push(...items);
-    return;
-  }
-  if (tn === '系' || sn === '系' || (tn.includes('系') && !tn.includes('体') && !tn.includes('统'))) {
-    // 避免「体系域」
-    if (!tn.includes('体系') && !sn.includes('体系')) {
-      buckets.system.push(...items);
-      return;
-    }
-  }
-  if (tn === '统' || sn === '统' || tn.includes('统')) {
-    buckets.series.push(...items);
-    return;
-  }
-  if (tn === '组' || sn.includes('地层单位') || (tn.includes('组') && !tn.includes('砂层'))) {
-    buckets.formation.push(...items);
-    return;
-  }
-  // 未明确映射到本井剖面轨道的辅助道（砂层组、标准层、取心等）不参与预览，
-  // 不能兜底污染“岩性描述”道。
-}
-
-/** 聚合全部区间类 sheet。 */
 function readAllIntervals(sheets: Record<string, Matrix>): {
   intervals: WellIntervals;
   lithology: LithologyInterval[];
 } {
-  const buckets = {
-    series: [] as IntervalItem[],
-    system: [] as IntervalItem[],
-    formation: [] as IntervalItem[],
-    member: [] as IntervalItem[],
-    lithology: [] as IntervalItem[],
-    lithologyDesc: [] as IntervalItem[],
-    systemsTract: [] as IntervalItem[],
-    sequence: [] as IntervalItem[],
-    phase: [] as IntervalItem[],
-    subPhase: [] as IntervalItem[],
-    microPhase: [] as IntervalItem[],
-  };
-
   let lithology: LithologyInterval[] = [];
+  const formation: IntervalItem[] = [];
+  const member: IntervalItem[] = [];
+  const phase: IntervalItem[] = [];
+  const subPhase: IntervalItem[] = [];
+  const microPhase: IntervalItem[] = [];
 
-  for (const sn of Object.keys(sheets)) {
-    if (isInternalSheetName(sn)) continue;
-    if (isCurveSheetName(sn) || sn.includes('坐标')) continue;
-    // 本期仅渲染已明确支持的 GeoViz 轨道；辅助数据不应落入岩性描述兜底。
-    if (['砂层', '标准层', '取心', '符号', '井身轨迹'].some((marker) => sn.includes(marker))) continue;
-    const matrix = sheets[sn] ?? [];
-    if (matrix.length === 0) continue;
+  const lit = sheetByCategory(sheets, 'lithology');
+  if (lit) {
+    lithology = readLithology(lit.matrix, lit.sheetName);
+  }
 
-    // 岩性道优先专读（LithologyInterval）
-    if (sn.includes('岩性道') || sn === '岩性剖面') {
-      const lit = readLithology(matrix, sn);
-      if (lit.length > 0) {
-        lithology = lithology.concat(lit);
-        continue;
-      }
-    }
-
-    // 层序块格式
-    if ((sn.includes('层序') || /systems\s*tract/i.test(sn)) && looksLikeSequenceBlock(matrix)) {
-      const blocks = readSequenceBlocks(matrix);
-      buckets.systemsTract.push(...blocks.systemsTract);
-      buckets.sequence.push(...blocks.sequence);
-      // 若块解析为空，再走通用路径
-      if (blocks.systemsTract.length + blocks.sequence.length > 0) continue;
-    }
-
-    // 明确命名的专用 sheet（无道名列时整表归一类）
-    const explicit: Array<[boolean, (items: IntervalItem[]) => void]> = [
-      [sn === '微相' || (sn.includes('微相') && !sn.includes('文本')), (items) => buckets.microPhase.push(...items)],
-      [sn === '亚相' || (sn.includes('亚相') && !sn.includes('文本')), (items) => buckets.subPhase.push(...items)],
-      [sn === '相' || sn === '沉积相', (items) => buckets.phase.push(...items)],
-      [sn.includes('体系域') || /systems\s*tract/i.test(sn), (items) => buckets.systemsTract.push(...items)],
-      [sn.includes('岩性描述'), (items) => buckets.lithologyDesc.push(...items)],
-    ];
-    let handled = false;
-    for (const [match, assign] of explicit) {
-      if (!match) continue;
-      const items = readSimpleIntervals(matrix, sn);
-      if (items.length > 0) assign(items);
-      handled = true;
-      break;
-    }
-    if (handled) continue;
-
-    // 地层系统专用 sheet（老龙1 无道名时）
-    if (sn.includes('地层系统')) {
-      // 若带道名则走分组；否则整表当 formation
-      const grouped = readChildSheetGrouped(matrix, '组', sn);
-      if (Object.keys(grouped).length > 0) {
-        for (const [tn, items] of Object.entries(grouped)) {
-          classifyTrackItems(tn, sn, items, buckets);
-        }
-      }
-      continue;
-    }
-
-    const fromText = sn.includes('文本');
-    const grouped = readChildSheetGrouped(matrix, sn, sn);
+  const form = sheetByCategory(sheets, 'formation');
+  if (form) {
+    const grouped = readChildSheetGrouped(form.matrix, '', form.sheetName);
     for (const [tn, items] of Object.entries(grouped)) {
-      classifyTrackItems(tn, sn, items, buckets, { fromTextSheet: fromText });
+      if (items.length === 0) continue;
+      if (tn === '组' || (tn.includes('组') && !tn.includes('砂层') && !tn.includes('段'))) {
+        formation.push(...items);
+      } else if (tn === '段' || (tn.includes('段') && !tn.includes('组'))) {
+        member.push(...items);
+      }
     }
   }
 
-  // 若岩性道未读到 LithologyInterval，但 intervals.lithology 有数据，则转换
-  if (lithology.length === 0 && buckets.lithology.length > 0) {
-    lithology = buckets.lithology.map((it) => ({
-      top: it.top,
-      bottom: it.bottom,
-      lithology: it.name,
-      source: it.source,
-    }));
+  const text = sheetByCategory(sheets, 'text');
+  if (text) {
+    const grouped = readChildSheetGrouped(text.matrix, '', text.sheetName);
+    for (const [tn, items] of Object.entries(grouped)) {
+      if (items.length === 0) continue;
+      if (tn.includes('微相')) {
+        microPhase.push(...items);
+        continue;
+      }
+      if (tn.includes('亚相')) {
+        subPhase.push(...items);
+        continue;
+      }
+      if (
+        tn === '相' ||
+        tn.includes('沉积相') ||
+        (tn.includes('相') && !tn.includes('微') && !tn.includes('亚') && !tn.includes('类型'))
+      ) {
+        phase.push(...items);
+      }
+    }
   }
 
   const intervals: WellIntervals = {
-    series: buckets.series,
-    system: buckets.system,
-    formation: buckets.formation,
-    member: buckets.member,
-    lithology: buckets.lithology,
-    lithologyDesc: buckets.lithologyDesc,
-    systemsTract: buckets.systemsTract,
-    sequence: buckets.sequence,
+    series: [],
+    system: [],
+    formation,
+    member,
+    lithology: [],
+    lithologyDesc: [],
+    systemsTract: [],
+    sequence: [],
     facies: {
-      phase: buckets.phase,
-      subPhase: buckets.subPhase,
-      microPhase: buckets.microPhase,
+      phase,
+      subPhase,
+      microPhase,
     },
   };
 

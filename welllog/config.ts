@@ -257,33 +257,17 @@ export function collectFaciesNames(data: {
 /** 地层系统分组道默认色。 */
 const STRATA_COLOR_MAPPING: PatternMapping = { patterns: {}, colors: { default: '#e5e7eb' } };
 
-/** 层序颜色。 */
-const SEQUENCE_COLOR_MAPPING: PatternMapping = {
-  patterns: {},
-  colors: { SQ1: '#bfdbfe', SQ2: '#fef9c3', default: '#e5e7eb' },
-};
-
 /**
- * 内容区非曲线道（不含 depth 与曲线道）—— 对齐 GeoViz build_qpainter_tracks 的顺序与宽度。
+ * 内容区非曲线道（不含 depth 与曲线道）。
+ * 收敛后仅：组、段、岩性、微相、亚相、相。
  * depth 由 WellLogCanvas 作固定左列常驻；曲线道由 WellLogViewer 按选择动态生成后拼到本数组前。
  * 数据缺失的道会被过滤；标记 alwaysVisible 的基础轨道例外，保留空白内容区。
  */
 export const DEFAULT_TRACKS: AnyTrackConfig[] = [
-  // 地层系统 — 系/统按数据展示；组/段始终保留
-  { type: 'interval', width: 50, label: '系', group: '地层系统', dataKey: 'system', rotateText: true, colorMapping: STRATA_COLOR_MAPPING },
-  { type: 'interval', width: 50, label: '统', group: '地层系统', dataKey: 'series', rotateText: true, colorMapping: STRATA_COLOR_MAPPING },
   { type: 'interval', width: TRACK_WIDTH.formation, label: '组', group: '地层系统', dataKey: 'formation', rotateText: true, colorMapping: STRATA_COLOR_MAPPING, alwaysVisible: true },
   { type: 'interval', width: TRACK_WIDTH.formation, label: '段', group: '地层系统', dataKey: 'member', rotateText: true, colorMapping: STRATA_COLOR_MAPPING, alwaysVisible: true },
-  // 岩性（纹样）
   { type: 'interval', width: TRACK_WIDTH.lithology, label: '岩性', dataKey: 'lithology', colorMapping: LITHOLOGY_MAPPING, alwaysVisible: true },
-  // 沉积相 — 微相/亚相/相始终保留；取色仅用 WellLogData.faciesColors（全局注册表），无 colorMapping
   { type: 'interval', width: 80, label: '微相', group: '沉积相', dataKey: 'facies', faciesLevel: 'microPhase', alwaysVisible: true },
   { type: 'interval', width: 80, label: '亚相', group: '沉积相', dataKey: 'facies', faciesLevel: 'subPhase', alwaysVisible: true },
   { type: 'interval', width: 80, label: '相', group: '沉积相', dataKey: 'facies', faciesLevel: 'phase', alwaysVisible: true },
-  // 体系域
-  { type: 'systems_tract', width: 60, label: '体系域' },
-  // 层序
-  { type: 'interval', width: 50, label: '层序', dataKey: 'sequence', rotateText: true, colorMapping: SEQUENCE_COLOR_MAPPING },
-  // 岩性描述
-  { type: 'text', width: 150, label: '岩性描述', dataKey: 'lithologyDesc' },
 ];

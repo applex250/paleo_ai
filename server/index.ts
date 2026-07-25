@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DATA_DIR, sanitize, listFiles } from './util';
 import { listDanjing, importDanjing, deleteDanjing, getDanjingFile, closeDb } from './db';
 import { runConvert } from './convert';
+import { isValidationFailure } from './convertCore';
 import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
 import { authRouter, requireAuth } from './auth';
@@ -71,9 +72,12 @@ app.post('/api/datasets/:key', async (req, res) => {
       // 单井：必须提供修剪后非空的 project
       const project = String((req.query.project as string | undefined) ?? '').trim();
       if (!project) return send(res, 400, { error: '项目名称不能为空' });
-      // 单井：xlsx 原样、xml → worker 转 xlsx → 入库 + 改名 <id>.xlsx
-      const alreadyXlsx = ext === 'xlsx';
-      const data: Buffer = alreadyXlsx ? buf : Buffer.from(await runConvert(Uint8Array.from(buf)));
+      // 单井：仅接受 xls/xlsx；校验失败 → 400；xls→xlsx 转换，xlsx 原样入库
+      if (ext !== 'xls' && ext !== 'xlsx') {
+        return send(res, 400, { error: '仅支持 .xls 或 .xlsx 文件' });
+      }
+      const result = await runConvert(Uint8Array.from(buf), ext);
+      const data = Buffer.from(result.bytes);
       const { id, storedFile } = await enqueue(() => importDanjing(data, friendlyName, project));
       return send(res, 200, {
         ok: true,
@@ -81,8 +85,9 @@ app.post('/api/datasets/:key', async (req, res) => {
         id,
         savedAs: storedFile,
         toXlsx: true,
-        converted: !alreadyXlsx,
+        converted: result.converted,
         project,
+        wellName: result.wellName,
       });
     }
     // 地震/切片：原样落盘（同样走队列串行写）
@@ -95,6 +100,10 @@ app.post('/api/datasets/:key', async (req, res) => {
     });
     return send(res, 200, { ok: true, key, savedAs: outName, toXlsx: false });
   } catch (e) {
+    if (isValidationFailure(e)) {
+      const msg = e instanceof Error && e.message ? e.message : '工作簿校验失败';
+      return send(res, 400, { error: msg });
+    }
     return send(res, 500, { error: String(e) });
   }
 });

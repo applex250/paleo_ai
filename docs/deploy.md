@@ -53,7 +53,7 @@ server {
 
 ## 四、硬件建议
 
-- **CPU**：2 核够用，推荐 4 核（应对突发计算，如多人同时导入大 XML）。
+- **CPU**：2 核够用，推荐 4 核（应对突发计算，如多人同时导入大 XLS/XLSX 单井工作簿）。
 - **内存**：4GB 足够（SQLite 极轻量，常驻 < 100MB）。
 - **磁盘**：**必须 SSD**。机械盘随机 IO 会让并发写入排队明显变长。
 - 这个量级（300–400 人，实际 RPS 通常 30–80）是 Express + SQLite 的甜点区，无需 MySQL/Redis。
@@ -83,4 +83,4 @@ PRAGMA temp_store=MEMORY;
 
 - **写入异步化**：当前写入经内存串行队列、接口同步等结果（前端零改动）。若将来要"提交成功、后台处理中"体验，把 `await enqueue(...)` 改成入队返回 taskId + 加任务状态查询接口即可，队列已就绪。
 - **持久化队列**：若并发写入远超 SQLite 单写者上限（>200 TPS），可引入 BullMQ + Redis 做持久化/重试队列（会引入 Redis 依赖）。
-- **CPU 密集任务**：XML→xlsx 已在 worker 线程；若新增更重计算（如大批量导出），同样丢 worker，避免阻塞主线程。
+- **单井导入**：仅 `.xls` / `.xlsx`（不再接受 XML）；`.xls`→`.xlsx` 转换与工作簿结构校验在 worker 线程（`server/convert*.ts` + `shared/wellWorkbookSchema.ts`）；校验失败返回 400 与具体原因。若新增更重计算（如大批量导出），同样丢 worker，避免阻塞主线程。
