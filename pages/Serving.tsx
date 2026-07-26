@@ -1,6 +1,7 @@
 
 import React, { useState } from 'react';
-import { Play, Code, Copy, Check, Server, Zap } from 'lucide-react';
+import { Play, Code, Server, Zap } from 'lucide-react';
+import { PageHeader, PrimaryButton, SurfaceCard } from '../components/ui/OilUI';
 
 const Serving: React.FC = () => {
   const [inputJson, setInputJson] = useState('{\n  "well_id": "HZ-26-1",\n  "depth_interval": [2450, 2460],\n  "curves": {\n    "GR": [45.2, 46.1, 48.3],\n    "RT": [12.5, 12.8, 13.0]\n  }\n}');
@@ -17,16 +18,14 @@ const Serving: React.FC = () => {
 
   return (
     <div className="space-y-6">
-       <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-800">推理服务</h1>
-          <p className="text-slate-500 mt-1">惠州凹陷惠西南 - 在线服务列表、API 调用测试。</p>
-        </div>
-      </div>
+      <PageHeader
+        title="推理服务"
+        subtitle="惠州凹陷惠西南 - 在线服务列表、API 调用测试。"
+      />
 
       {/* Service List */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-         <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100 flex flex-col justify-between">
+         <SurfaceCard bodyClassName="flex flex-col justify-between h-full">
             <div className="flex justify-between items-start">
                <div className="flex gap-4">
                   <div className="p-3 bg-emerald-100 text-emerald-600 rounded-lg">
@@ -49,9 +48,9 @@ const Serving: React.FC = () => {
                <span>Avg Latency: 45ms</span>
                <button className="text-blue-600 font-medium hover:underline">监控详情</button>
             </div>
-         </div>
-         
-         <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100 flex flex-col justify-between">
+         </SurfaceCard>
+
+         <SurfaceCard bodyClassName="flex flex-col justify-between h-full">
             <div className="flex justify-between items-start">
                <div className="flex gap-4">
                   <div className="p-3 bg-blue-100 text-blue-600 rounded-lg">
@@ -74,33 +73,29 @@ const Serving: React.FC = () => {
                <span>Avg Latency: 240ms</span>
                <button className="text-blue-600 font-medium hover:underline">监控详情</button>
             </div>
-         </div>
+         </SurfaceCard>
       </div>
 
       {/* Playground */}
-      <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
+      <SurfaceCard padded={false}>
          <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
             <h3 className="font-bold text-slate-700 flex items-center gap-2">
                <Code size={18} /> API 测试控制台
             </h3>
-            <div className="flex gap-2">
+            <div className="flex gap-2 items-center">
                <select className="bg-white border border-slate-300 text-sm rounded px-2 py-1">
                   <option>惠西南-单井相推理服务 (v1.0.0)</option>
                   <option>惠西南-地震相推理服务 (v1.0.0)</option>
                </select>
-               <button 
-                  onClick={handlePredict}
-                  disabled={loading}
-                  className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-1 rounded text-sm flex items-center gap-2 transition-colors disabled:opacity-50"
-                >
-                  {loading ? '请求中...' : <><Play size={14} /> 发送请求</>}
-               </button>
+               <PrimaryButton size="sm" onClick={handlePredict} disabled={loading} icon={Play}>
+                  {loading ? '请求中...' : '发送请求'}
+               </PrimaryButton>
             </div>
          </div>
          <div className="grid grid-cols-1 md:grid-cols-2 h-96 divide-y md:divide-y-0 md:divide-x divide-slate-200">
             <div className="flex flex-col">
                <div className="p-2 bg-slate-100 text-xs text-slate-500 font-medium uppercase tracking-wider">Request Body (JSON)</div>
-               <textarea 
+               <textarea
                   className="flex-1 w-full p-4 font-mono text-sm resize-none outline-none text-slate-700"
                   value={inputJson}
                   onChange={(e) => setInputJson(e.target.value)}
@@ -121,7 +116,7 @@ const Serving: React.FC = () => {
                </div>
             </div>
          </div>
-      </div>
+      </SurfaceCard>
     </div>
   );
 };

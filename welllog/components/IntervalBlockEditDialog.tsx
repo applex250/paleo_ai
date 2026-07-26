@@ -1,6 +1,7 @@
 // 已有岩性/沉积微相块的右键双击编辑弹窗：固定类型，支持直接删除。
 // 微相名称候选：名称为空按中心深度唯一亚相推荐；输入任意字符后全局搜索全部导入微相；岩性仍为井内已有名。
 import React, { useEffect, useMemo, useState } from 'react';
+import { PrimaryButton, SecondaryButton } from '../../components/ui/OilUI';
 import type { IntervalItem } from '../types';
 import type { IntervalKind } from '../intervalEdits';
 import { collectExistingNames, normalizeDepthRange, resolveCreateIntervals } from '../intervalEdits';
@@ -181,28 +182,23 @@ const IntervalBlockEditDialog: React.FC<Props> = ({
             : ''}
         </p>
         <div className="mt-5 flex items-center gap-2">
-          <button
-            type="button"
+          <PrimaryButton
+            tone="danger"
             onClick={onDelete}
-            className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-600 hover:bg-red-700"
           >
             删除
-          </button>
+          </PrimaryButton>
           <div className="ml-auto flex gap-2">
-            <button
-              type="button"
+            <SecondaryButton
               onClick={onCancel}
-              className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100"
             >
               取消
-            </button>
-            <button
-              type="button"
+            </SecondaryButton>
+            <PrimaryButton
               onClick={submit}
-              className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700"
             >
               确定
-            </button>
+            </PrimaryButton>
           </div>
         </div>
       </div>

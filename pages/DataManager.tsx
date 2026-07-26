@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { DataType, DatasetFile, STATUS_STYLE } from '../types';
 import { apiFetch } from '../services/http';
+import { PageHeader, PrimaryButton, SecondaryButton } from '../components/ui/OilUI';
 
 // 三类数据（互斥）→ 后端文件夹 key
 const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '切片数据'];
@@ -362,20 +363,18 @@ const DataManager: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* 标题 */}
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-800">数据与样本管理</h1>
-          <p className="text-slate-500 mt-1">
-            按数据类型管理已有数据集，数据来源于后端真实文件夹 data01/。
-          </p>
-        </div>
-        <button
-          onClick={fetchFiles}
-          className="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1"
-        >
-          <RefreshCw size={14} /> 刷新
-        </button>
-      </div>
+      <PageHeader
+        title="数据与样本管理"
+        subtitle="按数据类型管理已有数据集，数据来源于后端真实文件夹 data01/。"
+        actions={
+          <button
+            onClick={fetchFiles}
+            className="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1"
+          >
+            <RefreshCw size={14} /> 刷新
+          </button>
+        }
+      />
 
       {/* 互斥类型选择 */}
       <div className="flex items-center gap-3 flex-wrap">
@@ -428,18 +427,17 @@ const DataManager: React.FC = () => {
               onChange={handleFileChange}
               className="hidden"
             />
-            <button
+            <PrimaryButton
               onClick={handleImportClick}
-              className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm font-medium flex items-center gap-2 shadow-sm transition-colors"
+              icon={UploadCloud}
               title={
                 activeType === '单井数据'
                   ? '仅支持 .xls 和 .xlsx 文件'
                   : '选择要导入的文件'
               }
             >
-              <UploadCloud size={16} />
               数据导入
-            </button>
+            </PrimaryButton>
           </div>
         </div>
 
@@ -592,22 +590,16 @@ const DataManager: React.FC = () => {
             </div>
 
             <div className="mt-6 flex justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setProjectModalOpen(false)}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100"
-              >
+              <SecondaryButton onClick={() => setProjectModalOpen(false)}>
                 取消
-              </button>
-              <button
-                type="button"
+              </SecondaryButton>
+              <PrimaryButton
                 onClick={confirmProjectAndPickFiles}
                 disabled={!projectDraft.trim()}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
+                icon={UploadCloud}
               >
-                <UploadCloud size={14} />
                 确认并选择文件
-              </button>
+              </PrimaryButton>
             </div>
           </div>
         </div>
@@ -637,19 +629,12 @@ const DataManager: React.FC = () => {
               </div>
             </div>
             <div className="mt-6 flex justify-end gap-3">
-              <button
-                onClick={() => setDeleteTarget(null)}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100"
-              >
+              <SecondaryButton onClick={() => setDeleteTarget(null)}>
                 取消
-              </button>
-              <button
-                onClick={handleDelete}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-600 hover:bg-red-700 flex items-center gap-1.5"
-              >
-                <Trash2 size={14} />
+              </SecondaryButton>
+              <PrimaryButton tone="danger" onClick={handleDelete} icon={Trash2}>
                 确认删除
-              </button>
+              </PrimaryButton>
             </div>
           </div>
         </div>

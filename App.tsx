@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Layout from './components/Layout';
+import Home from './pages/Home';
 import Dashboard from './pages/Dashboard';
 import DataManager from './pages/DataManager';
 import Annotation from './pages/Annotation';
@@ -67,7 +68,8 @@ const App: React.FC = () => {
           path="/"
           element={user ? <Layout user={user} onLogout={handleLogout} /> : <Navigate to="/login" replace />}
         >
-          <Route index element={<Dashboard />} />
+          <Route index element={<Home />} />
+          <Route path="overview" element={<Dashboard />} />
           <Route path="data" element={<DataManager />} />
           <Route path="annotation" element={<Annotation />} />
           <Route path="training" element={<Training />} />

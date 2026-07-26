@@ -1,19 +1,18 @@
 
 import React from 'react';
-import { GitBranch, Globe, Archive, MoreHorizontal, Check, Tag } from 'lucide-react';
+import { GitBranch, Globe, Archive, MoreHorizontal, Tag } from 'lucide-react';
 import { mockModels } from '../services/mockApi';
+import { PageHeader, SurfaceCard } from '../components/ui/OilUI';
 
 const ModelRegistry: React.FC = () => {
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-800">模型注册与版本库</h1>
-          <p className="text-slate-500 mt-1">管理模型版本、生命周期状态以及部署发布。</p>
-        </div>
-      </div>
+      <PageHeader
+        title="模型注册与版本库"
+        subtitle="管理模型版本、生命周期状态以及部署发布。"
+      />
 
-      <div className="bg-white rounded-xl shadow-sm border border-slate-100">
+      <SurfaceCard padded={false}>
          <div className="grid grid-cols-1 divide-y divide-slate-100">
             {mockModels.map((model) => (
                <div key={model.id} className="p-6 flex items-center justify-between hover:bg-slate-50 transition-colors">
@@ -49,7 +48,7 @@ const ModelRegistry: React.FC = () => {
                            {model.status}
                         </span>
                      </div>
-                     
+
                      {model.deployed ? (
                         <div className="flex items-center gap-1 text-emerald-600 text-sm font-medium bg-emerald-50 px-3 py-1.5 rounded-lg">
                            <Globe size={16} /> 在线服务中
@@ -67,7 +66,7 @@ const ModelRegistry: React.FC = () => {
                </div>
             ))}
          </div>
-      </div>
+      </SurfaceCard>
     </div>
   );
 };

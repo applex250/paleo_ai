@@ -1,0 +1,113 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =========================================================================
+   油气智能作业平台 · 红 / 黄 / 黑 设计层
+   -------------------------------------------------------------------------
+   设计原则：
+   1) 颜色令牌集中在 :root 与 tailwind.config.cjs(oil.*)，保持单一事实来源。
+   2) 不做整调色板重映射 —— 浅蓝信息提示、状态徽章、图表色与测井工具语义色
+      保持原意；仅对历史页面「主操作 CTA」用到的 blue/indigo-600 类做有限覆盖。
+   3) 修正历史 CSS 中 `\\:` / `\\/` 双反斜杠转义（在 CSS 中匹配字面反斜杠、
+      永不命中，属死规则）→ 改为单反斜杠正确转义。
+   ========================================================================= */
+
+/* ── 设计令牌（与 tailwind.config.cjs 的 oil.* 对齐）────────────────── */
+:root {
+  --oil-paper: #f4f2ef;
+  --oil-surface: #ffffff;
+  --oil-border: #e7e2dc;
+  --oil-ink: #282828;
+  --oil-deep: #1f1f1f;
+  --oil-red: #f40404;
+  --oil-red-dark: #c90000;
+  --oil-red-soft: #fff0f0;
+  --oil-red-line: #f2b4b4;
+  --oil-gold: #ffb800;
+}
+
+/* ── 基础版面 ───────────────────────────────────────────────────────── */
+html { min-width: 1180px; background: var(--oil-paper); }
+body {
+  background: var(--oil-paper);
+  color: #292524;
+  font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+button, input, select, textarea { font: inherit; }
+
+/* ── 排版工具类 ─────────────────────────────────────────────────────── */
+.oil-page-title { font-size: 30px; font-weight: 800; letter-spacing: -.02em; color: var(--oil-ink); }
+.oil-page-subtitle { margin-top: 6px; color: #78716c; font-size: 14px; }
+.oil-section-title {
+  border-left: 4px solid var(--oil-red);
+  padding-left: 12px;
+  color: var(--oil-ink);
+  font-weight: 800;
+}
+
+/* ── 卡片表面 ───────────────────────────────────────────────────────── */
+.oil-surface {
+  background: var(--oil-surface);
+  border: 1px solid var(--oil-border);
+  border-radius: 2px;
+  box-shadow: 0 10px 28px rgba(40, 40, 40, .05);
+}
+
+/* ── 主操作按钮（红）组件类 ────────────────────────────────────────── */
+.oil-primary {
+  background: var(--oil-red);
+  color: #fff;
+  border-color: var(--oil-red);
+  box-shadow: 0 8px 18px rgba(244, 4, 4, .17);
+}
+.oil-primary:hover { background: var(--oil-red-dark); border-color: var(--oil-red-dark); }
+.oil-primary:focus-visible { outline: 2px solid var(--oil-gold); outline-offset: 2px; }
+.oil-primary:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ── 主操作 CTA 兼容覆盖（有限）──────────────────────────────────────
+   历史页面用 bg-blue-600 / bg-indigo-600 表达主操作按钮（DataManager 上传、
+   Annotation 开始标注、Training 新建任务、Serving 部署等）。这里仅把这些
+   「主操作强度」类收敛到品牌红，并修正历史无效转义（\\: → \:、\\/ → \/）。
+
+   故意【不】覆盖：bg-blue-50/100、text-blue-400/500、border-blue-100/200、
+   状态徽章 (STATUS_STYLE) 与 recharts 图表色 —— 保留其信息/状态语义，
+   下一阶段用 OilUI 的 PrimaryButton / StatusBadge 语义化替换。
+*/
+.bg-blue-600,
+.bg-indigo-600 { background-color: var(--oil-red) !important; }
+
+.hover\:bg-blue-700:hover,
+.hover\:bg-indigo-700:hover { background-color: var(--oil-red-dark) !important; }
+
+.shadow-indigo-200,
+.shadow-blue-900\/50 { --tw-shadow-color: rgba(244, 4, 4, .20) !important; }
+
+.focus\:border-blue-500:focus,
+.focus\:border-indigo-500:focus { border-color: var(--oil-red) !important; }
+
+/* ── 页面内细节（表头、分隔线、悬浮行 —— 非颜色重映射）────────────── */
+main > .space-y-6 > .flex:first-child h1 { color: var(--oil-ink); font-size: 30px; font-weight: 800; }
+main .bg-white.rounded-xl,
+main .bg-white.p-6,
+main .bg-white.p-5 {
+  border-color: var(--oil-border);
+  border-radius: 2px;
+  box-shadow: 0 8px 24px rgba(40, 40, 40, .045);
+}
+main table thead { background: #f5f3f0; color: #57534e; }
+main table tbody tr:hover { background: var(--oil-red-soft); }
+main .divide-slate-100 > :not([hidden]) ~ :not([hidden]) { border-color: var(--oil-border); }
+
+/* ── 标注工作台 shell ───────────────────────────────────────────────── */
+.annotation-shell { background: #f6f4f1; }
+.annotation-shell > header { background: var(--oil-deep); border-bottom-color: var(--oil-gold); color: #fff; }
+.annotation-shell > header h2,
+.annotation-shell > header button { color: #fff; }
+.annotation-shell > footer { border-top-color: #ded8d1; }
+
+/* ── 滚动条 ─────────────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: #edeae5; }
+::-webkit-scrollbar-thumb { background: #b8afa6; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #8d8175; }

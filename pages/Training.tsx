@@ -3,25 +3,25 @@ import React, { useState } from 'react';
 import { Play, Pause, Square, RefreshCcw, Plus, Terminal } from 'lucide-react';
 import { mockTrainingJobs } from '../services/mockApi';
 import { JobStatus } from '../types';
+import { PageHeader, PrimaryButton, SecondaryButton, SurfaceCard } from '../components/ui/OilUI';
 
 const Training: React.FC = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
 
   return (
     <div className="space-y-6">
-       <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-800">模型训练实验室</h1>
-          <p className="text-slate-500 mt-1">配置实验参数、管理 GPU 算力资源并追踪 Loss 曲线。</p>
-        </div>
-        <button onClick={() => setShowCreateModal(!showCreateModal)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition-colors shadow-lg shadow-indigo-200">
-          <Plus size={18} />
-          <span>新建实验任务</span>
-        </button>
-      </div>
+      <PageHeader
+        title="模型训练实验室"
+        subtitle="配置实验参数、管理 GPU 算力资源并追踪 Loss 曲线。"
+        actions={
+          <PrimaryButton onClick={() => setShowCreateModal(!showCreateModal)} icon={Plus}>
+            新建实验任务
+          </PrimaryButton>
+        }
+      />
 
       {showCreateModal && (
-        <div className="bg-white p-6 rounded-xl border border-indigo-100 shadow-xl mb-6 animate-fade-in-down">
+        <SurfaceCard className="mb-6 animate-fade-in-down">
            <div className="flex justify-between mb-4">
              <h3 className="font-bold text-lg text-slate-800">配置训练任务</h3>
              <button onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-600">✕</button>
@@ -57,16 +57,16 @@ const Training: React.FC = () => {
               </div>
            </div>
            <div className="mt-6 flex justify-end gap-3">
-              <button onClick={() => setShowCreateModal(false)} className="px-4 py-2 text-slate-600 hover:bg-slate-50 rounded-lg text-sm font-medium">取消</button>
-              <button className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium shadow-md">提交任务</button>
+              <SecondaryButton onClick={() => setShowCreateModal(false)}>取消</SecondaryButton>
+              <PrimaryButton>提交任务</PrimaryButton>
            </div>
-        </div>
+        </SurfaceCard>
       )}
 
       {/* Active Jobs Grid */}
       <div className="grid grid-cols-1 gap-4">
         {mockTrainingJobs.map((job) => (
-          <div key={job.id} className="bg-white p-5 rounded-xl shadow-sm border border-slate-100 flex items-center justify-between group hover:border-indigo-200 transition-all">
+          <div key={job.id} className="bg-white p-5 rounded-xl shadow-sm border border-slate-100 flex items-center justify-between group hover:border-oil-red-line transition-all">
              <div className="flex items-start gap-4">
                 <div className={`mt-1 w-10 h-10 rounded-lg flex items-center justify-center ${
                   job.status === JobStatus.RUNNING ? 'bg-indigo-100 text-indigo-600' : 

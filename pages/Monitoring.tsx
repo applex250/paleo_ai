@@ -1,9 +1,10 @@
 
 import React from 'react';
-import { 
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer 
+import {
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer
 } from 'recharts';
 import { Activity, AlertTriangle, CheckCircle } from 'lucide-react';
+import { PageHeader, SurfaceCard } from '../components/ui/OilUI';
 
 const timeSeriesData = Array.from({ length: 20 }, (_, i) => ({
   time: `${10 + Math.floor(i / 2)}:${(i % 2) * 30 || '00'}`,
@@ -15,12 +16,10 @@ const timeSeriesData = Array.from({ length: 20 }, (_, i) => ({
 const Monitoring: React.FC = () => {
   return (
     <div className="space-y-6">
-       <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-800">监控与日志</h1>
-          <p className="text-slate-500 mt-1">系统健康状态、服务指标实时监控与报警日志。</p>
-        </div>
-      </div>
+      <PageHeader
+        title="监控与日志"
+        subtitle="系统健康状态、服务指标实时监控与报警日志。"
+      />
 
       {/* Status Banner */}
       <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex items-center justify-between">
@@ -41,7 +40,7 @@ const Monitoring: React.FC = () => {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
          {/* QPS Chart */}
-         <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+         <SurfaceCard>
             <h3 className="font-bold text-slate-700 mb-4 flex items-center gap-2">
                <Activity size={18} className="text-blue-500" /> QPS (每秒请求数)
             </h3>
@@ -56,10 +55,10 @@ const Monitoring: React.FC = () => {
                   </LineChart>
                </ResponsiveContainer>
             </div>
-         </div>
+         </SurfaceCard>
 
          {/* Latency Chart */}
-         <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+         <SurfaceCard>
             <h3 className="font-bold text-slate-700 mb-4 flex items-center gap-2">
                <Activity size={18} className="text-orange-500" /> 平均延迟 (ms)
             </h3>
@@ -74,7 +73,7 @@ const Monitoring: React.FC = () => {
                   </LineChart>
                </ResponsiveContainer>
             </div>
-         </div>
+         </SurfaceCard>
       </div>
 
       {/* Logs */}

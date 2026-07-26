@@ -29,6 +29,7 @@ import { useAnnotationLock } from '../hooks/useAnnotationLock';
 import { DatasetFile, STATUS_LABEL, STATUS_STYLE } from '../types';
 import WellLogViewer from '../welllog/components/WellLogViewer';
 import WellLogEditor, { type WellLogEditorHandle } from '../welllog/components/WellLogEditor';
+import { PageHeader, PrimaryButton, SecondaryButton } from '../components/ui/OilUI';
 
 interface Msg {
   type: 'success' | 'error';
@@ -324,7 +325,7 @@ const Annotation: React.FC = () => {
   if (editing) {
     const busy = exiting || saving || finishing;
     return (
-      <div className="fixed inset-0 z-50 bg-slate-50 flex flex-col">
+      <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
         <div className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-4">
             <button
@@ -384,22 +385,20 @@ const Annotation: React.FC = () => {
             {saving ? ' · 保存中…' : ''}
           </p>
           <div className="flex items-center gap-3">
-            <button
+            <SecondaryButton
               onClick={handleSave}
               disabled={lock.readOnly || busy || pendingCount === 0}
-              className="px-5 py-2 rounded-lg text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 flex items-center gap-1.5"
             >
               {saving ? <Loader2 size={14} className="animate-spin" /> : null}
               保存
-            </button>
-            <button
+            </SecondaryButton>
+            <PrimaryButton
               onClick={handleFinish}
               disabled={lock.readOnly || busy}
-              className="px-5 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 flex items-center gap-1.5"
             >
               {finishing ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
               完成
-            </button>
+            </PrimaryButton>
           </div>
         </div>
 
@@ -425,31 +424,26 @@ const Annotation: React.FC = () => {
                 </div>
               </div>
               <div className="mt-6 flex flex-col sm:flex-row justify-end gap-2">
-                <button
-                  type="button"
+                <SecondaryButton
                   disabled={exiting}
                   onClick={() => setExitDialog(null)}
-                  className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
                 >
                   取消
-                </button>
-                <button
-                  type="button"
+                </SecondaryButton>
+                <SecondaryButton
                   disabled={exiting}
                   onClick={handleExitDiscard}
-                  className="px-4 py-2 rounded-lg text-sm font-medium text-red-700 bg-red-50 hover:bg-red-100 disabled:opacity-50"
+                  className="text-red-700 bg-red-50 border-red-200 hover:bg-red-100"
                 >
                   放弃修改
-                </button>
-                <button
-                  type="button"
+                </SecondaryButton>
+                <PrimaryButton
                   disabled={exiting}
                   onClick={handleExitSaveAndLeave}
-                  className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-1.5"
                 >
                   {exiting ? <Loader2 size={14} className="animate-spin" /> : null}
                   保存并退出
-                </button>
+                </PrimaryButton>
               </div>
             </div>
           </div>
@@ -461,7 +455,7 @@ const Annotation: React.FC = () => {
   // ---------- 预览抽屉（只读：无锁、无计时器、无活动检测、不调后端）----------
   if (previewing) {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-50 flex flex-col">
+      <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
         <div className="h-16 bg-white border-b border-slate-200 px-6 flex items-center">
           <div className="flex items-center gap-4">
             <button
@@ -497,20 +491,18 @@ const Annotation: React.FC = () => {
   // ---------- 列表 ----------
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-800">数据标注</h1>
-          <p className="text-slate-500 mt-1">
-            对单井数据进行编辑标注，支持四级状态流转与并发编辑锁。
-          </p>
-        </div>
-        <button
-          onClick={fetchFiles}
-          className="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1"
-        >
-          <RefreshCw size={14} /> 刷新
-        </button>
-      </div>
+      <PageHeader
+        title="数据标注"
+        subtitle="对单井数据进行编辑标注，支持四级状态流转与并发编辑锁。"
+        actions={
+          <button
+            onClick={fetchFiles}
+            className="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1"
+          >
+            <RefreshCw size={14} /> 刷新
+          </button>
+        }
+      />
 
       <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
         <div className="p-4 border-b border-slate-100">

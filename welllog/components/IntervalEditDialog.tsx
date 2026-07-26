@@ -2,6 +2,7 @@
 // 岩性与微相同规则：不同名占用块从选择中扣除，空白段各自创建；同名融合；完全占满拒绝。
 // 微相名称候选：名称为空按中心深度唯一亚相推荐；输入任意字符后全局搜索全部导入微相；岩性仍为井内已有名。
 import React, { useEffect, useMemo, useState } from 'react';
+import { PrimaryButton, SecondaryButton } from '../../components/ui/OilUI';
 import type { IntervalItem } from '../types';
 import type { IntervalKind } from '../intervalEdits';
 import {
@@ -164,27 +165,24 @@ const IntervalEditDialog: React.FC<Props> = ({
               请选择写入目标列：
             </p>
             <div className="mt-5 flex gap-2">
-              <button
-                type="button"
+              <PrimaryButton
                 onClick={() => pickKind('microPhase')}
-                className="flex-1 px-3 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700"
+                className="flex-1"
               >
                 沉积微相
-              </button>
-              <button
-                type="button"
+              </PrimaryButton>
+              <SecondaryButton
                 onClick={() => pickKind('lithology')}
-                className="flex-1 px-3 py-2 rounded-lg text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200"
+                className="flex-1"
               >
                 岩性
-              </button>
-              <button
-                type="button"
+              </SecondaryButton>
+              <SecondaryButton
                 onClick={onCancel}
-                className="px-3 py-2 rounded-lg text-sm font-medium text-slate-500 hover:bg-slate-50"
+                size="sm"
               >
                 取消
-              </button>
+              </SecondaryButton>
             </div>
           </>
         ) : (
@@ -246,30 +244,24 @@ const IntervalEditDialog: React.FC<Props> = ({
                 : ''}
             </p>
             <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
+              <SecondaryButton
                 onClick={onCancel}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100"
               >
                 取消
-              </button>
-              <button
-                type="button"
+              </SecondaryButton>
+              <SecondaryButton
                 onClick={() => {
                   setStep('kind');
                   setError('');
                 }}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100"
               >
                 上一步
-              </button>
-              <button
-                type="button"
+              </SecondaryButton>
+              <PrimaryButton
                 onClick={submitDetail}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-blue-600 hover:bg-blue-700"
               >
                 确认
-              </button>
+              </PrimaryButton>
             </div>
           </>
         )}
