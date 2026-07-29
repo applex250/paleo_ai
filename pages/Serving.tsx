@@ -1,121 +1,141 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Download, Loader2, Play, RefreshCw, Sparkles, Square } from 'lucide-react';
+import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, type BadgeTone } from '../components/ui/OilUI';
+import { apiFetch } from '../services/http';
+import {
+  cancelPredictionJob,
+  createPredictionJob,
+  fetchModels,
+  fetchPredictionJobs,
+  type PredictionJob,
+  type RegisteredModel,
+} from '../services/ml';
+import type { DatasetFile } from '../types';
 
-import React, { useState } from 'react';
-import { Play, Code, Server, Zap } from 'lucide-react';
-import { PageHeader, PrimaryButton, SurfaceCard } from '../components/ui/OilUI';
+const tone = (status: string): BadgeTone => {
+  if (status === 'completed') return 'success';
+  if (status === 'failed') return 'danger';
+  if (status === 'canceled' || status === 'canceling') return 'warning';
+  if (status === 'queued') return 'neutral';
+  return 'info';
+};
 
 const Serving: React.FC = () => {
-  const [inputJson, setInputJson] = useState('{\n  "well_id": "HZ-26-1",\n  "depth_interval": [2450, 2460],\n  "curves": {\n    "GR": [45.2, 46.1, 48.3],\n    "RT": [12.5, 12.8, 13.0]\n  }\n}');
-  const [outputJson, setOutputJson] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [models, setModels] = useState<RegisteredModel[]>([]);
+  const [datasets, setDatasets] = useState<DatasetFile[]>([]);
+  const [jobs, setJobs] = useState<PredictionJob[]>([]);
+  const [modelId, setModelId] = useState('');
+  const [datasetIds, setDatasetIds] = useState<number[]>([]);
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
-  const handlePredict = () => {
-    setLoading(true);
-    setTimeout(() => {
-        setOutputJson('{\n  "result": [\n    {\n      "depth": 2450.0,\n      "facies": "三角洲前缘滑塌浊积岩",\n      "lithology": "细砂岩",\n      "confidence": 0.94\n    }\n  ],\n  "model_version": "v1.0.0"\n}');
-        setLoading(false);
-    }, 800);
+  const load = useCallback(async () => {
+    const [nextModels, nextJobs, datasetResponse] = await Promise.all([
+      fetchModels(),
+      fetchPredictionJobs(),
+      apiFetch('/api/datasets?key=danjing').then((response) => response.json()),
+    ]);
+    setModels(nextModels);
+    setJobs(nextJobs);
+    setDatasets(Array.isArray(datasetResponse.files) ? datasetResponse.files : []);
+    setModelId((current) => current || nextModels[0]?.id || '');
+  }, []);
+
+  useEffect(() => {
+    load().catch((e) => setError(e instanceof Error ? e.message : '批量推理模块加载失败'));
+  }, [load]);
+  useEffect(() => {
+    if (!jobs.some((job) => !['completed', 'failed', 'canceled'].includes(job.status))) return;
+    const timer = window.setInterval(() => load().catch(() => undefined), 3_000);
+    return () => window.clearInterval(timer);
+  }, [jobs, load]);
+
+  const selectedModel = models.find((model) => model.id === modelId);
+  const selectedDatasets = useMemo(
+    () => datasets.filter((dataset) => dataset.id != null && datasetIds.includes(dataset.id)),
+    [datasetIds, datasets],
+  );
+
+  const create = async () => {
+    if (!modelId || datasetIds.length === 0) return;
+    setBusy(true);
+    setError('');
+    try {
+      await createPredictionJob({ name, modelVersionId: modelId, datasetIds });
+      setDatasetIds([]);
+      setName('');
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '创建推理任务失败');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="推理服务"
-        subtitle="惠州凹陷惠西南 - 在线服务列表、API 调用测试。"
+        title="单井批量推理"
+        subtitle="使用已注册模型对平台单井工作簿执行离线推理，生成 CSV 和带 AI 预测道的工作簿副本。"
+        actions={<SecondaryButton icon={RefreshCw} onClick={() => load()}>刷新</SecondaryButton>}
       />
+      {error && <div className="border-l-4 border-red-600 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
 
-      {/* Service List */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-         <SurfaceCard bodyClassName="flex flex-col justify-between h-full">
-            <div className="flex justify-between items-start">
-               <div className="flex gap-4">
-                  <div className="p-3 bg-emerald-100 text-emerald-600 rounded-lg">
-                     <Zap size={24} />
-                  </div>
-                  <div>
-                     <h3 className="font-bold text-slate-800 text-lg">惠西南-单井相推理服务</h3>
-                     <p className="text-sm text-slate-500 mt-1">Endpoint: /v1/predict/single-well-facies</p>
-                     <div className="flex gap-2 mt-2">
-                        <span className="px-2 py-1 bg-slate-100 text-slate-600 text-xs rounded font-mono">v1.0.0</span>
-                        <span className="px-2 py-1 bg-green-100 text-green-700 text-xs rounded flex items-center gap-1">
-                            <span className="w-1.5 h-1.5 bg-green-500 rounded-full"></span> 运行中
-                        </span>
-                     </div>
-                  </div>
-               </div>
+      <SurfaceCard title="创建批量推理任务" description="源工作簿只读；结果写入独立任务目录，不覆盖标注数据。">
+        <div className="grid grid-cols-1 lg:grid-cols-[0.8fr_1.2fr] gap-7">
+          <div className="space-y-4">
+            <label className="block"><span className="text-xs font-medium text-slate-500 block mb-1.5">任务名称</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：项目A-新井预测" className="w-full border border-oil-border rounded-sm px-3 py-2 text-sm" /></label>
+            <label className="block"><span className="text-xs font-medium text-slate-500 block mb-1.5">模型版本</span><select value={modelId} onChange={(e) => setModelId(e.target.value)} disabled={models.length === 0} aria-label="模型版本" className="w-full border border-oil-border rounded-sm px-3 py-2 text-sm bg-white">{models.length === 0 ? <option value="">暂无可用模型版本</option> : models.map((model) => <option value={model.id} key={model.id}>{model.name} · {model.version}</option>)}</select></label>
+            {selectedModel && (
+              <div className="border-l-4 border-oil-red bg-stone-50 px-4 py-3">
+                <p className="text-xs text-slate-400 uppercase tracking-widest">当前模型</p>
+                <p className="font-medium text-slate-800 mt-1">{selectedModel.modelName}</p>
+                <p className="text-xs text-oil-red mt-1">推理范围：{selectedModel.manifest?.trainingScope?.name || '历史全井'}</p>
+                <p className="text-xs text-slate-500 mt-1">Mean Accuracy {Number(selectedModel.metrics?.meanAccuracy ?? 0).toFixed(4)} · Macro F1 {Number(selectedModel.metrics?.meanMacroF1 ?? 0).toFixed(4)}</p>
+              </div>
+            )}
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-2"><span className="text-xs font-medium text-slate-500">待预测单井</span><span className="text-xs text-slate-400">已选 {selectedDatasets.length} 口</span></div>
+            <div className="border border-oil-border max-h-64 overflow-y-auto divide-y divide-slate-100">
+              {datasets.map((dataset) => dataset.id != null && (
+                <label key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 cursor-pointer">
+                  <input type="checkbox" checked={datasetIds.includes(dataset.id)} onChange={() => setDatasetIds((current) => current.includes(dataset.id!) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id!])} className="accent-[#c90000]" />
+                  <span className="flex-1 text-sm text-slate-700">{dataset.name}</span><span className="text-xs text-slate-400">{dataset.project || '未分组'} · {dataset.statusLabel}</span>
+                </label>
+              ))}
             </div>
-            <div className="mt-6 pt-4 border-t border-slate-50 flex justify-between items-center text-sm text-slate-500">
-               <span>QPS: 145</span>
-               <span>Avg Latency: 45ms</span>
-               <button className="text-blue-600 font-medium hover:underline">监控详情</button>
-            </div>
-         </SurfaceCard>
+            <div className="flex justify-end mt-4"><PrimaryButton icon={Play} disabled={busy || !modelId || datasetIds.length === 0} onClick={create}>{busy ? '创建中…' : '开始批量推理'}</PrimaryButton></div>
+          </div>
+        </div>
+      </SurfaceCard>
 
-         <SurfaceCard bodyClassName="flex flex-col justify-between h-full">
-            <div className="flex justify-between items-start">
-               <div className="flex gap-4">
-                  <div className="p-3 bg-blue-100 text-blue-600 rounded-lg">
-                     <Server size={24} />
-                  </div>
-                  <div>
-                     <h3 className="font-bold text-slate-800 text-lg">惠西南-地震相推理服务</h3>
-                     <p className="text-sm text-slate-500 mt-1">Endpoint: /v1/predict/seismic-facies-3d</p>
-                     <div className="flex gap-2 mt-2">
-                        <span className="px-2 py-1 bg-slate-100 text-slate-600 text-xs rounded font-mono">v1.0.0</span>
-                        <span className="px-2 py-1 bg-green-100 text-green-700 text-xs rounded flex items-center gap-1">
-                             <span className="w-1.5 h-1.5 bg-green-500 rounded-full"></span> 运行中
-                        </span>
-                     </div>
-                  </div>
-               </div>
-            </div>
-            <div className="mt-6 pt-4 border-t border-slate-50 flex justify-between items-center text-sm text-slate-500">
-               <span>QPS: 32</span>
-               <span>Avg Latency: 240ms</span>
-               <button className="text-blue-600 font-medium hover:underline">监控详情</button>
-            </div>
-         </SurfaceCard>
-      </div>
-
-      {/* Playground */}
-      <SurfaceCard padded={false}>
-         <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-            <h3 className="font-bold text-slate-700 flex items-center gap-2">
-               <Code size={18} /> API 测试控制台
-            </h3>
-            <div className="flex gap-2 items-center">
-               <select className="bg-white border border-slate-300 text-sm rounded px-2 py-1">
-                  <option>惠西南-单井相推理服务 (v1.0.0)</option>
-                  <option>惠西南-地震相推理服务 (v1.0.0)</option>
-               </select>
-               <PrimaryButton size="sm" onClick={handlePredict} disabled={loading} icon={Play}>
-                  {loading ? '请求中...' : '发送请求'}
-               </PrimaryButton>
-            </div>
-         </div>
-         <div className="grid grid-cols-1 md:grid-cols-2 h-96 divide-y md:divide-y-0 md:divide-x divide-slate-200">
-            <div className="flex flex-col">
-               <div className="p-2 bg-slate-100 text-xs text-slate-500 font-medium uppercase tracking-wider">Request Body (JSON)</div>
-               <textarea
-                  className="flex-1 w-full p-4 font-mono text-sm resize-none outline-none text-slate-700"
-                  value={inputJson}
-                  onChange={(e) => setInputJson(e.target.value)}
-                  spellCheck={false}
-               />
-            </div>
-            <div className="flex flex-col bg-slate-50">
-               <div className="p-2 bg-slate-100 text-xs text-slate-500 font-medium uppercase tracking-wider flex justify-between">
-                  <span>Response</span>
-                  {outputJson && <span className="text-green-600">200 OK</span>}
-               </div>
-               <div className="flex-1 w-full p-4 font-mono text-sm relative">
-                  {outputJson ? (
-                     <pre className="text-slate-800 whitespace-pre-wrap">{outputJson}</pre>
-                  ) : (
-                     <span className="text-slate-400 italic">等待请求结果...</span>
-                  )}
-               </div>
-            </div>
-         </div>
+      <SurfaceCard title="推理任务" description="预测结果保留深度、标签 ID、微相名称和置信度。" padded={false}>
+        {jobs.length === 0 ? (
+          <div className="p-14 text-center text-slate-400"><Sparkles className="mx-auto mb-3" />尚无批量推理任务。</div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {jobs.map((job) => (
+              <div key={job.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="flex gap-4 items-start min-w-0">
+                  <div className={`p-2.5 border ${job.status === 'completed' ? 'border-emerald-300 text-emerald-600' : 'border-oil-border text-slate-500'}`}>{job.status === 'completed' ? <CheckCircle2 size={20} /> : <Loader2 size={20} className={['queued', 'failed', 'canceled'].includes(job.status) ? '' : 'animate-spin'} />}</div>
+                  <div className="min-w-0"><div className="flex items-center gap-2"><h3 className="font-bold text-sm text-slate-800 truncate">{job.name}</h3><StatusBadge tone={tone(job.status)}>{job.statusLabel}</StatusBadge></div><p className="text-xs text-slate-500 mt-1.5">{job.latestMessage || job.stage} · {Math.round(job.progress)}%</p>{job.error && <p className="text-xs text-red-600 mt-1">{job.error}</p>}</div>
+                </div>
+                <div className="flex flex-wrap gap-2 lg:justify-end">
+                  {!['completed', 'failed', 'canceled'].includes(job.status) && <SecondaryButton size="sm" icon={Square} onClick={() => cancelPredictionJob(job.id).then(load)}>取消</SecondaryButton>}
+                  {job.status === 'completed' && <>
+                    <SecondaryButton size="sm" icon={Download} onClick={() => { window.location.href = `/api/prediction/jobs/${job.id}/download?file=csv`; }}>预测 CSV</SecondaryButton>
+                    {(job.result?.workbooks ?? []).map((file) => {
+                      const basename = file.split(/[\\/]/).pop() || 'prediction.xlsx';
+                      return <SecondaryButton key={file} size="sm" icon={Download} onClick={() => { window.location.href = `/api/prediction/jobs/${job.id}/download?file=${encodeURIComponent(basename)}`; }}>{basename}</SecondaryButton>;
+                    })}
+                  </>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </SurfaceCard>
     </div>
   );

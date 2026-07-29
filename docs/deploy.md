@@ -1,5 +1,7 @@
 # 部署指南（生产）
 
+> 单井 GPU 训练 Worker 的环境变量、systemd 与共享存储配置见 `docs/single-well-ml.md`。
+
 面向 300–400 人并发使用的内部部署。架构：**Nginx 托管前端静态资源 + 反代 /api 到 Express 后端 + 限流**。
 
 ## 一、构建
@@ -14,14 +16,14 @@ npm run build          # 产出 dist/（前端静态资源）
 
 ```bash
 # 推荐：PM2 守护（支持优雅重启）
-pm2 start "tsx server/index.ts" --name ai-ops-api
+NODE_ENV=production pm2 start "tsx server/index.ts" --name ai-ops-api
 pm2 save
 
 # 或裸跑
-npm start
+NODE_ENV=production npm start
 ```
 
-- 默认端口 3000，可用 `PORT=xxxx` 改。
+- 默认端口 2999，可用 `PORT=xxxx` 改。生产默认仅监听 `127.0.0.1`；容器部署如需监听其他地址，显式设置 `HOST` 并配合防火墙或安全组。
 - 生产**不要**设 `SERVE_STATIC`（静态交给 Nginx，职责清晰，能享受 Nginx 的 gzip/缓存）。
 
 ## 三、Nginx 配置（反代 + 限流）
@@ -41,9 +43,13 @@ server {
         try_files $uri $uri/ /index.html;   # 用 HashRouter 其实非必需，留作兜底
     }
 
+    # Python Worker 内部租约接口只允许主机内访问，不经公网反代。
+    location = /api/internal/ml { return 404; }
+    location ^~ /api/internal/ml/ { return 404; }
+
     location /api/ {
         limit_req zone=api burst=20 nodelay; # 限流：挡恶意刷接口
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:2999;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         client_max_body_size 200m;           # 与后端 express.raw limit 一致

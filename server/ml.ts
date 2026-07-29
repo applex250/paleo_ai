@@ -1,0 +1,1039 @@
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { db } from './db';
+import { DATA_DIR } from './util';
+import {
+  DEFAULT_ML_CONFIG,
+  ML_ROOT,
+  PREDICTION_ROOT,
+  SUPPORTED_ML_MODELS,
+  SUPPORTED_TRAIN_CURVES,
+  TRAINING_ROOT,
+  listFormationGroups,
+  normalizeMlConfig,
+  preflightTraining,
+  selectDatasetRows,
+  sha256File,
+  snapshotDatasets,
+  validatePredictionFormationScope,
+  type MlDatasetRow,
+  type MlPreflightResult,
+  type MlTrainConfig,
+} from './mlCore';
+
+const LEASE_MS = 45_000;
+const ACTIVE_TRAINING = [
+  'preprocessing',
+  'cross_validation',
+  'final_training',
+  'registering',
+  'canceling',
+];
+const ACTIVE_PREDICTION = ['preprocessing', 'predicting', 'canceling'];
+
+const now = (): string => new Date().toISOString();
+const leaseUntil = (): string => new Date(Date.now() + LEASE_MS).toISOString();
+const parseJson = <T>(value: string | null | undefined, fallback: T): T => {
+  if (!value) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+};
+const clampProgress = (value: unknown): number =>
+  Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Number(value) : 0));
+
+const stageStatus = (stage: string, kind: 'training' | 'prediction'): string => {
+  if (kind === 'prediction') {
+    if (stage === 'predicting') return 'predicting';
+    if (stage === 'completed') return 'completed';
+    return 'preprocessing';
+  }
+  if (stage === 'cross_validation') return 'cross_validation';
+  if (stage === 'final_training') return 'final_training';
+  if (stage === 'registering') return 'registering';
+  return 'preprocessing';
+};
+
+const statusLabel: Record<string, string> = {
+  queued: '排队中',
+  preprocessing: '预处理中',
+  cross_validation: '交叉验证中',
+  final_training: '全量重训中',
+  registering: '注册中',
+  predicting: '推理中',
+  completed: '已完成',
+  failed: '失败',
+  canceling: '取消中',
+  canceled: '已取消',
+};
+
+function insertEvent(jobId: string, kind: 'training' | 'prediction', event: unknown): void {
+  db.prepare(
+    'INSERT INTO ml_job_events (job_id, kind, event_json, created_at) VALUES (?, ?, ?, ?)',
+  ).run(jobId, kind, JSON.stringify(event), now());
+}
+
+function safeWorkspaceChild(workspace: string, candidate: string): string {
+  const root = path.resolve(workspace);
+  const resolved = path.resolve(candidate);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    throw new Error('Worker 返回了任务目录之外的文件路径');
+  }
+  return resolved;
+}
+
+function begin(): void {
+  db.exec('BEGIN IMMEDIATE');
+}
+function commit(): void {
+  db.exec('COMMIT');
+}
+function rollback(): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch {
+    // no active transaction
+  }
+}
+
+interface CreateTrainingInput {
+  name: string;
+  project: string;
+  config: MlTrainConfig;
+  labelMap: Record<string, number>;
+  createdBy: number;
+  datasets: Array<
+    MlDatasetRow & { wellName: string; snapshotFile: string; fileHash: string }
+  >;
+  retryOf?: string;
+  attempt?: number;
+}
+
+function persistTrainingJob(input: CreateTrainingInput, workspace: string, id: string): void {
+  const createdAt = now();
+  begin();
+  try {
+    db.prepare(
+      `INSERT INTO training_jobs
+       (id, name, project, config_json, label_map_json, status, stage, progress, latest_message,
+        created_by, created_at, updated_at, workspace, retry_of, attempt)
+       VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, '等待 GPU Worker', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.name,
+      input.project,
+      JSON.stringify(input.config),
+      JSON.stringify(input.labelMap),
+      input.createdBy,
+      createdAt,
+      createdAt,
+      workspace,
+      input.retryOf ?? null,
+      input.attempt ?? 1,
+    );
+    const insertDataset = db.prepare(
+      `INSERT INTO training_job_datasets
+       (job_id, dataset_id, well_name, project, file_hash, snapshot_file)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (const dataset of input.datasets) {
+      insertDataset.run(
+        id,
+        dataset.id,
+        dataset.wellName,
+        dataset.project,
+        dataset.fileHash,
+        dataset.snapshotFile,
+      );
+    }
+    insertEvent(id, 'training', {
+      stage: 'queued',
+      progress: 0,
+      message: '训练任务已创建，等待 GPU Worker',
+    });
+    commit();
+  } catch (error) {
+    rollback();
+    throw error;
+  }
+}
+
+function createTrainingJob(
+  name: string,
+  project: string,
+  datasetIds: number[],
+  rawConfig: unknown,
+  createdBy: number,
+): { id: string; preflight: MlPreflightResult } {
+  const preflight = preflightTraining(project, datasetIds, rawConfig);
+  if (!preflight.ok) return { id: '', preflight };
+  const rows = selectDatasetRows(datasetIds, { project, completedOnly: true });
+  const id = randomUUID();
+  const workspace = path.join(TRAINING_ROOT, id);
+  const datasets = snapshotDatasets(rows, path.join(workspace, 'input'));
+  const wellById = new Map(preflight.wells.map((well) => [well.datasetId, well.wellName]));
+  persistTrainingJob(
+    {
+      name: name.trim() || `单井微相训练-${new Date().toISOString().slice(0, 10)}`,
+      project,
+      config: preflight.config,
+      labelMap: Object.fromEntries(preflight.labelNames.map((label, index) => [label, index])),
+      createdBy,
+      datasets: datasets.map((dataset) => ({
+        ...dataset,
+        wellName: wellById.get(dataset.id) ?? dataset.wellName,
+      })),
+    },
+    workspace,
+    id,
+  );
+  return { id, preflight };
+}
+
+function publicTrainingJob(row: Record<string, unknown>): Record<string, unknown> {
+  const status = String(row.status ?? 'queued');
+  return {
+    ...row,
+    statusLabel: statusLabel[status] ?? status,
+    config: parseJson(String(row.configJson ?? '{}'), {}),
+    labelMap: parseJson(String(row.labelMapJson ?? '{}'), {}),
+    configJson: undefined,
+    labelMapJson: undefined,
+    cancelRequested: Boolean(row.cancelRequested),
+  };
+}
+
+function trainingJobRow(id: string): Record<string, unknown> | null {
+  const row = db
+    .prepare(
+      `SELECT id, name, project, config_json AS configJson, status, stage, progress,
+              latest_message AS latestMessage, created_by AS createdBy,
+              created_at AS createdAt, updated_at AS updatedAt, started_at AS startedAt,
+              finished_at AS finishedAt, cancel_requested AS cancelRequested,
+              attempt, retry_of AS retryOf, error, workspace,
+              label_map_json AS labelMapJson,
+              model_version_id AS modelVersionId
+       FROM training_jobs WHERE id = ?`,
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  return row ?? null;
+}
+
+function predictionJobRow(id: string): Record<string, unknown> | null {
+  const row = db
+    .prepare(
+      `SELECT id, name, model_version_id AS modelVersionId, status, stage, progress,
+              latest_message AS latestMessage, created_by AS createdBy,
+              created_at AS createdAt, updated_at AS updatedAt, started_at AS startedAt,
+              finished_at AS finishedAt, cancel_requested AS cancelRequested,
+              error, workspace, result_json AS resultJson
+       FROM prediction_jobs WHERE id = ?`,
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    ...row,
+    statusLabel: statusLabel[String(row.status)] ?? row.status,
+    cancelRequested: Boolean(row.cancelRequested),
+    result: parseJson(String(row.resultJson ?? ''), null),
+    resultJson: undefined,
+  };
+}
+
+function streamEvents(req: Request, res: Response, jobId: string): void {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  let lastId = Number(req.query.after ?? 0) || 0;
+  const send = (): void => {
+    const rows = db
+      .prepare(
+        `SELECT id, kind, event_json AS eventJson, created_at AS createdAt
+         FROM ml_job_events WHERE job_id = ? AND id > ? ORDER BY id ASC LIMIT 500`,
+      )
+      .all(jobId, lastId) as Array<{
+      id: number;
+      kind: string;
+      eventJson: string;
+      createdAt: string;
+    }>;
+    for (const row of rows) {
+      lastId = row.id;
+      res.write(`id: ${row.id}\n`);
+      res.write(`event: ml-event\n`);
+      res.write(
+        `data: ${JSON.stringify({ id: row.id, kind: row.kind, createdAt: row.createdAt, ...parseJson(row.eventJson, {}) })}\n\n`,
+      );
+    }
+  };
+  send();
+  const timer = setInterval(() => {
+    send();
+    res.write(': heartbeat\n\n');
+  }, 1_000);
+  req.on('close', () => clearInterval(timer));
+}
+
+export const trainingRouter = (): Router => {
+  const router = Router();
+  router.use(express.json({ limit: '2mb' }));
+
+  router.get('/options', (_req, res) =>
+    res.json({
+      models: SUPPORTED_ML_MODELS,
+      curves: SUPPORTED_TRAIN_CURVES,
+      defaults: DEFAULT_ML_CONFIG,
+    }),
+  );
+
+  router.get('/eligible', (req, res) => {
+    const project = String(req.query.project ?? '').trim();
+    const rows = db
+      .prepare(
+        `SELECT id, name, project, status, stored_file AS storedFile, created_at AS createdAt
+         FROM danjing_dataset
+         WHERE status = 3 AND (? = '' OR project = ?)
+         ORDER BY project, id DESC`,
+      )
+      .all(project, project);
+    return res.json({ datasets: rows });
+  });
+
+  router.post('/formation-groups', (req, res) => {
+    try {
+      const project = String(req.body?.project ?? '').trim();
+      const datasetIds = Array.isArray(req.body?.datasetIds)
+        ? req.body.datasetIds.map(Number)
+        : [];
+      const result = listFormationGroups(project, datasetIds);
+      return res.status(result.errors.length ? 400 : 200).json(result);
+    } catch (error) {
+      return res.status(400).json({ groups: [], errors: [String(error)] });
+    }
+  });
+
+  router.post('/preflight', (req, res) => {
+    try {
+      const project = String(req.body?.project ?? '').trim();
+      const datasetIds = Array.isArray(req.body?.datasetIds)
+        ? req.body.datasetIds.map(Number)
+        : [];
+      const result = preflightTraining(project, datasetIds, req.body?.config);
+      return res.status(result.ok ? 200 : 400).json(result);
+    } catch (error) {
+      return res.status(400).json({ ok: false, errors: [String(error)], warnings: [], wells: [] });
+    }
+  });
+
+  router.post('/jobs', (req, res) => {
+    try {
+      const project = String(req.body?.project ?? '').trim();
+      const datasetIds = Array.isArray(req.body?.datasetIds)
+        ? req.body.datasetIds.map(Number)
+        : [];
+      const created = createTrainingJob(
+        String(req.body?.name ?? ''),
+        project,
+        datasetIds,
+        req.body?.config,
+        req.user?.id as number,
+      );
+      if (!created.preflight.ok) return res.status(400).json(created.preflight);
+      return res.status(201).json({ ok: true, id: created.id, preflight: created.preflight });
+    } catch (error) {
+      return res.status(400).json({ ok: false, error: String(error) });
+    }
+  });
+
+  router.get('/jobs', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT j.id, j.name, j.project, j.config_json AS configJson, j.status, j.stage,
+                j.progress, j.latest_message AS latestMessage, j.created_at AS createdAt,
+                j.started_at AS startedAt, j.finished_at AS finishedAt, j.attempt,
+                j.retry_of AS retryOf, j.error, j.model_version_id AS modelVersionId,
+                COUNT(d.dataset_id) AS datasetCount
+         FROM training_jobs j
+         LEFT JOIN training_job_datasets d ON d.job_id = j.id
+         GROUP BY j.id ORDER BY j.created_at DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return res.json({ jobs: rows.map(publicTrainingJob) });
+  });
+
+  router.get('/jobs/:id/events', (req, res) => {
+    if (!trainingJobRow(req.params.id)) return res.status(404).json({ error: '任务不存在' });
+    streamEvents(req, res, req.params.id);
+  });
+
+  router.get('/jobs/:id', (req, res) => {
+    const row = trainingJobRow(req.params.id);
+    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const datasets = db
+      .prepare(
+        `SELECT dataset_id AS datasetId, well_name AS wellName, project, file_hash AS fileHash
+         FROM training_job_datasets WHERE job_id = ? ORDER BY dataset_id`,
+      )
+      .all(req.params.id);
+    const metrics = (
+      db
+        .prepare(
+          `SELECT id, scope, fold_index AS foldIndex, well_name AS wellName, epoch,
+                  metrics_json AS metricsJson, created_at AS createdAt
+           FROM training_metrics WHERE job_id = ? ORDER BY id`,
+        )
+        .all(req.params.id) as Array<Record<string, unknown>>
+    ).map((metric) => ({
+      ...metric,
+      metrics: parseJson(String(metric.metricsJson), {}),
+      metricsJson: undefined,
+    }));
+    return res.json({ job: publicTrainingJob(row), datasets, metrics });
+  });
+
+  router.post('/jobs/:id/cancel', (req, res) => {
+    const row = trainingJobRow(req.params.id);
+    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const status = String(row.status);
+    if (['completed', 'failed', 'canceled'].includes(status)) {
+      return res.status(409).json({ error: '当前状态不能取消' });
+    }
+    const updatedAt = now();
+    if (status === 'queued') {
+      db.prepare(
+        `UPDATE training_jobs SET status='canceled', stage='canceled', progress=0,
+          latest_message='排队任务已取消', cancel_requested=1, updated_at=?, finished_at=? WHERE id=?`,
+      ).run(updatedAt, updatedAt, req.params.id);
+    } else {
+      db.prepare(
+        `UPDATE training_jobs SET status='canceling', stage='canceling',
+          latest_message='正在等待 Worker 安全取消', cancel_requested=1, updated_at=? WHERE id=?`,
+      ).run(updatedAt, req.params.id);
+    }
+    insertEvent(req.params.id, 'training', {
+      stage: status === 'queued' ? 'canceled' : 'canceling',
+      message: status === 'queued' ? '排队任务已取消' : '已发送取消请求',
+    });
+    return res.json({ ok: true });
+  });
+
+  router.post('/jobs/:id/retry', (req, res) => {
+    const original = trainingJobRow(req.params.id);
+    if (!original) return res.status(404).json({ error: '任务不存在' });
+    if (!['failed', 'canceled'].includes(String(original.status))) {
+      return res.status(409).json({ error: '只有失败或已取消任务可以重试' });
+    }
+    const originalConfig = normalizeMlConfig(parseJson(String(original.configJson ?? '{}'), {}));
+    if (!originalConfig.formationGroup) {
+      return res.status(409).json({ error: '历史全井训练任务不能直接重试，请新建任务并选择地层组' });
+    }
+    const sourceDatasets = db
+      .prepare(
+        `SELECT dataset_id AS id, well_name AS wellName, project, file_hash AS fileHash,
+                snapshot_file AS snapshotFile
+         FROM training_job_datasets WHERE job_id = ? ORDER BY dataset_id`,
+      )
+      .all(req.params.id) as Array<{
+      id: number;
+      wellName: string;
+      project: string;
+      fileHash: string;
+      snapshotFile: string;
+    }>;
+    const id = randomUUID();
+    const workspace = path.join(TRAINING_ROOT, id);
+    const inputDir = path.join(workspace, 'input');
+    fs.mkdirSync(inputDir, { recursive: true });
+    const datasets = sourceDatasets.map((dataset) => {
+      const snapshotFile = path.join(inputDir, `${dataset.id}.xlsx`);
+      fs.copyFileSync(dataset.snapshotFile, snapshotFile);
+      if (sha256File(snapshotFile) !== dataset.fileHash) {
+        throw new Error(`重试快照哈希不一致：dataset ${dataset.id}`);
+      }
+      return {
+        id: dataset.id,
+        name: dataset.wellName,
+        project: dataset.project,
+        status: 3,
+        storedFile: path.basename(snapshotFile),
+        wellName: dataset.wellName,
+        fileHash: dataset.fileHash,
+        snapshotFile,
+      };
+    });
+    persistTrainingJob(
+      {
+        name: `${String(original.name)}（重试）`,
+        project: String(original.project),
+        config: originalConfig,
+        labelMap: parseJson(String(original.labelMapJson ?? '{}'), {}),
+        createdBy: req.user?.id as number,
+        datasets,
+        retryOf: req.params.id,
+        attempt: Number(original.attempt ?? 1) + 1,
+      },
+      workspace,
+      id,
+    );
+    return res.status(201).json({ ok: true, id });
+  });
+
+  return router;
+};
+
+export const modelRouter = (): Router => {
+  const router = Router();
+  router.get('/', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
+                status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
+                created_at AS createdAt
+         FROM model_versions ORDER BY created_at DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return res.json({
+      models: rows.map((row) => ({
+        ...row,
+        deployed: Boolean(row.deployed),
+        metrics: parseJson(String(row.metricsJson), {}),
+        manifest: parseJson(String(row.manifestJson), {}),
+        metricsJson: undefined,
+        manifestJson: undefined,
+      })),
+    });
+  });
+  router.get('/:id/download', (req, res) => {
+    const row = db
+      .prepare('SELECT artifact_dir AS artifactDir FROM model_versions WHERE id = ?')
+      .get(req.params.id) as { artifactDir?: string } | undefined;
+    if (!row?.artifactDir) return res.status(404).json({ error: '模型不存在' });
+    const file = String(req.query.file ?? 'manifest.json');
+    if (!['manifest.json', 'metrics.json', 'fold_metrics.csv', 'model.pt'].includes(file)) {
+      return res.status(400).json({ error: '不允许下载该文件' });
+    }
+    const target = path.join(row.artifactDir, file);
+    if (!fs.existsSync(target)) return res.status(404).json({ error: '产物不存在' });
+    return res.download(target, file);
+  });
+  router.get('/:id', (req, res) => {
+    const row = db
+      .prepare(
+        `SELECT id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
+                status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
+                created_by AS createdBy, created_at AS createdAt
+         FROM model_versions WHERE id = ?`,
+      )
+      .get(req.params.id) as Record<string, unknown> | undefined;
+    if (!row) return res.status(404).json({ error: '模型不存在' });
+    return res.json({
+      model: {
+        ...row,
+        deployed: Boolean(row.deployed),
+        metrics: parseJson(String(row.metricsJson), {}),
+        manifest: parseJson(String(row.manifestJson), {}),
+        metricsJson: undefined,
+        manifestJson: undefined,
+      },
+    });
+  });
+  return router;
+};
+
+export const predictionRouter = (): Router => {
+  const router = Router();
+  router.use(express.json({ limit: '2mb' }));
+
+  router.post('/jobs', (req, res) => {
+    try {
+      const modelVersionId = String(req.body?.modelVersionId ?? '').trim();
+      const model = db
+        .prepare('SELECT id, artifact_dir AS artifactDir, manifest_json AS manifestJson FROM model_versions WHERE id = ?')
+        .get(modelVersionId) as { id: string; artifactDir: string; manifestJson: string } | undefined;
+      if (!model) return res.status(400).json({ error: '模型版本不存在' });
+      const datasetIds = Array.isArray(req.body?.datasetIds)
+        ? req.body.datasetIds.map(Number)
+        : [];
+      const rows = selectDatasetRows(datasetIds);
+      if (rows.length === 0 || rows.length !== new Set(datasetIds).size) {
+        return res.status(400).json({ error: '部分单井数据不存在' });
+      }
+      const manifest = parseJson<Record<string, any>>(model.manifestJson, {});
+      const manifestConfig = manifest.config && typeof manifest.config === 'object' ? manifest.config : {};
+      const formationGroup = String(
+        manifest.trainingScope?.name ?? manifestConfig.formation_group ?? manifestConfig.formationGroup ?? '',
+      ).trim();
+      const numFeats = Array.isArray(manifestConfig.num_feats)
+        ? manifestConfig.num_feats.map(String)
+        : Array.isArray(manifestConfig.numFeats) ? manifestConfig.numFeats.map(String) : ['GR'];
+      const window = Number(manifestConfig.window ?? DEFAULT_ML_CONFIG.window);
+      const scopeErrors = validatePredictionFormationScope(rows, formationGroup, numFeats, window);
+      if (scopeErrors.length > 0) return res.status(400).json({ error: scopeErrors.join('；') });
+      const id = randomUUID();
+      const workspace = path.join(PREDICTION_ROOT, id);
+      const snapshots = snapshotDatasets(rows, path.join(workspace, 'input'));
+      const createdAt = now();
+      begin();
+      try {
+        db.prepare(
+          `INSERT INTO prediction_jobs
+           (id, name, model_version_id, status, stage, progress, latest_message,
+            created_by, created_at, updated_at, workspace)
+           VALUES (?, ?, ?, 'queued', 'queued', 0, '等待 GPU Worker', ?, ?, ?, ?)`,
+        ).run(
+          id,
+          String(req.body?.name ?? '').trim() || `单井批量推理-${createdAt.slice(0, 10)}`,
+          modelVersionId,
+          req.user!.id,
+          createdAt,
+          createdAt,
+          workspace,
+        );
+        const stmt = db.prepare(
+          `INSERT INTO prediction_job_datasets
+           (job_id, dataset_id, well_name, project, file_hash, snapshot_file)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+        for (const item of snapshots) {
+          stmt.run(id, item.id, item.wellName, item.project, item.fileHash, item.snapshotFile);
+        }
+        insertEvent(id, 'prediction', { stage: 'queued', progress: 0, message: '推理任务已创建' });
+        commit();
+      } catch (error) {
+        rollback();
+        throw error;
+      }
+      return res.status(201).json({ ok: true, id });
+    } catch (error) {
+      return res.status(400).json({ error: String(error) });
+    }
+  });
+
+  router.get('/jobs', (_req, res) => {
+    const rows = db
+      .prepare('SELECT id FROM prediction_jobs ORDER BY created_at DESC')
+      .all() as Array<{ id: string }>;
+    return res.json({ jobs: rows.map((row) => predictionJobRow(row.id)) });
+  });
+  router.get('/jobs/:id/events', (req, res) => {
+    if (!predictionJobRow(req.params.id)) return res.status(404).json({ error: '任务不存在' });
+    streamEvents(req, res, req.params.id);
+  });
+  router.get('/jobs/:id/download', (req, res) => {
+    const row = predictionJobRow(req.params.id);
+    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const result = row.result as Record<string, unknown> | null;
+    const file = String(req.query.file ?? 'csv');
+    if (file === 'csv') {
+      const target = result?.resultCsv ? String(result.resultCsv) : '';
+      if (!target || !fs.existsSync(target)) return res.status(404).json({ error: '结果不存在' });
+      return res.download(target, 'prediction.csv');
+    }
+    const workbooks = Array.isArray(result?.workbooks) ? result.workbooks.map(String) : [];
+    const target = workbooks.find((candidate) => path.basename(candidate) === path.basename(file));
+    if (!target || !fs.existsSync(target)) return res.status(404).json({ error: '结果不存在' });
+    return res.download(target, path.basename(target));
+  });
+  router.get('/jobs/:id', (req, res) => {
+    const row = predictionJobRow(req.params.id);
+    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const datasets = db
+      .prepare(
+        `SELECT dataset_id AS datasetId, well_name AS wellName, project, file_hash AS fileHash
+         FROM prediction_job_datasets WHERE job_id = ? ORDER BY dataset_id`,
+      )
+      .all(req.params.id);
+    return res.json({ job: row, datasets });
+  });
+  router.post('/jobs/:id/cancel', (req, res) => {
+    const row = predictionJobRow(req.params.id);
+    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const status = String(row.status);
+    if (['completed', 'failed', 'canceled'].includes(status)) {
+      return res.status(409).json({ error: '当前状态不能取消' });
+    }
+    const at = now();
+    if (status === 'queued') {
+      db.prepare(
+        `UPDATE prediction_jobs SET status='canceled', stage='canceled', cancel_requested=1,
+         latest_message='排队任务已取消', updated_at=?, finished_at=? WHERE id=?`,
+      ).run(at, at, req.params.id);
+    } else {
+      db.prepare(
+        `UPDATE prediction_jobs SET status='canceling', stage='canceling', cancel_requested=1,
+         latest_message='正在等待 Worker 安全取消', updated_at=? WHERE id=?`,
+      ).run(at, req.params.id);
+    }
+    insertEvent(req.params.id, 'prediction', { stage: 'canceling', message: '已发送取消请求' });
+    return res.json({ ok: true });
+  });
+  return router;
+};
+
+const internalAuth = (req: Request, res: Response, next: NextFunction): void => {
+  const configured = process.env.ML_INTERNAL_TOKEN ?? 'dev-ml-token';
+  if (process.env.NODE_ENV === 'production' && configured === 'dev-ml-token') {
+    res.status(503).json({ error: '生产环境未配置 ML_INTERNAL_TOKEN' });
+    return;
+  }
+  if (req.header('X-ML-Token') !== configured) {
+    res.status(401).json({ error: 'invalid ML token' });
+    return;
+  }
+  next();
+};
+
+function findOwnedJob(id: string, workerId: string): { kind: 'training' | 'prediction'; row: any } {
+  const training = db.prepare('SELECT * FROM training_jobs WHERE id = ?').get(id) as any;
+  if (training) {
+    if (training.worker_id !== workerId) throw new Error('Worker 不持有该训练任务租约');
+    return { kind: 'training', row: training };
+  }
+  const prediction = db.prepare('SELECT * FROM prediction_jobs WHERE id = ?').get(id) as any;
+  if (prediction) {
+    if (prediction.worker_id !== workerId) throw new Error('Worker 不持有该推理任务租约');
+    return { kind: 'prediction', row: prediction };
+  }
+  throw new Error('任务不存在');
+}
+
+export const mlInternalRouter = (): Router => {
+  const router = Router();
+  router.use(express.json({ limit: '10mb' }));
+  router.use(internalAuth);
+
+  router.post('/lease', (req, res) => {
+    const workerId = String(req.body?.workerId ?? '').trim();
+    if (!workerId) return res.status(400).json({ error: 'workerId required' });
+    begin();
+    try {
+      const training = db
+        .prepare(`SELECT * FROM training_jobs WHERE status='queued' ORDER BY created_at LIMIT 1`)
+        .get() as any;
+      if (training) {
+        const at = now();
+        db.prepare(
+          `UPDATE training_jobs SET status='preprocessing', stage='starting', progress=0,
+           latest_message='Worker 已领取任务', worker_id=?, lease_expires_at=?,
+           started_at=COALESCE(started_at, ?), updated_at=? WHERE id=? AND status='queued'`,
+        ).run(workerId, leaseUntil(), at, at, training.id);
+        commit();
+        const datasets = db
+          .prepare(
+            `SELECT dataset_id AS datasetId, well_name AS wellName, file_hash AS fileHash,
+                    snapshot_file AS snapshotFile
+             FROM training_job_datasets WHERE job_id=? ORDER BY dataset_id`,
+          )
+          .all(training.id);
+        return res.json({
+          job: {
+            id: training.id,
+            kind: 'training',
+            name: training.name,
+            project: training.project,
+            config: parseJson(training.config_json, {}),
+            labelMap: parseJson(training.label_map_json, {}),
+            workspace: training.workspace,
+            datasets,
+          },
+        });
+      }
+      const prediction = db
+        .prepare(`SELECT * FROM prediction_jobs WHERE status='queued' ORDER BY created_at LIMIT 1`)
+        .get() as any;
+      if (prediction) {
+        const model = db
+          .prepare('SELECT artifact_dir AS artifactDir FROM model_versions WHERE id=?')
+          .get(prediction.model_version_id) as { artifactDir: string } | undefined;
+        if (!model) throw new Error('推理任务关联模型不存在');
+        const at = now();
+        db.prepare(
+          `UPDATE prediction_jobs SET status='preprocessing', stage='starting', progress=0,
+           latest_message='Worker 已领取任务', worker_id=?, lease_expires_at=?,
+           started_at=COALESCE(started_at, ?), updated_at=? WHERE id=? AND status='queued'`,
+        ).run(workerId, leaseUntil(), at, at, prediction.id);
+        commit();
+        return res.json({
+          job: {
+            id: prediction.id,
+            kind: 'prediction',
+            name: prediction.name,
+            workspace: prediction.workspace,
+            modelVersionId: prediction.model_version_id,
+            modelArtifactDir: model.artifactDir,
+          },
+        });
+      }
+      commit();
+      return res.json({ job: null });
+    } catch (error) {
+      rollback();
+      return res.status(409).json({ error: String(error) });
+    }
+  });
+
+  router.post('/jobs/:id/heartbeat', (req, res) => {
+    try {
+      const workerId = String(req.body?.workerId ?? '');
+      const owned = findOwnedJob(req.params.id, workerId);
+      const table = owned.kind === 'training' ? 'training_jobs' : 'prediction_jobs';
+      db.prepare(
+        `UPDATE ${table} SET lease_expires_at=?, stage=?, progress=?, updated_at=?
+         WHERE id=? AND worker_id=?`,
+      ).run(
+        leaseUntil(),
+        String(req.body?.stage ?? owned.row.stage),
+        clampProgress(req.body?.progress ?? owned.row.progress),
+        now(),
+        req.params.id,
+        workerId,
+      );
+      return res.json({ ok: true, cancelRequested: Boolean(owned.row.cancel_requested) });
+    } catch (error) {
+      return res.status(409).json({ error: String(error) });
+    }
+  });
+
+  router.post('/jobs/:id/event', (req, res) => {
+    try {
+      const workerId = String(req.body?.workerId ?? '');
+      const owned = findOwnedJob(req.params.id, workerId);
+      const stage = String(req.body?.stage ?? owned.row.stage);
+      const status = owned.row.cancel_requested
+        ? 'canceling'
+        : stageStatus(stage, owned.kind);
+      const table = owned.kind === 'training' ? 'training_jobs' : 'prediction_jobs';
+      db.prepare(
+        `UPDATE ${table} SET status=?, stage=?, progress=?, latest_message=?,
+         lease_expires_at=?, updated_at=? WHERE id=? AND worker_id=?`,
+      ).run(
+        status,
+        stage,
+        clampProgress(req.body?.progress ?? owned.row.progress),
+        String(req.body?.message ?? owned.row.latest_message ?? ''),
+        leaseUntil(),
+        now(),
+        req.params.id,
+        workerId,
+      );
+      const event = { ...req.body };
+      delete event.workerId;
+      insertEvent(req.params.id, owned.kind, event);
+      if (owned.kind === 'training' && req.body?.metric && typeof req.body.metric === 'object') {
+        const metric = req.body.metric as Record<string, unknown>;
+        db.prepare(
+          `INSERT INTO training_metrics
+           (job_id, scope, fold_index, well_name, epoch, metrics_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          req.params.id,
+          String(metric.scope ?? 'metric'),
+          metric.foldIndex == null ? null : Number(metric.foldIndex),
+          metric.wellName == null ? null : String(metric.wellName),
+          metric.epoch == null ? null : Number(metric.epoch),
+          JSON.stringify(metric),
+          now(),
+        );
+      }
+      return res.json({ ok: true });
+    } catch (error) {
+      return res.status(409).json({ error: String(error) });
+    }
+  });
+
+  router.post('/jobs/:id/complete', (req, res) => {
+    try {
+      const workerId = String(req.body?.workerId ?? '');
+      const owned = findOwnedJob(req.params.id, workerId);
+      const result = req.body?.result as Record<string, unknown> | undefined;
+      if (!result) throw new Error('缺少任务结果');
+      const at = now();
+      if (owned.kind === 'training') {
+        if (owned.row.model_version_id) {
+          return res.json({ ok: true, modelVersionId: owned.row.model_version_id, duplicate: true });
+        }
+        const artifactDir = safeWorkspaceChild(owned.row.workspace, String(result.artifactDir ?? ''));
+        const manifest =
+          result.manifest && typeof result.manifest === 'object'
+            ? ({ ...(result.manifest as Record<string, unknown>) } as Record<string, unknown>)
+            : {};
+        const datasets = db
+          .prepare(
+            `SELECT dataset_id AS datasetId, well_name AS wellName, project,
+                    file_hash AS fileHash FROM training_job_datasets WHERE job_id=? ORDER BY dataset_id`,
+          )
+          .all(req.params.id);
+        manifest.dataSnapshot = datasets;
+        const manifestPath = path.join(artifactDir, 'manifest.json');
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+        const modelVersionId = randomUUID();
+        const version = `v${at.replace(/[-:TZ.]/g, '').slice(0, 14)}`;
+        begin();
+        try {
+          db.prepare(
+            `INSERT INTO model_versions
+             (id, name, version, training_job_id, model_name, status, deployed,
+              metrics_json, manifest_json, artifact_dir, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, '开发中', 0, ?, ?, ?, ?, ?)`,
+          ).run(
+            modelVersionId,
+            owned.row.name,
+            version,
+            req.params.id,
+            String(result.modelName ?? manifest.modelName ?? 'unknown'),
+            JSON.stringify(result.metrics ?? {}),
+            JSON.stringify(manifest),
+            artifactDir,
+            owned.row.created_by,
+            at,
+          );
+          db.prepare(
+            `UPDATE training_jobs SET status='completed', stage='completed', progress=100,
+             latest_message='训练完成，模型已注册', finished_at=?, updated_at=?,
+             lease_expires_at=NULL, model_version_id=? WHERE id=? AND worker_id=?`,
+          ).run(at, at, modelVersionId, req.params.id, workerId);
+          insertEvent(req.params.id, 'training', {
+            stage: 'completed',
+            progress: 100,
+            message: '训练完成，模型已注册',
+            modelVersionId,
+          });
+          commit();
+        } catch (error) {
+          rollback();
+          throw error;
+        }
+        return res.json({ ok: true, modelVersionId });
+      }
+      const resultCsv = safeWorkspaceChild(owned.row.workspace, String(result.resultCsv ?? ''));
+      const workbooks = Array.isArray(result.workbooks)
+        ? result.workbooks.map((item) => safeWorkspaceChild(owned.row.workspace, String(item)))
+        : [];
+      const safeResult = { ...result, resultCsv, workbooks };
+      db.prepare(
+        `UPDATE prediction_jobs SET status='completed', stage='completed', progress=100,
+         latest_message='批量推理完成', result_json=?, finished_at=?, updated_at=?,
+         lease_expires_at=NULL WHERE id=? AND worker_id=?`,
+      ).run(JSON.stringify(safeResult), at, at, req.params.id, workerId);
+      insertEvent(req.params.id, 'prediction', {
+        stage: 'completed', progress: 100, message: '批量推理完成', summary: result.summary,
+      });
+      return res.json({ ok: true });
+    } catch (error) {
+      return res.status(409).json({ error: String(error) });
+    }
+  });
+
+  router.post('/jobs/:id/fail', (req, res) => {
+    try {
+      const workerId = String(req.body?.workerId ?? '');
+      const owned = findOwnedJob(req.params.id, workerId);
+      const table = owned.kind === 'training' ? 'training_jobs' : 'prediction_jobs';
+      const at = now();
+      db.prepare(
+        `UPDATE ${table} SET status='failed', stage='failed', latest_message='任务失败',
+         error=?, traceback=?, finished_at=?, updated_at=?, lease_expires_at=NULL
+         WHERE id=? AND worker_id=?`,
+      ).run(
+        String(req.body?.error ?? 'unknown error').slice(0, 10_000),
+        String(req.body?.traceback ?? '').slice(0, 50_000),
+        at,
+        at,
+        req.params.id,
+        workerId,
+      );
+      insertEvent(req.params.id, owned.kind, {
+        stage: 'failed', message: String(req.body?.error ?? '任务失败'),
+      });
+      return res.json({ ok: true });
+    } catch (error) {
+      return res.status(409).json({ error: String(error) });
+    }
+  });
+
+  router.post('/jobs/:id/cancelled', (req, res) => {
+    try {
+      const workerId = String(req.body?.workerId ?? '');
+      const owned = findOwnedJob(req.params.id, workerId);
+      const table = owned.kind === 'training' ? 'training_jobs' : 'prediction_jobs';
+      const at = now();
+      db.prepare(
+        `UPDATE ${table} SET status='canceled', stage='canceled', latest_message='任务已取消',
+         finished_at=?, updated_at=?, lease_expires_at=NULL WHERE id=? AND worker_id=?`,
+      ).run(at, at, req.params.id, workerId);
+      insertEvent(req.params.id, owned.kind, { stage: 'canceled', message: '任务已取消' });
+      return res.json({ ok: true });
+    } catch (error) {
+      return res.status(409).json({ error: String(error) });
+    }
+  });
+
+  return router;
+};
+
+export function sweepMlLeases(): number {
+  const cutoff = now();
+  let changed = 0;
+  begin();
+  try {
+    const training = db
+      .prepare(
+        `SELECT id, cancel_requested AS cancelRequested FROM training_jobs
+         WHERE status IN (${ACTIVE_TRAINING.map(() => '?').join(',')})
+           AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+      )
+      .all(...ACTIVE_TRAINING, cutoff) as Array<{ id: string; cancelRequested: number }>;
+    for (const job of training) {
+      if (job.cancelRequested) {
+        db.prepare(
+          `UPDATE training_jobs SET status='canceled', stage='canceled', finished_at=?,
+           latest_message='Worker 租约过期，取消完成', worker_id=NULL, lease_expires_at=NULL,
+           updated_at=? WHERE id=?`,
+        ).run(cutoff, cutoff, job.id);
+      } else {
+        db.prepare(
+          `UPDATE training_jobs SET status='queued', stage='queued',
+           latest_message='Worker 租约过期，任务已重新排队', worker_id=NULL,
+           lease_expires_at=NULL, updated_at=? WHERE id=?`,
+        ).run(cutoff, job.id);
+      }
+      changed++;
+    }
+    const prediction = db
+      .prepare(
+        `SELECT id, cancel_requested AS cancelRequested FROM prediction_jobs
+         WHERE status IN (${ACTIVE_PREDICTION.map(() => '?').join(',')})
+           AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+      )
+      .all(...ACTIVE_PREDICTION, cutoff) as Array<{ id: string; cancelRequested: number }>;
+    for (const job of prediction) {
+      if (job.cancelRequested) {
+        db.prepare(
+          `UPDATE prediction_jobs SET status='canceled', stage='canceled', finished_at=?,
+           latest_message='Worker 租约过期，取消完成', worker_id=NULL, lease_expires_at=NULL,
+           updated_at=? WHERE id=?`,
+        ).run(cutoff, cutoff, job.id);
+      } else {
+        db.prepare(
+          `UPDATE prediction_jobs SET status='queued', stage='queued',
+           latest_message='Worker 租约过期，任务已重新排队', worker_id=NULL,
+           lease_expires_at=NULL, updated_at=? WHERE id=?`,
+        ).run(cutoff, job.id);
+      }
+      changed++;
+    }
+    commit();
+    return changed;
+  } catch (error) {
+    rollback();
+    throw error;
+  }
+}
+
+fs.mkdirSync(ML_ROOT, { recursive: true });

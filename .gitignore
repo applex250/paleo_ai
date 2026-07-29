@@ -19,6 +19,15 @@ data01/
 .playwright-cli/
 output/
 
+# Python / 单井训练运行时
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+ml/runs/
+ml/runs_smoke/
+ml/data/
+
 
 # Editor directories and files
 .vscode/*

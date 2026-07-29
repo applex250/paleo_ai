@@ -7,9 +7,16 @@
     "dev": "vite",
     "server": "tsx watch server/index.ts",
     "dev:all": "concurrently -n web,api -c cyan,green \"npm run dev\" \"npm run server\"",
+    "dev:full": "concurrently -n web,api,ml -c cyan,green,magenta \"npm run dev\" \"npm run server\" \"npm run ml:worker\"",
     "build": "tsc && vite build",
     "start": "tsx server/index.ts",
+    "ml:worker": "python ml/worker.py",
     "typecheck:server": "tsc -p tsconfig.server.json",
+    "test:ml-core": "tsx server/mlCore.selftest.ts",
+    "test:ml-control": "tsx server/mlControl.selftest.ts",
+    "test:ml-scope": "python ml/scope_selftest.py",
+    "test:ml-features": "python ml/lith_segments_selftest.py",
+    "test:ml-flow": "tsx server/mlFlow.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {

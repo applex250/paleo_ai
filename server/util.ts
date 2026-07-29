@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FileMeta, FolderKey } from './types';
 
-// 数据存储根目录（项目下 data01/）
-export const DATA_DIR = path.resolve(process.cwd(), 'data01');
+// 数据存储根目录（默认项目下 data01/；测试与部署可显式覆盖）。
+export const DATA_DIR = path.resolve(process.env.DATA_DIR ?? path.join(process.cwd(), 'data01'));
 
 // 字节数 → 可读大小
 export const formatBytes = (bytes: number): string => {

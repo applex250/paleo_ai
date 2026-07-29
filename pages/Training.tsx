@@ -1,123 +1,496 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronRight,
+  Cpu,
+  Database,
+  FlaskConical,
+  Loader2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Terminal,
+} from 'lucide-react';
+import {
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  cancelTrainingJob,
+  createTrainingJob,
+  fetchEligibleDatasets,
+  fetchFormationGroups,
+  fetchTrainingJob,
+  fetchTrainingJobs,
+  fetchTrainingOptions,
+  preflightTraining,
+  retryTrainingJob,
+  type EligibleDataset,
+  type FormationGroupOption,
+  type MlConfig,
+  type PreflightResult,
+  type TrainingJob,
+  type TrainingMetric,
+} from '../services/ml';
+import {
+  PageHeader,
+  PrimaryButton,
+  SecondaryButton,
+  StatusBadge,
+  SurfaceCard,
+  type BadgeTone,
+} from '../components/ui/OilUI';
 
-import React, { useState } from 'react';
-import { Play, Pause, Square, RefreshCcw, Plus, Terminal } from 'lucide-react';
-import { mockTrainingJobs } from '../services/mockApi';
-import { JobStatus } from '../types';
-import { PageHeader, PrimaryButton, SecondaryButton, SurfaceCard } from '../components/ui/OilUI';
+const terminalStatuses = new Set(['completed', 'failed', 'canceled']);
+
+const statusTone = (status: string): BadgeTone => {
+  if (status === 'completed') return 'success';
+  if (status === 'failed') return 'danger';
+  if (status === 'canceling' || status === 'canceled') return 'warning';
+  if (status === 'queued') return 'neutral';
+  return 'info';
+};
+
+const stageNames: Record<string, string> = {
+  queued: '等待算力',
+  starting: '启动环境',
+  preprocessing: 'C0–C3 预处理',
+  cross_validation: 'LOWOCV 交叉验证',
+  final_training: '全量井重训',
+  registering: '模型打包注册',
+  completed: '完成',
+  failed: '失败',
+  canceling: '安全取消中',
+  canceled: '已取消',
+};
+
+const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
+  <label className="block">
+    <span className="block text-xs font-medium text-slate-500 mb-1.5">{label}</span>
+    {children}
+  </label>
+);
+
+const inputClass =
+  'w-full rounded-sm border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-oil-red focus:ring-2 focus:ring-oil-red/10';
 
 const Training: React.FC = () => {
-  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [options, setOptions] = useState<{ models: string[]; curves: string[]; defaults: MlConfig } | null>(null);
+  const [datasets, setDatasets] = useState<EligibleDataset[]>([]);
+  const [jobs, setJobs] = useState<TrainingJob[]>([]);
+  const [config, setConfig] = useState<MlConfig | null>(null);
+  const [project, setProject] = useState('');
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [formationGroups, setFormationGroups] = useState<FormationGroupOption[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(false);
+  const [name, setName] = useState('');
+  const [preflight, setPreflight] = useState<PreflightResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [selectedJobId, setSelectedJobId] = useState('');
+  const [selectedJob, setSelectedJob] = useState<TrainingJob | null>(null);
+  const [metrics, setMetrics] = useState<TrainingMetric[]>([]);
+  const [logs, setLogs] = useState<Array<{ id: number; message?: string; stage?: string }>>([]);
+
+  const loadJobs = useCallback(async () => {
+    try {
+      setJobs(await fetchTrainingJobs());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '训练任务加载失败');
+    }
+  }, []);
+
+  useEffect(() => {
+    Promise.all([fetchTrainingOptions(), fetchEligibleDatasets(), fetchTrainingJobs()])
+      .then(([nextOptions, nextDatasets, nextJobs]) => {
+        setOptions(nextOptions);
+        setConfig(nextOptions.defaults);
+        setDatasets(nextDatasets);
+        setJobs(nextJobs);
+        const firstProject = nextDatasets[0]?.project ?? '';
+        setProject(firstProject);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : '训练模块加载失败'));
+  }, []);
+
+  useEffect(() => {
+    const active = jobs.some((job) => !terminalStatuses.has(job.status));
+    if (!active) return;
+    const timer = window.setInterval(loadJobs, 3_000);
+    return () => window.clearInterval(timer);
+  }, [jobs, loadJobs]);
+
+  const projects = useMemo(
+    () => [...new Set(datasets.map((dataset) => dataset.project).filter(Boolean))],
+    [datasets],
+  );
+  const projectDatasets = useMemo(
+    () => datasets.filter((dataset) => dataset.project === project),
+    [datasets, project],
+  );
+
+  useEffect(() => {
+    setSelectedIds((current) => current.filter((id) => projectDatasets.some((item) => item.id === id)));
+    setPreflight(null);
+  }, [project, projectDatasets]);
+
+  useEffect(() => {
+    let canceled = false;
+    setPreflight(null);
+    setFormationGroups([]);
+    setError('');
+    setConfig((current) => current ? { ...current, formationGroup: '' } : current);
+    if (!project || selectedIds.length < 2) return () => { canceled = true; };
+    setGroupsLoading(true);
+    fetchFormationGroups({ project, datasetIds: selectedIds })
+      .then((groups) => {
+        if (!canceled) setFormationGroups(groups);
+      })
+      .catch((e) => {
+        if (!canceled) setError(e instanceof Error ? e.message : '地层组加载失败');
+      })
+      .finally(() => {
+        if (!canceled) setGroupsLoading(false);
+      });
+    return () => { canceled = true; };
+  }, [project, selectedIds]);
+
+  const patchConfig = <K extends keyof MlConfig>(key: K, value: MlConfig[K]) => {
+    setConfig((current) => (current ? { ...current, [key]: value } : current));
+    setPreflight(null);
+  };
+
+  const runPreflight = async (): Promise<PreflightResult | null> => {
+    if (!config) return null;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await preflightTraining({ project, datasetIds: selectedIds, config });
+      setPreflight(result);
+      return result;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '数据预检失败');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitJob = async () => {
+    if (!config) return;
+    let checked = preflight;
+    if (!checked?.ok) checked = await runPreflight();
+    if (!checked?.ok) return;
+    setBusy(true);
+    try {
+      const created = await createTrainingJob({ name, project, datasetIds: selectedIds, config });
+      setName('');
+      setPreflight(null);
+      setSelectedIds([]);
+      setSelectedJobId(created.id);
+      await loadJobs();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '创建训练任务失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadDetail = useCallback(async (id: string) => {
+    if (!id) return;
+    const detail = await fetchTrainingJob(id);
+    setSelectedJob(detail.job);
+    setMetrics(detail.metrics);
+  }, []);
+
+  useEffect(() => {
+    if (!selectedJobId) {
+      setSelectedJob(null);
+      setMetrics([]);
+      setLogs([]);
+      return;
+    }
+    loadDetail(selectedJobId).catch(() => undefined);
+    const source = new EventSource(`/api/training/jobs/${encodeURIComponent(selectedJobId)}/events`);
+    source.addEventListener('ml-event', (event) => {
+      const data = JSON.parse((event as MessageEvent).data) as {
+        id: number;
+        message?: string;
+        stage?: string;
+      };
+      setLogs((current) => [...current.filter((item) => item.id !== data.id), data].slice(-160));
+      loadDetail(selectedJobId).catch(() => undefined);
+      loadJobs().catch(() => undefined);
+    });
+    return () => source.close();
+  }, [loadDetail, loadJobs, selectedJobId]);
+
+  const epochSeries = useMemo(
+    () =>
+      metrics
+        .filter((metric) => metric.scope === 'epoch')
+        .map((metric) => ({
+          key: `F${metric.foldIndex}-E${metric.epoch}`,
+          trainLoss: Number(metric.metrics.trainLoss),
+          valLoss: Number(metric.metrics.valLoss),
+        })),
+    [metrics],
+  );
+  const foldMetrics = metrics.filter((metric) => metric.scope === 'fold');
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="模型训练实验室"
-        subtitle="配置实验参数、管理 GPU 算力资源并追踪 Loss 曲线。"
+        title="单井模型训练"
+        subtitle="从已完成标注井生成不可变数据快照，执行 LOWOCV 评估并全量重训生产候选模型。"
         actions={
-          <PrimaryButton onClick={() => setShowCreateModal(!showCreateModal)} icon={Plus}>
-            新建实验任务
-          </PrimaryButton>
+          <SecondaryButton icon={RefreshCw} onClick={loadJobs}>刷新任务</SecondaryButton>
         }
       />
 
-      {showCreateModal && (
-        <SurfaceCard className="mb-6 animate-fade-in-down">
-           <div className="flex justify-between mb-4">
-             <h3 className="font-bold text-lg text-slate-800">配置训练任务</h3>
-             <button onClick={() => setShowCreateModal(false)} className="text-slate-400 hover:text-slate-600">✕</button>
-           </div>
-           <div className="grid grid-cols-2 gap-6">
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">实验名称</label>
-                <input type="text" className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm" placeholder="例如: 惠西南-单井相推理-实验v2" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">基础模型架构</label>
-                <select className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
-                  <option>3D U-Net (地震相推理)</option>
-                  <option>LSTM-Attention (单井相沉积相)</option>
-                  <option>Transformer (单井相岩相)</option>
-                  <option>ResNet101 (岩心图像分类)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">训练数据集</label>
-                <select className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
-                   <option>惠州凹陷惠西南-地震数据A组</option>
-                   <option>惠州凹陷惠西南-单井测井曲线</option>
-                   <option>惠州凹陷惠西南-岩心切片库</option>
-                </select>
-              </div>
-               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">资源分配</label>
-                <select className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white">
-                   <option>1x A100 GPU</option>
-                   <option>4x A100 分布式集群</option>
-                </select>
-              </div>
-           </div>
-           <div className="mt-6 flex justify-end gap-3">
-              <SecondaryButton onClick={() => setShowCreateModal(false)}>取消</SecondaryButton>
-              <PrimaryButton>提交任务</PrimaryButton>
-           </div>
-        </SurfaceCard>
+      {error && (
+        <div className="border-l-4 border-red-600 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>
       )}
 
-      {/* Active Jobs Grid */}
-      <div className="grid grid-cols-1 gap-4">
-        {mockTrainingJobs.map((job) => (
-          <div key={job.id} className="bg-white p-5 rounded-xl shadow-sm border border-slate-100 flex items-center justify-between group hover:border-oil-red-line transition-all">
-             <div className="flex items-start gap-4">
-                <div className={`mt-1 w-10 h-10 rounded-lg flex items-center justify-center ${
-                  job.status === JobStatus.RUNNING ? 'bg-indigo-100 text-indigo-600' : 
-                  job.status === JobStatus.COMPLETED ? 'bg-emerald-100 text-emerald-600' : 'bg-slate-100 text-slate-500'
-                }`}>
-                  {job.status === JobStatus.RUNNING ? <RefreshCcw size={20} className="animate-spin" /> : <Terminal size={20} />}
-                </div>
-                <div>
-                   <h4 className="font-bold text-slate-800 flex items-center gap-2">
-                     {job.name} 
-                     <span className="text-xs font-normal text-slate-400 px-2 py-0.5 bg-slate-50 rounded border border-slate-200">{job.id}</span>
-                   </h4>
-                   <div className="flex items-center gap-4 text-sm text-slate-500 mt-1">
-                      <span>{job.modelType}</span>
-                      <span>•</span>
-                      <span>{job.dataset}</span>
-                      <span>•</span>
-                      <span>{job.startTime}</span>
-                   </div>
-                </div>
-             </div>
+      <SurfaceCard
+        title="新建训练任务"
+        description="只显示标注状态为“已完成”的单井。预检通过后，提交会复制并锁定本次训练快照。"
+        headerExtra={<span className="font-mono text-xs text-slate-400">LOWOCV → FINAL FIT</span>}
+      >
+        {!config || !options ? (
+          <div className="flex items-center gap-2 py-8 text-sm text-slate-500"><Loader2 className="animate-spin" size={18} />加载训练配置…</div>
+        ) : (
+          <div className="grid grid-cols-1 xl:grid-cols-[1.15fr_0.85fr] gap-8">
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <Field label="任务名称">
+                  <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：项目A-单井微相基线" />
+                </Field>
+                <Field label="项目">
+                  <select className={inputClass} value={project} onChange={(e) => setProject(e.target.value)}>
+                    {projects.map((item) => <option key={item}>{item}</option>)}
+                  </select>
+                </Field>
+              </div>
 
-             <div className="flex items-center gap-8">
-                {/* Stats */}
-                <div className="text-right hidden md:block">
-                   <p className="text-xs text-slate-400 uppercase tracking-wider">Epoch</p>
-                   <p className="font-mono font-medium">{job.epoch}/{job.maxEpoch}</p>
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-medium text-slate-500">训练井（至少 2 口）</span>
+                  <button
+                    className="text-xs text-oil-red hover:underline"
+                    onClick={() => setSelectedIds(selectedIds.length === projectDatasets.length ? [] : projectDatasets.map((x) => x.id))}
+                  >
+                    {selectedIds.length === projectDatasets.length ? '取消全选' : '选择全部已完成井'}
+                  </button>
                 </div>
-                <div className="text-right hidden md:block">
-                   <p className="text-xs text-slate-400 uppercase tracking-wider">准确率</p>
-                   <p className="font-mono font-medium text-emerald-600">{(job.accuracy * 100).toFixed(1)}%</p>
+                <div className="border border-oil-border max-h-52 overflow-y-auto divide-y divide-slate-100">
+                  {projectDatasets.length === 0 ? (
+                    <div className="p-5 text-sm text-slate-400">该项目暂无已完成标注井。</div>
+                  ) : projectDatasets.map((dataset) => (
+                    <label key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(dataset.id)}
+                        onChange={() => setSelectedIds((current) => current.includes(dataset.id) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id])}
+                        className="accent-[#c90000]"
+                      />
+                      <Database size={15} className="text-slate-400" />
+                      <span className="text-sm text-slate-700 flex-1">{dataset.name}</span>
+                      <span className="font-mono text-[11px] text-slate-400">#{dataset.id}</span>
+                    </label>
+                  ))}
                 </div>
-                <div className="text-right hidden md:block">
-                   <p className="text-xs text-slate-400 uppercase tracking-wider">Loss</p>
-                   <p className="font-mono font-medium text-rose-500">{job.loss.toFixed(4)}</p>
-                </div>
+              </div>
 
-                {/* Controls */}
-                <div className="flex gap-2">
-                   {job.status === JobStatus.RUNNING ? (
-                     <>
-                       <button className="p-2 text-slate-400 hover:text-amber-500 hover:bg-amber-50 rounded" title="暂停"><Pause size={18} /></button>
-                       <button className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded" title="终止"><Square size={18} /></button>
-                     </>
-                   ) : (
-                      <button className="p-2 text-slate-400 hover:text-indigo-500 hover:bg-indigo-50 rounded" title="恢复/启动"><Play size={18} /></button>
-                   )}
+              <Field label="训练地层组（单选）">
+                <select
+                  className={inputClass}
+                  value={config.formationGroup}
+                  disabled={selectedIds.length < 2 || groupsLoading}
+                  onChange={(e) => patchConfig('formationGroup', e.target.value)}
+                >
+                  <option value="">
+                    {groupsLoading ? '正在读取所选井地层组…' : selectedIds.length < 2 ? '请先选择至少两口井' : '请选择所有井共有的地层组'}
+                  </option>
+                  {formationGroups.map((group) => (
+                    <option key={group.name} value={group.name} disabled={!group.available}>
+                      {group.name}（{group.coveredWellCount}/{group.totalWellCount} 口井）{group.available ? '' : ' — 非共有组'}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+
+            <div className="border-l-0 xl:border-l border-oil-border xl:pl-8 space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="模型架构">
+                  <select className={inputClass} value={config.modelName} onChange={(e) => patchConfig('modelName', e.target.value)}>
+                    {options.models.map((model) => <option key={model}>{model}</option>)}
+                  </select>
+                </Field>
+                <Field label="计算设备">
+                  <select className={inputClass} value={config.device} onChange={(e) => patchConfig('device', e.target.value as 'cuda' | 'cpu')}>
+                    <option value="cuda">GPU / CUDA</option><option value="cpu">CPU</option>
+                  </select>
+                </Field>
+                <Field label="Epoch 上限">
+                  <input className={inputClass} type="number" value={config.epochs} onChange={(e) => patchConfig('epochs', Number(e.target.value))} />
+                </Field>
+                <Field label="Batch Size">
+                  <input className={inputClass} type="number" value={config.batchSize} onChange={(e) => patchConfig('batchSize', Number(e.target.value))} />
+                </Field>
+                <Field label="窗口 / 点">
+                  <input className={inputClass} type="number" value={config.window} onChange={(e) => patchConfig('window', Number(e.target.value))} />
+                </Field>
+                <Field label="步长 / 点">
+                  <input className={inputClass} type="number" value={config.stride} onChange={(e) => patchConfig('stride', Number(e.target.value))} />
+                </Field>
+                <Field label="学习率">
+                  <input className={inputClass} type="number" step="0.0001" value={config.lr} onChange={(e) => patchConfig('lr', Number(e.target.value))} />
+                </Field>
+                <Field label="随机种子">
+                  <input className={inputClass} type="number" value={config.seed} onChange={(e) => patchConfig('seed', Number(e.target.value))} />
+                </Field>
+              </div>
+              <Field label="数值特征曲线">
+                <div className="flex flex-wrap gap-2">
+                  {options.curves.map((curve) => {
+                    const active = config.numFeats.includes(curve);
+                    return (
+                      <button
+                        key={curve}
+                        onClick={() => patchConfig('numFeats', active ? config.numFeats.filter((x) => x !== curve) : [...config.numFeats, curve])}
+                        className={`px-2.5 py-1 text-xs font-mono border ${active ? 'border-oil-red bg-red-50 text-oil-red' : 'border-oil-border text-slate-500'}`}
+                      >{curve}</button>
+                    );
+                  })}
                 </div>
-             </div>
+              </Field>
+              <div className="flex justify-end gap-3 pt-2">
+                <SecondaryButton onClick={runPreflight} disabled={busy || selectedIds.length < 2 || !config.formationGroup} icon={FlaskConical}>数据预检</SecondaryButton>
+                <PrimaryButton onClick={submitJob} disabled={busy || selectedIds.length < 2 || !config.formationGroup} icon={Play}>
+                  {busy ? '处理中…' : '创建训练任务'}
+                </PrimaryButton>
+              </div>
+            </div>
           </div>
-        ))}
+        )}
+
+        {preflight && (
+          <div className={`mt-6 border-l-4 px-4 py-3 ${preflight.ok ? 'border-emerald-600 bg-emerald-50' : 'border-red-600 bg-red-50'}`}>
+            <div className="flex items-center gap-2 font-medium text-sm">
+              {preflight.ok ? <CheckCircle2 size={17} className="text-emerald-700" /> : <AlertTriangle size={17} className="text-red-700" />}
+              {preflight.ok ? `预检通过：${preflight.wells.length} 口井，${preflight.labelNames?.length ?? 0} 类微相` : '预检未通过'}
+            </div>
+            {preflight.ok && <p className="text-xs mt-1.5 text-slate-600">目标组：{preflight.config?.formationGroup}</p>}
+            {preflight.ok && preflight.wells.map((well) => (
+              <p key={well.datasetId} className="text-xs mt-1 text-slate-600">
+                • {well.wellName}：{well.depthMin.toFixed(3)}–{well.depthMax.toFixed(3)} m，{well.selectedRows} 点，{well.windowCount} 个窗口
+              </p>
+            ))}
+            {[...preflight.errors, ...preflight.warnings].map((message) => (
+              <p key={message} className="text-xs mt-1.5 text-slate-600">• {message}</p>
+            ))}
+          </div>
+        )}
+      </SurfaceCard>
+
+      <div className="grid grid-cols-1 xl:grid-cols-[0.9fr_1.1fr] gap-6 items-start">
+        <SurfaceCard title="训练队列" description="任务按创建时间领取；每个 Worker 同时执行一个 GPU 任务。" padded={false}>
+          <div className="divide-y divide-slate-100">
+            {jobs.length === 0 ? (
+              <div className="p-10 text-center text-sm text-slate-400">尚未创建单井训练任务。</div>
+            ) : jobs.map((job) => {
+              const selected = selectedJobId === job.id;
+              return (
+                <button
+                  key={job.id}
+                  onClick={() => setSelectedJobId(job.id)}
+                  className={`w-full text-left grid grid-cols-[6px_1fr_auto] gap-4 px-5 py-4 transition-colors ${selected ? 'bg-stone-50' : 'hover:bg-stone-50/70'}`}
+                >
+                  <span className="relative h-full min-h-16 bg-slate-100 overflow-hidden">
+                    <span className="absolute inset-x-0 bottom-0 bg-oil-red transition-all" style={{ height: `${job.progress}%` }} />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="flex items-center gap-2">
+                      <strong className="text-sm text-slate-800 truncate">{job.name}</strong>
+                      <StatusBadge tone={statusTone(job.status)}>{job.statusLabel}</StatusBadge>
+                    </span>
+                    <span className="block text-xs text-slate-500 mt-1.5">{stageNames[job.stage] ?? job.stage} · {job.datasetCount ?? 0} 口井 · {job.config?.formationGroup || '历史全井'} · {job.config?.modelName}</span>
+                    <span className="block text-[11px] text-slate-400 mt-1 truncate">{job.latestMessage || '等待状态更新'}</span>
+                  </span>
+                  <span className="flex items-center gap-2 self-center">
+                    <span className="font-mono text-xs text-slate-500">{Math.round(job.progress)}%</span>
+                    <ChevronRight size={16} className="text-slate-300" />
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </SurfaceCard>
+
+        <SurfaceCard
+          title={selectedJob?.name ?? '任务详情'}
+          description={selectedJob ? `${stageNames[selectedJob.stage] ?? selectedJob.stage} · ${selectedJob.latestMessage ?? ''}` : '从左侧选择任务查看指标和运行日志。'}
+          headerExtra={selectedJob && (
+            <div className="flex gap-2">
+              {!terminalStatuses.has(selectedJob.status) && <SecondaryButton size="sm" icon={Square} onClick={() => cancelTrainingJob(selectedJob.id).then(loadJobs)}>取消</SecondaryButton>}
+              {['failed', 'canceled'].includes(selectedJob.status) && <SecondaryButton size="sm" icon={RotateCcw} onClick={() => retryTrainingJob(selectedJob.id).then((x) => { setSelectedJobId(x.id); loadJobs(); })}>重试</SecondaryButton>}
+            </div>
+          )}
+        >
+          {!selectedJob ? (
+            <div className="h-80 flex items-center justify-center text-sm text-slate-400"><Cpu size={24} className="mr-2" />等待选择任务</div>
+          ) : (
+            <div className="space-y-5">
+              <div className="grid grid-cols-4 gap-px bg-oil-border border border-oil-border">
+                {[
+                  ['阶段', stageNames[selectedJob.stage] ?? selectedJob.stage],
+                  ['进度', `${Math.round(selectedJob.progress)}%`],
+                  ['地层组', selectedJob.config?.formationGroup || '历史全井'],
+                  ['模型', selectedJob.config?.modelName ?? '—'],
+                ].map(([label, value]) => (
+                  <div key={label} className="bg-white p-3"><p className="text-[10px] uppercase tracking-widest text-slate-400">{label}</p><p className="text-sm font-medium text-slate-800 mt-1">{value}</p></div>
+                ))}
+              </div>
+
+              {epochSeries.length > 0 && (
+                <div>
+                  <p className="text-xs font-medium text-slate-500 mb-2">Epoch Loss</p>
+                  <div className="h-44 border border-oil-border p-2">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={epochSeries}>
+                        <XAxis dataKey="key" hide /><YAxis width={36} tick={{ fontSize: 10 }} />
+                        <Tooltip /><Line type="monotone" dataKey="trainLoss" stroke="#374151" dot={false} />
+                        <Line type="monotone" dataKey="valLoss" stroke="#c90000" dot={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
+
+              {foldMetrics.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead><tr className="text-left text-slate-400 border-b border-oil-border"><th className="py-2">验证井</th><th>Accuracy</th><th>Macro F1</th><th>Macro IoU</th><th>Best Epoch</th></tr></thead>
+                    <tbody>{foldMetrics.map((metric) => <tr key={metric.id} className="border-b border-slate-100"><td className="py-2 font-medium">{metric.wellName}</td><td>{Number(metric.metrics.accuracy).toFixed(4)}</td><td>{Number(metric.metrics.macroF1).toFixed(4)}</td><td>{Number(metric.metrics.macroIoU).toFixed(4)}</td><td>{metric.metrics.bestEpoch}</td></tr>)}</tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="bg-[#151515] text-stone-300 h-44 overflow-y-auto p-3 font-mono text-[11px] leading-5">
+                <div className="flex items-center gap-2 text-stone-500 mb-2"><Terminal size={13} />TASK EVENT STREAM</div>
+                {logs.length === 0 ? <p className="text-stone-600">等待 Worker 事件…</p> : logs.map((item) => <p key={item.id}><span className="text-red-400">[{item.stage ?? 'event'}]</span> {item.message}</p>)}
+              </div>
+            </div>
+          )}
+        </SurfaceCard>
       </div>
     </div>
   );

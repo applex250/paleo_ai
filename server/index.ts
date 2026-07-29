@@ -9,9 +9,17 @@ import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
 import { authRouter, requireAuth } from './auth';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
+import {
+  mlInternalRouter,
+  modelRouter,
+  predictionRouter,
+  sweepMlLeases,
+  trainingRouter,
+} from './ml';
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 2999);
+const HOST = process.env.HOST ?? (process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0');
 
 // 上传：前端把文件原始字节作为 body 发送（非 multipart）
 app.use('/api/datasets', express.raw({ type: '*/*', limit: '200mb' }));
@@ -141,6 +149,13 @@ app.use('/api/auth', authRouter());
 // ---- 数据编辑（锁 + 状态机）---- 需登录
 app.use('/api/annotation', requireAuth, annotationRouter());
 
+// ---- 单井训练 / 模型注册 / 批量推理 ----
+app.use('/api/training', requireAuth, trainingRouter());
+app.use('/api/models', requireAuth, modelRouter());
+app.use('/api/prediction', requireAuth, predictionRouter());
+// Worker 内部接口仅使用独立令牌，不使用浏览器会话。
+app.use('/api/internal/ml', mlInternalRouter());
+
 // 过期锁巡检：每 60s 扫一次，status=2→1 并清锁
 const sweepTimer = setInterval(() => {
   sweepExpiredLocks()
@@ -152,6 +167,15 @@ const sweepTimer = setInterval(() => {
     });
 }, 60_000);
 
+const mlSweepTimer = setInterval(() => {
+  try {
+    const n = sweepMlLeases();
+    if (n > 0) console.log(`[ml] 已恢复 ${n} 个租约过期任务`);
+  } catch (error) {
+    console.error('[ml] 租约巡检失败:', error);
+  }
+}, 30_000);
+
 // 生产：可选静态托管前端产物（默认关，由 Nginx 托管；开发/单进程直连时设 SERVE_STATIC=true）
 if (process.env.SERVE_STATIC === 'true') {
   const dist = path.resolve(process.cwd(), 'dist');
@@ -159,7 +183,7 @@ if (process.env.SERVE_STATIC === 'true') {
   console.log(`[api] 静态托管已开启: ${dist}`);
 }
 
-const server = app.listen(PORT, () => console.log(`[api] listening on :${PORT}`));
+const server = app.listen(PORT, HOST, () => console.log(`[api] listening on ${HOST}:${PORT}`));
 server.on('error', (e: NodeJS.ErrnoException) => {
   if (e.code === 'EADDRINUSE') {
     console.error(
@@ -175,6 +199,7 @@ server.on('error', (e: NodeJS.ErrnoException) => {
 const shutdown = async (sig: string) => {
   console.log(`[api] 收到 ${sig}，开始优雅关闭...`);
   clearInterval(sweepTimer);
+  clearInterval(mlSweepTimer);
   server.close(() => console.log('[api] HTTP 已关闭'));
   try {
     await flush();

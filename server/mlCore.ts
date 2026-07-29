@@ -1,0 +1,588 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import * as XLSX from 'xlsx';
+import { db } from './db';
+import { DATA_DIR } from './util';
+import {
+  REQUIRED_SHEET_CATEGORIES,
+  classifySheetNames,
+  collectWellNumbersFromMatrix,
+  matchSheetCategory,
+  normalizeHeaderCell,
+  normalizeHeaders,
+  type RequiredSheetCategory,
+} from '../shared/wellWorkbookSchema';
+
+const ML_REQUIRED_HEADERS: Record<RequiredSheetCategory, readonly string[]> = {
+  measuredCurves: ['井号', '深度'],
+  lithology: ['井号', '顶深', '底深', '岩性'],
+  formation: ['井号', '道名', '层号', '顶深', '底深'],
+  text: ['井号', '道名', '顶深', '底深', '文本'],
+};
+
+export const ML_ROOT = path.join(DATA_DIR, 'ml');
+export const TRAINING_ROOT = path.join(ML_ROOT, 'jobs');
+export const PREDICTION_ROOT = path.join(ML_ROOT, 'predictions');
+
+export const SUPPORTED_ML_MODELS = [
+  'cnn',
+  'lstm',
+  'cnnlstm',
+  'transformer',
+  'tcn',
+  'tcn_bilstm',
+  'tcn_bilstm_attn',
+  'tcn_bilstm_markov',
+] as const;
+
+export const SUPPORTED_TRAIN_CURVES = [
+  'CAL',
+  'BS',
+  'GR',
+  'RXO',
+  'RT',
+  'AC',
+  'TNPL',
+  'DEN',
+  'PE',
+  'DT',
+  'ZDEN',
+] as const;
+
+export interface MlTrainConfig {
+  formationGroup: string;
+  modelName: string;
+  numFeats: string[];
+  epochs: number;
+  lr: number;
+  weightDecay: number;
+  batchSize: number;
+  window: number;
+  stride: number;
+  seed: number;
+  device: 'cuda' | 'cpu';
+  useLithSegFeatures: boolean;
+  useClassWeights: boolean;
+  lossMode: string;
+  lambdaMap: number;
+  lambdaCons: number;
+}
+
+export const DEFAULT_ML_CONFIG: MlTrainConfig = {
+  formationGroup: '',
+  modelName: 'tcn_bilstm_markov',
+  numFeats: ['GR'],
+  epochs: 20,
+  lr: 2e-3,
+  weightDecay: 1e-4,
+  batchSize: 16,
+  window: 128,
+  stride: 64,
+  seed: 49,
+  device: 'cuda',
+  useLithSegFeatures: true,
+  useClassWeights: false,
+  lossMode: 'cls',
+  lambdaMap: 0.05,
+  lambdaCons: 0.02,
+};
+
+const finiteNumber = (value: unknown, fallback: number): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+export function normalizeMlConfig(raw: unknown): MlTrainConfig {
+  const input = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const config: MlTrainConfig = {
+    formationGroup: String(input.formationGroup ?? DEFAULT_ML_CONFIG.formationGroup).trim(),
+    modelName: String(input.modelName ?? DEFAULT_ML_CONFIG.modelName).trim().toLowerCase(),
+    numFeats: Array.isArray(input.numFeats)
+      ? [...new Set(input.numFeats.map((x) => String(x).trim().toUpperCase()).filter(Boolean))]
+      : [...DEFAULT_ML_CONFIG.numFeats],
+    epochs: Math.trunc(finiteNumber(input.epochs, DEFAULT_ML_CONFIG.epochs)),
+    lr: finiteNumber(input.lr, DEFAULT_ML_CONFIG.lr),
+    weightDecay: finiteNumber(input.weightDecay, DEFAULT_ML_CONFIG.weightDecay),
+    batchSize: Math.trunc(finiteNumber(input.batchSize, DEFAULT_ML_CONFIG.batchSize)),
+    window: Math.trunc(finiteNumber(input.window, DEFAULT_ML_CONFIG.window)),
+    stride: Math.trunc(finiteNumber(input.stride, DEFAULT_ML_CONFIG.stride)),
+    seed: Math.trunc(finiteNumber(input.seed, DEFAULT_ML_CONFIG.seed)),
+    device: input.device === 'cpu' ? 'cpu' : 'cuda',
+    useLithSegFeatures: input.useLithSegFeatures !== false,
+    useClassWeights: input.useClassWeights === true,
+    lossMode: String(input.lossMode ?? DEFAULT_ML_CONFIG.lossMode).trim().toLowerCase(),
+    lambdaMap: finiteNumber(input.lambdaMap, DEFAULT_ML_CONFIG.lambdaMap),
+    lambdaCons: finiteNumber(input.lambdaCons, DEFAULT_ML_CONFIG.lambdaCons),
+  };
+  if (!(SUPPORTED_ML_MODELS as readonly string[]).includes(config.modelName)) {
+    throw new Error(`不支持的模型架构：${config.modelName}`);
+  }
+  if (
+    config.numFeats.length === 0 ||
+    config.numFeats.some((x) => !(SUPPORTED_TRAIN_CURVES as readonly string[]).includes(x))
+  ) {
+    throw new Error('训练特征曲线无效');
+  }
+  if (config.epochs < 1 || config.epochs > 500) throw new Error('Epoch 必须在 1..500');
+  if (config.batchSize < 1 || config.batchSize > 1024) throw new Error('Batch 必须在 1..1024');
+  if (config.window < 16 || config.window > 4096) throw new Error('窗口必须在 16..4096');
+  if (config.stride < 1 || config.stride > config.window) throw new Error('步长必须在 1..窗口');
+  if (!(config.lr > 0) || !(config.weightDecay >= 0)) throw new Error('学习率或权重衰减无效');
+  return config;
+}
+
+export interface MlDatasetRow {
+  id: number;
+  name: string;
+  project: string;
+  status: number;
+  storedFile: string;
+}
+
+export function selectDatasetRows(
+  ids: number[],
+  options: { project?: string; completedOnly?: boolean } = {},
+): MlDatasetRow[] {
+  const cleanIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+  if (cleanIds.length === 0) return [];
+  const placeholders = cleanIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT id, name, project, status, stored_file AS storedFile
+       FROM danjing_dataset WHERE id IN (${placeholders})`,
+    )
+    .all(...cleanIds) as unknown as MlDatasetRow[];
+  return rows.filter((row) => {
+    if (options.completedOnly && row.status !== 3) return false;
+    if (options.project != null && row.project !== options.project) return false;
+    return true;
+  });
+}
+
+const sheetMatrix = (workbook: XLSX.WorkBook, name: string): unknown[][] =>
+  XLSX.utils.sheet_to_json(workbook.Sheets[name], {
+    header: 1,
+    raw: true,
+    defval: null,
+    blankrows: false,
+  }) as unknown[][];
+
+const median = (values: number[]): number => {
+  if (values.length === 0) return Number.NaN;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+export interface WellPreflightSummary {
+  datasetId: number;
+  datasetName: string;
+  wellName: string;
+  rows: number;
+  depthMin: number;
+  depthMax: number;
+  depthStepMedian: number;
+  formationGroup: string;
+  intervals: Array<{ top: number; bottom: number }>;
+  selectedRows: number;
+  windowCount: number;
+  labels: string[];
+}
+
+export interface FormationGroupWellSummary {
+  datasetId: number;
+  datasetName: string;
+  wellName: string;
+  intervals: Array<{ top: number; bottom: number }>;
+}
+
+export interface FormationGroupOption {
+  name: string;
+  coveredWellCount: number;
+  totalWellCount: number;
+  available: boolean;
+  wells: FormationGroupWellSummary[];
+}
+
+export interface FormationGroupsResult {
+  groups: FormationGroupOption[];
+  errors: string[];
+}
+
+export interface MlPreflightResult {
+  ok: boolean;
+  config: MlTrainConfig;
+  errors: string[];
+  warnings: string[];
+  wells: WellPreflightSummary[];
+  labelNames: string[];
+}
+
+interface NamedDepthInterval {
+  name: string;
+  top: number;
+  bottom: number;
+  order: number;
+}
+
+function parseNamedIntervals(
+  matrix: unknown[][],
+  trackName: string,
+  valueHeader: string,
+): NamedDepthInterval[] {
+  const headers = normalizeHeaders(matrix[0]);
+  const trackIndex = headers.indexOf('道名');
+  const valueIndex = headers.indexOf(valueHeader);
+  const topIndex = headers.indexOf('顶深');
+  const bottomIndex = headers.indexOf('底深');
+  if ([trackIndex, valueIndex, topIndex, bottomIndex].some((index) => index < 0)) return [];
+  const intervals: NamedDepthInterval[] = [];
+  for (let index = 1; index < matrix.length; index++) {
+    const values = matrix[index] ?? [];
+    if (normalizeHeaderCell(values[trackIndex]) !== trackName) continue;
+    const name = normalizeHeaderCell(values[valueIndex]);
+    const top = Number(values[topIndex]);
+    const bottom = Number(values[bottomIndex]);
+    if (!name || !Number.isFinite(top) || !Number.isFinite(bottom) || bottom <= top) continue;
+    intervals.push({ name, top, bottom, order: index });
+  }
+  return intervals.sort((a, b) => a.top - b.top || a.order - b.order);
+}
+
+function intervalValueAtDepth(intervals: NamedDepthInterval[], depth: number): string | null {
+  let matched: NamedDepthInterval | null = null;
+  for (const interval of intervals) {
+    if (interval.top > depth) break;
+    if (depth <= interval.bottom) matched = interval;
+  }
+  return matched?.name ?? null;
+}
+
+function countWindows(depths: number[], window: number, stride: number): number {
+  if (depths.length < window) return 0;
+  const sorted = [...depths].sort((a, b) => a - b);
+  const positiveDiffs = sorted.slice(1).map((depth, index) => depth - sorted[index]).filter((x) => x > 0);
+  const expectedStep = median(positiveDiffs);
+  const gapThreshold = Number.isFinite(expectedStep) ? expectedStep * 1.5 + 1e-9 : Number.POSITIVE_INFINITY;
+  let total = 0;
+  let sequenceLength = 1;
+  const flush = () => {
+    if (sequenceLength >= window) total += Math.floor((sequenceLength - window) / stride) + 1;
+  };
+  for (let index = 1; index < sorted.length; index++) {
+    if (sorted[index] - sorted[index - 1] > gapThreshold) {
+      flush();
+      sequenceLength = 1;
+    } else {
+      sequenceLength++;
+    }
+  }
+  flush();
+  return total;
+}
+
+function workbookSheets(
+  row: MlDatasetRow,
+  errors: string[],
+): { workbook: XLSX.WorkBook; actualSheets: Map<RequiredSheetCategory, string>; wellName: string } | null {
+  const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+  if (!fs.existsSync(filePath)) {
+    errors.push(`${row.name}：源文件不存在`);
+    return null;
+  }
+  let workbook: XLSX.WorkBook;
+  try {
+    workbook = XLSX.read(fs.readFileSync(filePath), { type: 'buffer', cellDates: false });
+  } catch (error) {
+    errors.push(`${row.name}：无法读取 XLSX（${String(error)}）`);
+    return null;
+  }
+  const classified = classifySheetNames(workbook.SheetNames);
+  const actualSheets = new Map<RequiredSheetCategory, string>();
+  for (const category of REQUIRED_SHEET_CATEGORIES) {
+    const matches = classified.byCategory[category] ?? [];
+    if (matches.length !== 1) {
+      errors.push(`${row.name}：${category} 分类 Sheet 数量应为 1，实际为 ${matches.length}`);
+      continue;
+    }
+    actualSheets.set(category, matches[0]);
+    const matrix = sheetMatrix(workbook, matches[0]);
+    const headerSet = new Set(normalizeHeaders(matrix[0]));
+    const missing = ML_REQUIRED_HEADERS[category].filter((header) => !headerSet.has(header));
+    if (missing.length) errors.push(`${row.name}/${matches[0]}：缺少表头 ${missing.join('、')}`);
+  }
+  if (actualSheets.size !== REQUIRED_SHEET_CATEGORIES.length) return null;
+  const allWells = new Set<string>();
+  for (const sheetName of actualSheets.values()) {
+    for (const well of collectWellNumbersFromMatrix(sheetMatrix(workbook, sheetName))) allWells.add(well);
+  }
+  if (allWells.size !== 1) {
+    errors.push(`${row.name}：工作簿必须且只能包含一口井，检测到 ${[...allWells].join('、') || '0 口'}`);
+  }
+  return { workbook, actualSheets, wellName: [...allWells][0] ?? row.name };
+}
+
+function inspectWorkbook(
+  row: MlDatasetRow,
+  config: MlTrainConfig,
+  errors: string[],
+  warnings: string[],
+): WellPreflightSummary | null {
+  const context = workbookSheets(row, errors);
+  if (!context) return null;
+  const { workbook, actualSheets, wellName } = context;
+
+  const formationSheet = actualSheets.get('formation') as string;
+  const formationIntervals = parseNamedIntervals(sheetMatrix(workbook, formationSheet), '组', '层号');
+  const selectedIntervals = formationIntervals
+    .filter((interval) => interval.name === config.formationGroup)
+    .map(({ top, bottom }) => ({ top, bottom }));
+  if (selectedIntervals.length === 0) {
+    errors.push(`${row.name}：不存在地层组“${config.formationGroup}”`);
+  }
+
+  const textSheet = actualSheets.get('text') as string;
+  const faciesIntervals = parseNamedIntervals(sheetMatrix(workbook, textSheet), '微相', '文本');
+
+  const curveSheet = actualSheets.get('measuredCurves') as string;
+  const curveMatrix = sheetMatrix(workbook, curveSheet);
+  const curveHeaders = normalizeHeaders(curveMatrix[0]);
+  const depthIndex = curveHeaders.indexOf('深度');
+  const featureIndexes = config.numFeats.map((feature) => [feature, curveHeaders.indexOf(feature)] as const);
+  for (const [feature, index] of featureIndexes) {
+    if (index < 0) errors.push(`${row.name}：缺少选定训练曲线 ${feature}`);
+  }
+  if (depthIndex < 0 || featureIndexes.some(([, index]) => index < 0)) return null;
+
+  const scopedDepths: number[] = [];
+  const labelledDepths: number[] = [];
+  const labels = new Set<string>();
+  let invalidCurveRows = 0;
+  for (let index = 1; index < curveMatrix.length; index++) {
+    const values = curveMatrix[index] ?? [];
+    if (normalizeHeaderCell(values[depthIndex]) === '深度') continue;
+    const depth = Number(values[depthIndex]);
+    if (!Number.isFinite(depth)) continue;
+    if (intervalValueAtDepth(formationIntervals, depth) !== config.formationGroup) continue;
+    scopedDepths.push(depth);
+    const label = intervalValueAtDepth(faciesIntervals, depth);
+    if (!label) continue;
+    labelledDepths.push(depth);
+    labels.add(label);
+    for (const [, featureIndex] of featureIndexes) {
+      const value = values[featureIndex];
+      if (value == null || String(value).trim() === '' || !Number.isFinite(Number(value))) {
+        invalidCurveRows++;
+        break;
+      }
+    }
+  }
+  if (scopedDepths.length === 0 && selectedIntervals.length > 0) {
+    errors.push(`${row.name}：地层组“${config.formationGroup}”与测井曲线没有有效深度交集`);
+  }
+  if (labels.size === 0) {
+    errors.push(`${row.name}：地层组“${config.formationGroup}”没有可训练的“微相”标签`);
+  }
+  const windowCount = countWindows(labelledDepths, config.window, config.stride);
+  if (windowCount === 0) {
+    errors.push(`${row.name}：地层组“${config.formationGroup}”有效连续深度点不足窗口 ${config.window}`);
+  }
+  if (invalidCurveRows > 0) {
+    errors.push(`${row.name}：地层组“${config.formationGroup}”内 ${invalidCurveRows} 行选定训练曲线为空或非数值`);
+  }
+  const diffs: number[] = [];
+  let duplicateCount = 0;
+  let descending = false;
+  for (let index = 1; index < scopedDepths.length; index++) {
+    const diff = scopedDepths[index] - scopedDepths[index - 1];
+    if (diff === 0) duplicateCount++;
+    if (diff < 0) descending = true;
+    if (diff > 0) diffs.push(diff);
+  }
+  if (descending) errors.push(`${row.name}：测井曲线深度不是升序`);
+  if (duplicateCount > 0) errors.push(`${row.name}：存在 ${duplicateCount} 个重复深度点`);
+  const depthStepMedian = median(diffs);
+  if (Number.isFinite(depthStepMedian) && Math.abs(depthStepMedian - 0.125) > 0.001) {
+    warnings.push(`${row.name}：深度采样中位步长 ${depthStepMedian.toFixed(4)}m，与建议 0.125m 不一致`);
+  }
+
+  return {
+    datasetId: row.id,
+    datasetName: row.name,
+    wellName,
+    rows: labelledDepths.length,
+    depthMin: labelledDepths.length ? Math.min(...labelledDepths) : Number.NaN,
+    depthMax: labelledDepths.length ? Math.max(...labelledDepths) : Number.NaN,
+    depthStepMedian,
+    formationGroup: config.formationGroup,
+    intervals: selectedIntervals,
+    selectedRows: labelledDepths.length,
+    windowCount,
+    labels: [...labels].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+  };
+}
+
+export function listFormationGroups(project: string, datasetIds: number[]): FormationGroupsResult {
+  const errors: string[] = [];
+  const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
+  const rows = selectDatasetRows(ids, { project, completedOnly: true });
+  if (!project.trim()) errors.push('项目不能为空');
+  if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
+  const perWell = rows.map((row) => {
+    const context = workbookSheets(row, errors);
+    if (!context) return null;
+    const formationSheet = context.actualSheets.get('formation') as string;
+    const intervals = parseNamedIntervals(sheetMatrix(context.workbook, formationSheet), '组', '层号');
+    if (intervals.length === 0) errors.push(`${row.name}：地层单位道没有有效的“组”区间`);
+    const groups = new Map<string, Array<{ top: number; bottom: number }>>();
+    for (const interval of intervals) {
+      const list = groups.get(interval.name) ?? [];
+      list.push({ top: interval.top, bottom: interval.bottom });
+      groups.set(interval.name, list);
+    }
+    return { row, wellName: context.wellName, groups };
+  }).filter((item): item is NonNullable<typeof item> => Boolean(item));
+  const names = [...new Set(perWell.flatMap((item) => [...item.groups.keys()]))]
+    .sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  return {
+    errors,
+    groups: names.map((name) => {
+      const wells = perWell
+        .filter((item) => item.groups.has(name))
+        .map((item) => ({
+          datasetId: item.row.id,
+          datasetName: item.row.name,
+          wellName: item.wellName,
+          intervals: item.groups.get(name) ?? [],
+        }));
+      return {
+        name,
+        coveredWellCount: wells.length,
+        totalWellCount: ids.length,
+        available: ids.length >= 2 && wells.length === ids.length,
+        wells,
+      };
+    }),
+  };
+}
+
+export function validatePredictionFormationScope(
+  rows: MlDatasetRow[],
+  formationGroup: string,
+  numFeats: string[],
+  window: number,
+): string[] {
+  if (!formationGroup) return [];
+  const errors: string[] = [];
+  for (const row of rows) {
+    const context = workbookSheets(row, errors);
+    if (!context) continue;
+    const formationSheet = context.actualSheets.get('formation') as string;
+    const formationIntervals = parseNamedIntervals(
+      sheetMatrix(context.workbook, formationSheet),
+      '组',
+      '层号',
+    );
+    if (!formationIntervals.some((interval) => interval.name === formationGroup)) {
+      errors.push(`${row.name}：不存在模型要求的地层组“${formationGroup}”`);
+      continue;
+    }
+    const curveSheet = context.actualSheets.get('measuredCurves') as string;
+    const matrix = sheetMatrix(context.workbook, curveSheet);
+    const headers = normalizeHeaders(matrix[0]);
+    const depthIndex = headers.indexOf('深度');
+    const featureIndexes = numFeats.map((feature) => [feature, headers.indexOf(feature)] as const);
+    const missing = featureIndexes.filter(([, index]) => index < 0).map(([feature]) => feature);
+    if (depthIndex < 0 || missing.length > 0) {
+      errors.push(`${row.name}：缺少模型推理曲线 ${missing.join('、') || '深度'}`);
+      continue;
+    }
+    const depths: number[] = [];
+    let invalid = 0;
+    for (let index = 1; index < matrix.length; index++) {
+      const values = matrix[index] ?? [];
+      const depth = Number(values[depthIndex]);
+      if (!Number.isFinite(depth) || intervalValueAtDepth(formationIntervals, depth) !== formationGroup) continue;
+      depths.push(depth);
+      if (featureIndexes.some(([, featureIndex]) => {
+        const value = values[featureIndex];
+        return value == null || String(value).trim() === '' || !Number.isFinite(Number(value));
+      })) invalid++;
+    }
+    if (countWindows(depths, window, window) === 0) {
+      errors.push(`${row.name}：地层组“${formationGroup}”有效连续深度点不足窗口 ${window}`);
+    }
+    if (invalid > 0) {
+      errors.push(`${row.name}：地层组“${formationGroup}”内 ${invalid} 行模型曲线为空或非数值`);
+    }
+  }
+  return errors;
+}
+
+export function preflightTraining(
+  project: string,
+  datasetIds: number[],
+  rawConfig: unknown,
+): MlPreflightResult {
+  const config = normalizeMlConfig(rawConfig);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
+  if (!project.trim()) errors.push('项目不能为空');
+  if (ids.length < 2) errors.push('LOWOCV 至少选择 2 口已完成标注井');
+  if (!config.formationGroup) errors.push('必须选择一个地层组');
+  const rows = selectDatasetRows(ids, { project, completedOnly: true });
+  if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
+  const wells = config.formationGroup
+    ? rows
+      .map((row) => inspectWorkbook(row, config, errors, warnings))
+      .filter((x): x is WellPreflightSummary => Boolean(x))
+    : [];
+  const duplicateWellNames = wells
+    .map((x) => x.wellName)
+    .filter((name, index, all) => all.indexOf(name) !== index);
+  if (duplicateWellNames.length) errors.push(`选择中存在重复井号：${[...new Set(duplicateWellNames)].join('、')}`);
+  const allLabels = new Set(wells.flatMap((well) => well.labels));
+  for (const well of wells) {
+    const trainLabels = new Set(wells.filter((x) => x.datasetId !== well.datasetId).flatMap((x) => x.labels));
+    const missing = well.labels.filter((label) => !trainLabels.has(label));
+    if (missing.length) errors.push(`${well.wellName} 含其他训练井未覆盖的微相：${missing.join('、')}`);
+  }
+  return {
+    ok: errors.length === 0,
+    config,
+    errors,
+    warnings,
+    wells,
+    labelNames: [...allLabels].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+  };
+}
+
+export function sha256File(filePath: string): string {
+  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+export function snapshotDatasets(
+  rows: MlDatasetRow[],
+  inputDir: string,
+): Array<MlDatasetRow & { wellName: string; snapshotFile: string; fileHash: string }> {
+  fs.mkdirSync(inputDir, { recursive: true });
+  return rows.map((row) => {
+    const source = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+    const target = path.join(inputDir, `${row.id}.xlsx`);
+    fs.copyFileSync(source, target);
+    const workbook = XLSX.read(fs.readFileSync(target), { type: 'buffer', cellDates: false });
+    const wells = new Set<string>();
+    for (const sheetName of workbook.SheetNames) {
+      if (!matchSheetCategory(sheetName)) continue;
+      for (const well of collectWellNumbersFromMatrix(sheetMatrix(workbook, sheetName))) wells.add(well);
+    }
+    return {
+      ...row,
+      wellName: [...wells][0] ?? row.name,
+      snapshotFile: target,
+      fileHash: sha256File(target),
+    };
+  });
+}

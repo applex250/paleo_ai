@@ -90,6 +90,130 @@ db.exec(`
   );
 `);
 
+// 单井机器学习任务、指标、模型与批量推理。
+// Express/SQLite 是任务状态唯一数据源；Python Worker 仅通过租约接口读写状态。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS training_jobs (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    project           TEXT NOT NULL,
+    config_json       TEXT NOT NULL,
+    label_map_json    TEXT NOT NULL DEFAULT '{}',
+    status            TEXT NOT NULL,
+    stage             TEXT NOT NULL,
+    progress          REAL NOT NULL DEFAULT 0,
+    latest_message    TEXT,
+    created_by        INTEGER NOT NULL,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    started_at        TEXT,
+    finished_at       TEXT,
+    worker_id         TEXT,
+    lease_expires_at  TEXT,
+    cancel_requested  INTEGER NOT NULL DEFAULT 0,
+    attempt           INTEGER NOT NULL DEFAULT 1,
+    retry_of          TEXT,
+    error             TEXT,
+    traceback         TEXT,
+    workspace         TEXT NOT NULL,
+    model_version_id  TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS training_job_datasets (
+    job_id         TEXT NOT NULL,
+    dataset_id     INTEGER NOT NULL,
+    well_name      TEXT,
+    project        TEXT NOT NULL,
+    file_hash      TEXT NOT NULL,
+    snapshot_file  TEXT NOT NULL,
+    PRIMARY KEY (job_id, dataset_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS training_metrics (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id        TEXT NOT NULL,
+    scope         TEXT NOT NULL,
+    fold_index    INTEGER,
+    well_name     TEXT,
+    epoch         INTEGER,
+    metrics_json  TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS model_versions (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    version          TEXT NOT NULL,
+    training_job_id  TEXT NOT NULL UNIQUE,
+    model_name       TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT '开发中',
+    deployed         INTEGER NOT NULL DEFAULT 0,
+    metrics_json     TEXT NOT NULL,
+    manifest_json    TEXT NOT NULL,
+    artifact_dir     TEXT NOT NULL,
+    created_by       INTEGER NOT NULL,
+    created_at       TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS prediction_jobs (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    model_version_id  TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    stage             TEXT NOT NULL,
+    progress          REAL NOT NULL DEFAULT 0,
+    latest_message    TEXT,
+    created_by        INTEGER NOT NULL,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    started_at        TEXT,
+    finished_at       TEXT,
+    worker_id         TEXT,
+    lease_expires_at  TEXT,
+    cancel_requested  INTEGER NOT NULL DEFAULT 0,
+    error             TEXT,
+    traceback         TEXT,
+    workspace         TEXT NOT NULL,
+    result_json       TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS prediction_job_datasets (
+    job_id         TEXT NOT NULL,
+    dataset_id     INTEGER NOT NULL,
+    well_name      TEXT,
+    project        TEXT,
+    file_hash      TEXT NOT NULL,
+    snapshot_file  TEXT NOT NULL,
+    PRIMARY KEY (job_id, dataset_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS ml_job_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    event_json  TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_training_jobs_status_created
+    ON training_jobs(status, created_at);
+  CREATE INDEX IF NOT EXISTS idx_training_metrics_job
+    ON training_metrics(job_id, id);
+  CREATE INDEX IF NOT EXISTS idx_prediction_jobs_status_created
+    ON prediction_jobs(status, created_at);
+  CREATE INDEX IF NOT EXISTS idx_ml_job_events_job
+    ON ml_job_events(job_id, id);
+`);
+
+const migrateMlTrainingColumns = (): void => {
+  const cols = db.prepare('PRAGMA table_info(training_jobs)').all() as Array<{ name: string }>;
+  if (!cols.some((column) => column.name === 'label_map_json')) {
+    db.exec(`ALTER TABLE training_jobs ADD COLUMN label_map_json TEXT NOT NULL DEFAULT '{}'`);
+  }
+};
+
+migrateMlTrainingColumns();
+
 /**
  * 一次性迁移：丢弃旧版「扁平微相名列表」规则表。
  * 旧规则无亚相归属，不得进入推荐路径；新库仅使用 [{ subPhase, microPhases[] }] 结构。
