@@ -95,6 +95,10 @@ class TrainConfig:
     tcn_channels: int = 128
     tcn_levels: int = 4
     tcn_kernel_size: int = 3
+    # plan §10.4 复现/吞吐模式：strict 确定性；fast 允许 cudnn benchmark + AMP。
+    reproducibility_mode: str = "strict"
+    # plan §10.3 混合精度："" 关闭 / "bf16" / "fp16"（仅 CUDA；CPU 强制关闭）。
+    amp_dtype: str = ""
 
 
 def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
@@ -110,6 +114,8 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
         "lossMode": "loss_mode",
         "lambdaMap": "lambda_map",
         "lambdaCons": "lambda_cons",
+        "reproducibilityMode": "reproducibility_mode",
+        "ampDtype": "amp_dtype",
     }
     data = {aliases.get(k, k): v for k, v in raw.items()}
     if "num_feats" in data:
@@ -117,6 +123,8 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
     allowed = set(TrainConfig.__dataclass_fields__)
     cfg = TrainConfig(**{k: v for k, v in data.items() if k in allowed})
     object.__setattr__(cfg, "formation_group", str(cfg.formation_group).strip())
+    object.__setattr__(cfg, "reproducibility_mode", str(cfg.reproducibility_mode).strip().lower() or "strict")
+    object.__setattr__(cfg, "amp_dtype", str(cfg.amp_dtype).strip().lower())
     if cfg.model_name not in SUPPORTED_MODELS:
         raise ValueError(f"不支持的模型架构: {cfg.model_name}")
     if not cfg.num_feats:
@@ -129,6 +137,13 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
         raise ValueError("stride 必须在 1..window")
     if not 1 <= cfg.batch_size <= 1024:
         raise ValueError("batch_size 必须在 1..1024")
+    if cfg.reproducibility_mode not in ("strict", "fast"):
+        raise ValueError("reproducibilityMode 必须为 strict 或 fast")
+    if cfg.amp_dtype and cfg.amp_dtype not in ("bf16", "fp16"):
+        raise ValueError("ampDtype 必须为空 / bf16 / fp16")
+    # CPU 不支持 AMP；强制关闭以免 autocast 报错。
+    if cfg.device == "cpu" and cfg.amp_dtype:
+        object.__setattr__(cfg, "amp_dtype", "")
     return cfg
 
 
@@ -141,15 +156,21 @@ def _check_cancel(cancelled: CancelFn) -> None:
         raise InterruptedError("任务已取消")
 
 
-def _seed(seed: int) -> None:
+def _seed(seed: int, mode: str = "strict") -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    if mode == "fast":
+        # plan §10.4 fast：允许 cudnn benchmark（吞吐优先），放弃严格确定性。
+        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = True
+        torch.use_deterministic_algorithms(False, warn_only=True)
+    else:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 def _cuda_memory_fraction() -> float:
@@ -564,7 +585,7 @@ def _train_fold(
     progress_start: float,
     progress_span: float,
 ) -> dict[str, Any]:
-    _seed(cfg.seed)
+    _seed(cfg.seed, cfg.reproducibility_mode)
     train_raw = all_df[all_df["井号"].astype(str) != val_well].copy()
     val_raw = all_df[all_df["井号"].astype(str) == val_well].copy()
     check_train_val_split(
@@ -603,8 +624,10 @@ def _train_fold(
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise ValueError(f"Fold {fold_index} 无有效训练或验证窗口")
     generator = torch.Generator().manual_seed(cfg.seed)
-    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, generator=generator)
-    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False)
+    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, generator=generator,
+                              pin_memory=device.startswith("cuda"))
+    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False,
+                            pin_memory=device.startswith("cuda"))
     model_kwargs = _model_kwargs(cfg, artifacts)
     model = build_model(cfg.model_name, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -625,7 +648,13 @@ def _train_fold(
 
     best_loss = math.inf
     best_epoch = 1
+    epochs_no_improve = 0
+    patience = int(os.environ.get("ML_EARLY_STOP_PATIENCE", "0") or 0)  # plan §11.1.3 早停；0=关闭
+    min_delta = 1e-4
     best_path = assert_within_root(out_dir, out_dir / fold_checkpoint_relpath(fold_index))
+    # plan §10.3：fp16 用 GradScaler（跨 epoch 复用）；bf16 不需要 scaler。
+    use_scaler = cfg.amp_dtype == "fp16" and isinstance(device, str) and device.startswith("cuda")
+    grad_scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
     for epoch in range(1, cfg.epochs + 1):
         _check_cancel(cancelled)
         train_loss, _ = run_one_epoch(
@@ -643,6 +672,9 @@ def _train_fold(
             allowed_mask=allowed_mask,
             lambda_map=cfg.lambda_map,
             lambda_cons=cfg.lambda_cons,
+            amp_dtype=cfg.amp_dtype,
+            grad_scaler=grad_scaler,
+            grad_clip=1.0,
         )
         val_loss, _ = run_one_epoch(
             model,
@@ -658,11 +690,23 @@ def _train_fold(
             allowed_mask=allowed_mask,
             lambda_map=cfg.lambda_map,
             lambda_cons=cfg.lambda_cons,
+            amp_dtype=cfg.amp_dtype,
         )
-        if np.isfinite(val_loss) and val_loss < best_loss:
+        if np.isfinite(val_loss) and val_loss < best_loss - min_delta:
             best_loss = float(val_loss)
             best_epoch = epoch
+            epochs_no_improve = 0
             torch.save(model.state_dict(), best_path)
+        else:
+            epochs_no_improve += 1
+            if patience and epochs_no_improve >= patience:
+                _emit(
+                    emit,
+                    stage="cross_validation",
+                    progress=progress_start + progress_span,
+                    message=f"Fold {fold_index} 早停于 epoch {epoch}（patience={patience}）",
+                )
+                break
         fold_fraction = ((epoch - 1) / cfg.epochs) * progress_span
         _emit(
             emit,
@@ -705,7 +749,7 @@ def _train_final(
     emit: EventFn,
     cancelled: CancelFn,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    _seed(cfg.seed)
+    _seed(cfg.seed, cfg.reproducibility_mode)
     train_df, _, artifacts = _prepare_frames(all_df, None, cfg)
     k = artifacts["K"]
     need_seg_id = "cons_b" in cfg.loss_mode
@@ -721,7 +765,8 @@ def _train_final(
         return_seg_id=need_seg_id,
     )
     generator = torch.Generator().manual_seed(cfg.seed)
-    loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, generator=generator)
+    loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, generator=generator,
+                        pin_memory=device.startswith("cuda"))
     model_kwargs = _model_kwargs(cfg, artifacts)
     model = build_model(cfg.model_name, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -739,6 +784,8 @@ def _train_final(
             n_facies=k,
         )
         allowed_mask = allowed_mask.to(device)
+    use_scaler = cfg.amp_dtype == "fp16" and isinstance(device, str) and device.startswith("cuda")
+    grad_scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if use_scaler else None
     last_loss = float("nan")
     for epoch in range(1, final_epochs + 1):
         _check_cancel(cancelled)
@@ -757,6 +804,9 @@ def _train_final(
             allowed_mask=allowed_mask,
             lambda_map=cfg.lambda_map,
             lambda_cons=cfg.lambda_cons,
+            amp_dtype=cfg.amp_dtype,
+            grad_scaler=grad_scaler,
+            grad_clip=1.0,
         )
         _emit(
             emit,
@@ -782,7 +832,7 @@ def run_training_job(
     fold_dir = workspace / "folds"
     artifact_dir = workspace / "artifacts"
     fold_dir.mkdir(parents=True, exist_ok=True)
-    _seed(cfg.seed)
+    _seed(cfg.seed, cfg.reproducibility_mode)
     device = _device(cfg.device)
     raw_label_map = payload.get("labelMap")
     if not isinstance(raw_label_map, dict) or not raw_label_map:

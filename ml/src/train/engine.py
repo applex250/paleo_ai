@@ -94,54 +94,70 @@ def run_one_epoch(
     allowed_mask=None,
     lambda_map: float = 0.0,
     lambda_cons: float = 0.0,
+    amp_dtype=None,           # plan §10.3：None/"bf16"/"fp16"，仅 CUDA 生效
+    grad_scaler=None,         # fp16 的 GradScaler（调用方创建并跨 epoch 复用）
+    grad_clip: float = 0.0,   # plan §10.3.5：梯度裁剪（>0 启用）
 ):
     model.train() if train_mode else model.eval()
     losses = []
     logs = {"Lcls": [], "Lmap": [], "Lcons": [], "Ltotal": []}
-    
+
     # 智能探测：当前模型是否带有 CRF 层
     actual_model = model.module if hasattr(model, "module") else model
     is_crf_model = hasattr(actual_model, "crf")
+
+    use_amp = amp_dtype in ("bf16", "fp16") and isinstance(device, str) and device.startswith("cuda")
+    amp_torch_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(amp_dtype) if use_amp else None
 
     with torch.set_grad_enabled(train_mode):
         for batch in loader:
             x_num, g_id, m_id, l_id, seg_id, y = unpack_batch(batch, device, need_seg_id)
 
-            if is_crf_model:
-                # ====== CRF 模型专用训练逻辑 ======
-                crf_loss, emissions = model(x_num, g_id, m_id, l_id, tags=y)
-                
-                # 如果配置了 map，继续复用 compute_loss_fn 计算 map 损失 (基于 emissions)
-                # 强行将 lambda_cons 设为 0，因为 CRF 已经接管了连续性约束
-                _, parts = compute_loss_fn(
-                    logits=emissions, y=y, lith_id=l_id, class_weights=class_weights,
-                    allowed_mask=allowed_mask, loss_mode=loss_mode,
-                    seg_id=seg_id, lambda_map=lambda_map, lambda_cons=0.0
-                )
-                
-                # 联合 Loss = CRF转移损失 + Macro-Map惩罚
-                loss = crf_loss.mean() + float(lambda_map) * parts["Lmap"]
-                
-                # 重写日志记录
-                parts["Lcls"] = crf_loss.mean().detach()
-                parts["Ltotal"] = loss.detach()
-                parts["Lcons"] = torch.tensor(0.0, device=device)
-            else:
-                # ====== 传统模型训练逻辑 (原封不动) ======
-                logits = model(x_num, g_id, m_id, l_id)
-                loss, parts = compute_loss_fn(
-                    logits=logits, y=y, lith_id=l_id, class_weights=class_weights,
-                    allowed_mask=allowed_mask, loss_mode=loss_mode,
-                    seg_id=seg_id, lambda_map=lambda_map, lambda_cons=lambda_cons
-                )
+            # plan §10.3：CUDA 下 autocast 包裹前向 + 损失；fp16 反向用 GradScaler。
+            with torch.autocast(device_type="cuda", dtype=amp_torch_dtype, enabled=use_amp):
+                if is_crf_model:
+                    # ====== CRF 模型专用训练逻辑 ======
+                    crf_loss, emissions = model(x_num, g_id, m_id, l_id, tags=y)
+
+                    # 如果配置了 map，继续复用 compute_loss_fn 计算 map 损失 (基于 emissions)
+                    # 强行将 lambda_cons 设为 0，因为 CRF 已经接管了连续性约束
+                    _, parts = compute_loss_fn(
+                        logits=emissions, y=y, lith_id=l_id, class_weights=class_weights,
+                        allowed_mask=allowed_mask, loss_mode=loss_mode,
+                        seg_id=seg_id, lambda_map=lambda_map, lambda_cons=0.0
+                    )
+
+                    # 联合 Loss = CRF转移损失 + Macro-Map惩罚
+                    loss = crf_loss.mean() + float(lambda_map) * parts["Lmap"]
+
+                    # 重写日志记录
+                    parts["Lcls"] = crf_loss.mean().detach()
+                    parts["Ltotal"] = loss.detach()
+                    parts["Lcons"] = torch.tensor(0.0, device=device)
+                else:
+                    # ====== 传统模型训练逻辑 (原封不动) ======
+                    logits = model(x_num, g_id, m_id, l_id)
+                    loss, parts = compute_loss_fn(
+                        logits=logits, y=y, lith_id=l_id, class_weights=class_weights,
+                        allowed_mask=allowed_mask, loss_mode=loss_mode,
+                        seg_id=seg_id, lambda_map=lambda_map, lambda_cons=lambda_cons
+                    )
 
             if train_mode:
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                # 建议加个裁剪，防止 CRF 早期梯度乱飞
-                if is_crf_model:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-                optimizer.step()
+                if grad_scaler is not None:
+                    grad_scaler.scale(loss).backward()
+                    if grad_clip > 0 or is_crf_model:
+                        grad_scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=(grad_clip or 5.0))
+                    grad_scaler.step(optimizer)
+                    grad_scaler.update()
+                else:
+                    loss.backward()
+                    clip = grad_clip or (5.0 if is_crf_model else 0.0)
+                    if clip > 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip)
+                    optimizer.step()
 
             losses.append(float(loss.detach().cpu()))
             for k in ["Lcls", "Lmap", "Lcons", "Ltotal"]:
