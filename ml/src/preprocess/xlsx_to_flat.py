@@ -28,6 +28,8 @@ from typing import List, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from .safe_paths import assert_within_root, sanitize_filename
+
 log = logging.getLogger(__name__)
 
 # ---------- 可调常量（与 config 对齐，函数内可被参数覆盖） ----------
@@ -262,7 +264,7 @@ def flatten_folder(
     log.info("C0 flatten: 发现 %d 个 xlsx 于 %s", len(files), in_dir)
     reports = []
 
-    for p in files:
+    for idx, p in enumerate(files):
         try:
             flat = flatten_one_well(
                 p,
@@ -271,8 +273,11 @@ def flatten_folder(
                 require_curves=require_curves,
                 formation_group=formation_group,
             )
+            # 输出文件名只来自可信来源（输入快照文件名），井号仅作为业务字段写入内容与汇总报告，
+            # 绝不进入磁盘文件名（plan §5.2.2 / §5.2.4）。
             well = str(flat[WELL_COL].iloc[0]) if len(flat) else p.stem
-            out_csv = out_dir / f"{well}.csv"
+            name_token = sanitize_filename(p.stem, fallback=f"well_{idx:03d}")
+            out_csv = assert_within_root(out_dir, out_dir / f"{name_token}.csv")
             flat.to_csv(out_csv, index=False, encoding="utf-8-sig")
 
             row = {

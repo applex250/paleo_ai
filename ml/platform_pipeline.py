@@ -41,6 +41,7 @@ from src.models.factory import build_model
 from src.preprocess.denoise import DEFAULT_RANGES, DEFAULT_SPIKE_CFG, denoise_folder
 from src.preprocess.label_map import map_facies
 from src.preprocess.merge import merge_folder
+from src.preprocess.safe_paths import assert_within_root, sanitize_filename
 from src.preprocess.xlsx_to_flat import flatten_folder
 from src.train.engine import compute_class_weights_from_train, run_one_epoch
 from src.train.losses import build_allowed_mask_from_train, compute_loss
@@ -520,6 +521,14 @@ def _predict_points(
     return avg_prob.argmax(axis=1), avg_prob.max(axis=1), truths
 
 
+def fold_checkpoint_relpath(fold_index: int) -> str:
+    """fold checkpoint 的相对文件名：仅按 fold_index 命名（plan §5.2.3）。
+
+    井号只写入指标 / manifest（``wellName``），绝不进入 checkpoint 文件名，避免井号路径穿越。
+    """
+    return f"fold_{fold_index:02d}.pt"
+
+
 def _train_fold(
     all_df: pd.DataFrame,
     val_well: str,
@@ -593,7 +602,7 @@ def _train_fold(
 
     best_loss = math.inf
     best_epoch = 1
-    best_path = out_dir / f"fold_{fold_index:02d}_{val_well}.pt"
+    best_path = assert_within_root(out_dir, out_dir / fold_checkpoint_relpath(fold_index))
     for epoch in range(1, cfg.epochs + 1):
         _check_cancel(cancelled)
         train_loss, _ = run_one_epoch(
@@ -896,7 +905,7 @@ def _write_prediction_workbooks(
 ) -> list[str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
-    for source in sorted(input_dir.glob("*.xlsx")):
+    for idx, source in enumerate(sorted(input_dir.glob("*.xlsx"))):
         wb = load_workbook(source)
         if "AI预测结果" in wb.sheetnames:
             del wb["AI预测结果"]
@@ -916,7 +925,9 @@ def _write_prediction_workbooks(
         subset = results[results["井号"].astype(str).isin(source_wells)]
         for row in subset[["井号", "深度", "预测值", "预测微相", "预测置信度"]].itertuples(index=False):
             ws.append(list(row))
-        target = output_dir / source.name
+        # 推理结果工作簿文件名清洗自上传快照名；井号在内容中，不进入文件名（plan §5.2.6）。
+        target_name = sanitize_filename(source.name, fallback=f"prediction_{idx:03d}.xlsx")
+        target = assert_within_root(output_dir, output_dir / target_name)
         wb.save(target)
         written.append(str(target))
     return written
