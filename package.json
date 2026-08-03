@@ -30,6 +30,7 @@
     "test:res": "tsx server/resourceLimits.selftest.ts",
     "test:snap": "tsx server/snapshotDedup.selftest.ts",
     "test:preflight": "tsx server/preflightCache.selftest.ts",
+    "test:retention": "tsx server/retentionCandidates.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {

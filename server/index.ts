@@ -1,6 +1,7 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { DATA_DIR, sanitize, listFiles } from './util';
 import {
   listDanjingScoped,
@@ -278,6 +279,98 @@ app.get('/api/ops/metrics', requireAuth, async (req, res) => {
     uploadedAt: new Date().toISOString(),
   };
   return send(res, 200, metrics);
+});
+
+// ---- 保留策略与清理（plan §14.2/§14.3，仅管理员；默认 dryRun）----
+const RETENTION_DAYS = {
+  failed: Math.max(0, Number(process.env.ML_RETENTION_FAILED_DAYS ?? 30)),
+  canceled: Math.max(0, Number(process.env.ML_RETENTION_CANCELED_DAYS ?? 30)),
+  completed: Math.max(0, Number(process.env.ML_RETENTION_COMPLETED_DAYS ?? 365)),
+};
+const retentionCandidates = (db: DatabaseSync) => {
+  const now = Date.now();
+  const referenced = new Set(
+    (db.prepare('SELECT training_job_id AS j FROM model_versions').all() as Array<{ j: string }>).map(
+      (r) => r.j,
+    ),
+  );
+  const out: Array<{ kind: string; table: string; id: string; status: string; ageDays: number; workspace: string; modelReferenced: boolean }> = [];
+  for (const { kind, table } of [
+    { kind: 'training', table: 'training_jobs' },
+    { kind: 'prediction', table: 'prediction_jobs' },
+  ]) {
+    const rows = db
+      .prepare(
+        `SELECT id, status, finished_at AS finishedAt, workspace FROM ${table} WHERE status IN ('completed','failed','canceled')`,
+      )
+      .all() as Array<{ id: string; status: string; finishedAt: string | null; workspace: string }>;
+    for (const r of rows) {
+      const modelRef = kind === 'training' && referenced.has(r.id);
+      if (modelRef) continue; // §14.3：仍被模型引用 → 不清理
+      if (!r.finishedAt) continue;
+      const ageDays = (now - new Date(r.finishedAt).getTime()) / 86_400_000;
+      const period = r.status === 'completed' ? RETENTION_DAYS.completed : RETENTION_DAYS[r.status as 'failed' | 'canceled'] ?? Infinity;
+      if (ageDays >= period) {
+        out.push({ kind, table, id: r.id, status: r.status, ageDays: Math.round(ageDays), workspace: r.workspace, modelReferenced: false });
+      }
+    }
+  }
+  return out;
+};
+app.post('/api/ops/retention/cleanup', requireAuth, async (req, res) => {
+  if (!resolveProjectScope(req.user!.id).admin) {
+    return send(res, 403, { error: '仅管理员可执行保留策略清理' });
+  }
+  const apply = req.query.apply === '1';
+  const { db } = await import('./db');
+  const cands = retentionCandidates(db);
+  if (!apply) {
+    return send(res, 200, {
+      dryRun: true,
+      retentionDays: RETENTION_DAYS,
+      count: cands.length,
+      candidates: cands.map((c) => ({ kind: c.kind, id: c.id, status: c.status, ageDays: c.ageDays })),
+    });
+  }
+  // §14.3 先标记（候选）后删除；逐任务再次校验「仍终态 + 未被模型引用」，防删除活跃/被引用工件。
+  let deleted = 0;
+  let skipped = 0;
+  for (const c of cands) {
+    const row = db.prepare(`SELECT status FROM ${c.table} WHERE id = ?`).get(c.id) as { status?: string } | undefined;
+    if (!row || !['completed', 'failed', 'canceled'].includes(row.status ?? '')) {
+      skipped += 1; // 已变活跃 → 跳过
+      continue;
+    }
+    if (c.kind === 'training') {
+      const ref = db.prepare('SELECT 1 AS x FROM model_versions WHERE training_job_id = ?').get(c.id);
+      if (ref) {
+        skipped += 1;
+        continue;
+      }
+    }
+    db.exec('BEGIN');
+    try {
+      if (c.kind === 'training') {
+        db.prepare('DELETE FROM training_metrics WHERE job_id = ?').run(c.id);
+        db.prepare('DELETE FROM training_job_datasets WHERE job_id = ?').run(c.id);
+      } else {
+        db.prepare('DELETE FROM prediction_job_datasets WHERE job_id = ?').run(c.id);
+      }
+      db.prepare('DELETE FROM ml_job_events WHERE job_id = ?').run(c.id);
+      db.prepare(`DELETE FROM ${c.table} WHERE id = ?`).run(c.id);
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      return send(res, 500, { error: `清理 ${c.id} 失败：${String(e)}` });
+    }
+    try {
+      fs.rmSync(c.workspace, { recursive: true, force: true });
+    } catch {
+      /* workspace 缺失则忽略 */
+    }
+    deleted += 1;
+  }
+  return send(res, 200, { dryRun: false, deleted, skipped, retentionDays: RETENTION_DAYS });
 });
 
 // ---- 数据编辑（锁 + 状态机）---- 需登录
