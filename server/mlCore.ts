@@ -674,6 +674,43 @@ export function sha256File(filePath: string): string {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+// 内容寻址快照存储（plan §12.2）：相同内容只存一份 canonical，任务输入目录硬链接到它，
+// 重复创建任务时新增磁盘接近 0（§12.3），而非每次复制全部 XLSX。
+const SNAPSHOT_STORE = path.join(ML_ROOT, 'snapshots');
+
+/** 内容寻址：返回 canonical 路径与 sha256；相同内容命中既有 canonical，不重复复制。 */
+export function ensureCanonicalSnapshot(sourcePath: string): { canonical: string; hash: string } {
+  fs.mkdirSync(SNAPSHOT_STORE, { recursive: true });
+  const hash = sha256File(sourcePath);
+  const canonical = path.join(SNAPSHOT_STORE, `${hash}.xlsx`);
+  if (!fs.existsSync(canonical)) {
+    // 原子写入：临时文件 → rename（引用建立前 canonical 即已就绪，§12.2.4）。
+    const tmp = `${canonical}.${process.pid}.${Date.now()}.tmp`;
+    fs.copyFileSync(sourcePath, tmp);
+    try {
+      fs.renameSync(tmp, canonical);
+    } catch {
+      // 跨进程/并发竞争：rename 失败则回退直接复制，并清理临时文件。
+      if (!fs.existsSync(canonical)) fs.copyFileSync(sourcePath, canonical);
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { canonical, hash };
+}
+
+/** 在任务输入目录建立到 canonical 的硬链接；不支持硬链接（跨文件系统）时回退复制。 */
+export function linkSnapshot(canonical: string, target: string): void {
+  try {
+    fs.linkSync(canonical, target);
+  } catch {
+    fs.copyFileSync(canonical, target);
+  }
+}
+
 export function snapshotDatasets(
   rows: MlDatasetRow[],
   inputDir: string,
@@ -681,8 +718,9 @@ export function snapshotDatasets(
   fs.mkdirSync(inputDir, { recursive: true });
   return rows.map((row) => {
     const source = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+    const { canonical, hash } = ensureCanonicalSnapshot(source); // §12.2 内容寻址去重
     const target = path.join(inputDir, `${row.id}.xlsx`);
-    fs.copyFileSync(source, target);
+    linkSnapshot(canonical, target); // 硬链接：0 额外字节；跨 fs 回退复制
     const workbook = XLSX.read(fs.readFileSync(target), { type: 'buffer', cellDates: false });
     const wells = new Set<string>();
     for (const sheetName of workbook.SheetNames) {
@@ -693,7 +731,7 @@ export function snapshotDatasets(
       ...row,
       wellName: [...wells][0] ?? row.name,
       snapshotFile: target,
-      fileHash: sha256File(target),
+      fileHash: hash,
     };
   });
 }

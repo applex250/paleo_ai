@@ -27,6 +27,7 @@
     "test:rbac": "tsx server/rbacMatrix.selftest.ts",
     "test:zip": "tsx server/zipPreflight.selftest.ts",
     "test:res": "tsx server/resourceLimits.selftest.ts",
+    "test:snap": "tsx server/snapshotDedup.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {
