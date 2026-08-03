@@ -29,6 +29,17 @@ const app = express();
 const PORT = Number(process.env.PORT ?? 2999);
 const HOST = process.env.HOST ?? (process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0');
 
+// 安全响应头（plan §14.5）：零依赖手动设置。Cookie 安全(HttpOnly/SameSite/Secure)由 auth.ts 控制。
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  // Cache-Control: API 响应不缓存（SSE/任务状态实时性）
+  if (res.getHeader('Cache-Control') == null) res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
 // 上传资源边界（plan §6.4.3）：默认体积上限 50MB（由 200MB 下调，仍 ≥ §15.3 的 35MB 用例），
 // 全局并发上传上限 4，均可经环境变量覆盖。
 const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB ?? 50);
