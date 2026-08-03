@@ -7,7 +7,7 @@ import { runConvert } from './convert';
 import { isValidationFailure } from './convertCore';
 import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
-import { authRouter, requireAuth } from './auth';
+import { authRouter, requireAuth, bootstrapAuth } from './auth';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
 import {
   mlInternalRouter,
@@ -182,6 +182,9 @@ if (process.env.SERVE_STATIC === 'true') {
   app.use(express.static(dist));
   console.log(`[api] 静态托管已开启: ${dist}`);
 }
+
+// 启动期认证初始化（生产拒绝弱口令/默认账户；开发按 ALLOW_DEV_SEED_USERS / SEED_USER 初始化）。
+await bootstrapAuth();
 
 const server = app.listen(PORT, HOST, () => console.log(`[api] listening on ${HOST}:${PORT}`));
 server.on('error', (e: NodeJS.ErrnoException) => {

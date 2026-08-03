@@ -1,7 +1,8 @@
-// 最小登录系统：scrypt 密码 + 服务端 session（httpOnly cookie）+ requireAuth 中间件
-// 零新依赖，仅用 node:crypto + node:sqlite（db）。
+// 登录系统：异步 scrypt 密码 + 服务端 session（httpOnly cookie）+ requireAuth 中间件
+// + 登录限流（IP/用户名 + 指数退避）+ 默认账户治理（plan §6）。零新依赖。
 import express, { Router, type Request, Response, NextFunction } from 'express';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scrypt, timingSafeEqual, type BinaryLike } from 'node:crypto';
+import { promisify } from 'node:util';
 import { db } from './db';
 
 // 扩展 Express 的 Request，注入当前登录用户
@@ -21,25 +22,280 @@ const KEY_LEN = 64;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 天
 const COOKIE_NAME = 'sid';
 
+const scryptAsync = promisify(scrypt) as (
+  password: BinaryLike,
+  salt: BinaryLike,
+  keylen: number,
+) => Promise<Buffer>;
+
 const isoNow = (): string => new Date().toISOString();
 const isoPlus = (ms: number): string => new Date(Date.now() + ms).toISOString();
 
-// ---------- 密码哈希（scrypt，格式 salt:hash） ----------
-export const hashPassword = (pw: string): string => {
+// ---------- 密码哈希（异步 scrypt，格式 salt:hash；plan §6.3.1 不阻塞事件循环） ----------
+export const hashPassword = async (pw: string): Promise<string> => {
   const salt = randomBytes(16).toString('hex');
-  const hash = scryptSync(pw, salt, KEY_LEN).toString('hex');
+  const hash = (await scryptAsync(pw, salt, KEY_LEN)).toString('hex');
   return `${salt}:${hash}`;
 };
 
-export const verifyPassword = (pw: string, stored: string): boolean => {
+export const verifyPassword = async (pw: string, stored: string): Promise<boolean> => {
   const sep = stored.indexOf(':');
   if (sep < 0) return false;
   const salt = stored.slice(0, sep);
   const key = stored.slice(sep + 1);
-  const buf = scryptSync(pw, salt, KEY_LEN);
+  const buf = await scryptAsync(pw, salt, KEY_LEN);
   const storedBuf = Buffer.from(key, 'hex');
-  if (buf.length !== storedBuf.length) return false;
-  return timingSafeEqual(buf, storedBuf);
+  if ((buf as Buffer).length !== storedBuf.length) return false;
+  return timingSafeEqual(buf as Buffer, storedBuf);
+};
+
+// 用户不存在时仍跑一次 scrypt（对固定 dummy 哈希），均衡耗时，避免时序泄露用户名是否存在（§6.3.4）。
+let _dummyHash: Promise<string> | null = null;
+const dummyHash = (): Promise<string> => (_dummyHash ??= hashPassword('__equalize_timing__'));
+
+// ---------- 默认账户治理（plan §6.2） ----------
+const WEAK_PASSWORDS = new Set(['', 'changeme123', '12345', '123456', 'password', 'admin']);
+const isProduction = (): boolean => process.env.NODE_ENV === 'production';
+
+export const normalizeUsername = (username: string): string => String(username ?? '').trim().toLowerCase();
+
+// 默认开发预置（仅显式 ALLOW_DEV_SEED_USERS=true 时创建）。
+const DEFAULT_SEED_ENTRIES: ReadonlyArray<{ username: string; pass: string; displayName: string }> = [
+  { username: 'admin', pass: 'changeme123', displayName: '管理员' },
+  { username: 'user1', pass: '12345', displayName: '用户1' },
+  { username: 'user2', pass: '12345', displayName: '用户2' },
+  { username: 'user3', pass: '12345', displayName: '用户3' },
+  { username: 'user4', pass: '12345', displayName: '用户4' },
+  { username: 'user5', pass: '12345', displayName: '用户5' },
+];
+
+interface SeedEntry {
+  username: string;
+  pass: string;
+  displayName: string;
+}
+
+const parseSeedEnv = (raw: string | undefined): SeedEntry[] => {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((e) => {
+      const parts = e.split(':');
+      const username = (parts[0] ?? '').trim();
+      const pass = parts[1] ?? '';
+      const displayName = (parts[2] ?? '').trim() || username;
+      return { username, pass, displayName };
+    })
+    .filter((e) => e.username);
+};
+
+// 显式管理员初始化：优先 SEED_USER；其次 ADMIN_USERNAME/ADMIN_PASSWORD（§6.2.5 一次性初始化）。
+const collectExplicitSeed = (): SeedEntry[] => {
+  const fromSeedUser = parseSeedEnv(process.env.SEED_USER);
+  const adminUser = (process.env.ADMIN_USERNAME ?? '').trim();
+  const adminPass = process.env.ADMIN_PASSWORD ?? '';
+  if (adminUser && !fromSeedUser.some((e) => e.username === adminUser.toLowerCase())) {
+    fromSeedUser.push({ username: adminUser, pass: adminPass, displayName: adminUser });
+  }
+  return fromSeedUser;
+};
+
+/**
+ * 启动期认证初始化（替代旧的无条件 seedUsers）。由 index.ts 在 listen 前 await。
+ * - 生产：必须显式配置管理员；禁止弱口令；否则抛错拒绝启动（§6.2.1/§6.2.2）。
+ * - 开发：默认弱口令预置仅在 ALLOW_DEV_SEED_USERS=true 时创建（§6.2.3）；显式 SEED_USER 始终受理。
+ * - 日志只输出用户名，不输出密码（§6.2.5）。
+ */
+export const bootstrapAuth = async (): Promise<void> => {
+  const explicit = collectExplicitSeed();
+  const allowDevSeed = process.env.ALLOW_DEV_SEED_USERS === 'true';
+  const prod = isProduction();
+
+  if (prod) {
+    if (explicit.length === 0) {
+      throw new Error(
+        '[auth] 生产环境必须显式配置管理员初始化（SEED_USER 或 ADMIN_USERNAME/ADMIN_PASSWORD），拒绝使用默认账户启动',
+      );
+    }
+    for (const e of explicit) {
+      if (WEAK_PASSWORDS.has(e.pass)) {
+        throw new Error(`[auth] 生产环境禁止弱口令账户：${e.username}`);
+      }
+    }
+  }
+
+  const toCreate: SeedEntry[] = [];
+  if (prod) {
+    toCreate.push(...explicit);
+  } else if (allowDevSeed) {
+    toCreate.push(...DEFAULT_SEED_ENTRIES, ...explicit);
+  } else {
+    toCreate.push(...explicit);
+  }
+
+  if (toCreate.length === 0) {
+    // 无可建账户：不自动建弱口令；如已无任何用户，提示一次性初始化（不抛错，避免阻塞开发）。
+    const total = (
+      db.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }
+    ).n;
+    if (total === 0) {
+      console.warn('[auth] 当前无用户；请用 SEED_USER 或 ADMIN_USERNAME/ADMIN_PASSWORD 完成一次性管理员初始化');
+    }
+    return;
+  }
+
+  const existing = new Set(
+    (db.prepare('SELECT username FROM users').all() as Array<{ username: string }>).map(
+      (r) => r.username,
+    ),
+  );
+  const stmt = db.prepare(
+    'INSERT OR IGNORE INTO users (username, password_hash, display_name, created_at) VALUES (?, ?, ?, ?)',
+  );
+  const now = isoNow();
+  const created: string[] = [];
+  for (const e of toCreate) {
+    if (existing.has(e.username)) continue; // 已存在不重置密码
+    stmt.run(e.username, await hashPassword(e.pass), e.displayName, now);
+    created.push(e.username);
+  }
+  if (created.length > 0) {
+    // 仅输出用户名，不输出密码（§6.2.5）。
+    console.log(`[auth] 预置用户已创建：${created.join(', ')}（已存在用户不重置密码）`);
+  }
+};
+
+// ---------- 登录限流（plan §6.3.2-6.3.4） ----------
+interface FailCounter {
+  fails: number[]; // 窗口内失败时间戳（升序）
+  lastFail: number;
+  consecutive: number;
+}
+
+export class LoginThrottle {
+  private ip = new Map<string, FailCounter>();
+  private user = new Map<string, FailCounter>();
+  constructor(
+    private readonly opts: {
+      now?: () => number;
+      ipWindowMs?: number;
+      ipMax?: number;
+      userWindowMs?: number;
+      userMax?: number;
+      backoffThreshold?: number;
+      baseBackoffSec?: number;
+      maxBackoffSec?: number;
+    } = {},
+  ) {}
+
+  private get now(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+  private get ipWindowMs(): number {
+    return this.opts.ipWindowMs ?? 60_000;
+  }
+  private get ipMax(): number {
+    return this.opts.ipMax ?? 20;
+  }
+  private get userWindowMs(): number {
+    return this.opts.userWindowMs ?? 15 * 60_000;
+  }
+  private get userMax(): number {
+    return this.opts.userMax ?? 10;
+  }
+  private get backoffThreshold(): number {
+    return this.opts.backoffThreshold ?? 5;
+  }
+  private get baseBackoffSec(): number {
+    return this.opts.baseBackoffSec ?? 2;
+  }
+  private get maxBackoffSec(): number {
+    return this.opts.maxBackoffSec ?? 300;
+  }
+
+  private blockedFor(counter: FailCounter, windowMs: number, max: number): number {
+    const t = this.now;
+    counter.fails = counter.fails.filter((ts) => ts > t - windowMs);
+    // 窗口已清空且无近期失败 → 连续计数随窗口一起衰减，避免退避永久挂起。
+    if (counter.fails.length === 0 && counter.consecutive > 0 && t - counter.lastFail > windowMs) {
+      counter.consecutive = 0;
+    }
+    let retryAfterSec = 0;
+    if (counter.fails.length >= max) {
+      retryAfterSec = Math.max(retryAfterSec, Math.ceil((counter.fails[0] + windowMs - t) / 1000));
+    }
+    if (counter.consecutive >= this.backoffThreshold) {
+      const required = Math.min(
+        this.maxBackoffSec,
+        this.baseBackoffSec * 2 ** (counter.consecutive - this.backoffThreshold),
+      );
+      const sinceLast = (t - counter.lastFail) / 1000;
+      if (sinceLast < required) retryAfterSec = Math.max(retryAfterSec, Math.ceil(required - sinceLast));
+    }
+    return retryAfterSec;
+  }
+
+  private getCounter(store: Map<string, FailCounter>, key: string): FailCounter {
+    let c = store.get(key);
+    if (!c) {
+      c = { fails: [], lastFail: 0, consecutive: 0 };
+      store.set(key, c);
+    }
+    return c;
+  }
+
+  /** 返回是否放行；不放行时给出 Retry-After 秒。 */
+  check(ip: string, username: string | undefined): { allowed: boolean; retryAfterSec: number } {
+    const ipRetry = this.blockedFor(this.getCounter(this.ip, ip), this.ipWindowMs, this.ipMax);
+    const u = username ? normalizeUsername(username) : '';
+    const uRetry = u
+      ? this.blockedFor(this.getCounter(this.user, u), this.userWindowMs, this.userMax)
+      : 0;
+    const retryAfterSec = Math.max(ipRetry, uRetry);
+    return { allowed: retryAfterSec <= 0, retryAfterSec };
+  }
+
+  recordFailure(ip: string, username: string | undefined): void {
+    const t = this.now;
+    const bump = (store: Map<string, FailCounter>, key: string) => {
+      const c = this.getCounter(store, key);
+      c.fails = c.fails.filter((ts) => ts > t - this.userWindowMs); // 用较长窗口合并保留
+      c.fails.push(t);
+      c.lastFail = t;
+      c.consecutive += 1;
+    };
+    bump(this.ip, ip);
+    const u = username ? normalizeUsername(username) : '';
+    if (u) bump(this.user, u);
+  }
+
+  recordSuccess(ip: string, username: string | undefined): void {
+    this.ip.delete(ip);
+    const u = username ? normalizeUsername(username) : '';
+    if (u) this.user.delete(u);
+  }
+
+  /** 清空全部计数（仅用于测试隔离）。 */
+  reset(): void {
+    this.ip.clear();
+    this.user.clear();
+  }
+}
+
+export const loginThrottle = new LoginThrottle();
+
+const clientIp = (req: Request): string => {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0]!.trim();
+  return req.socket?.remoteAddress ?? 'unknown';
+};
+
+type AuthEventType = 'login_success' | 'login_failed' | 'login_throttled';
+const logAuthEvent = (type: AuthEventType, details: Record<string, unknown>): void => {
+  // 结构化日志：不含密码、Cookie、完整 session token（§6.3.5）。
+  console.log(JSON.stringify({ scope: 'auth', event: type, ...details }));
 };
 
 // ---------- 用户表访问 ----------
@@ -131,62 +387,41 @@ export const requireAuth = (req: Request, res: Response, next: NextFunction): vo
   next();
 };
 
-// ---------- 预置用户 ----------
-// 默认预置：admin + user1~user5（user1~5 密码均为 12345）。可用 SEED_USER 环境变量覆盖。
-// SEED_USER 格式：user1:pass1[:displayName],user2:pass2...
-const DEFAULT_SEED =
-  'admin:changeme123,user1:12345,user2:12345,user3:12345,user4:12345,user5:12345';
-// 每次启动都保证预置用户存在；已存在的跳过（不重置密码），缺失的才建。
-export const seedUsers = (): void => {
-  const seedRaw = (process.env.SEED_USER ?? DEFAULT_SEED).trim();
-  const entries = seedRaw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const existing = new Set(
-    (db.prepare('SELECT username FROM users').all() as Array<{ username: string }>).map(
-      (r) => r.username,
-    ),
-  );
-  const stmt = db.prepare(
-    'INSERT OR IGNORE INTO users (username, password_hash, display_name, created_at) VALUES (?, ?, ?, ?)',
-  );
-  const now = isoNow();
-  const created: string[] = [];
-  for (const e of entries) {
-    const parts = e.split(':');
-    const username = parts[0]?.trim();
-    if (!username || existing.has(username)) continue; // 已存在跳过，避免重复 hash
-    const pass = parts[1] ?? 'changeme123';
-    const displayName = parts[2]?.trim() || username;
-    stmt.run(username, hashPassword(pass), displayName, now);
-    created.push(username);
-  }
-  if (created.length > 0) {
-    console.log(
-      `[auth] 预置用户已创建：${created.join(', ')}（可用 SEED_USER 配置；已存在用户不重置密码）`,
-    );
-  }
-};
-seedUsers();
-
 // ---------- 路由 ----------
 export const authRouter = (): Router => {
   const r = Router();
   r.use(express.json());
 
   // POST /api/auth/login  { username, password }
-  r.post('/login', (req, res) => {
+  r.post('/login', async (req, res) => {
     const { username, password } = (req.body ?? {}) as { username?: string; password?: string };
+    const ip = clientIp(req);
     if (!username || !password) {
       return res.status(400).json({ error: '缺少用户名或密码' });
     }
+    const normUser = normalizeUsername(String(username));
+
+    const gate = loginThrottle.check(ip, normUser);
+    if (!gate.allowed) {
+      logAuthEvent('login_throttled', { username: normUser, ip, retryAfterSec: gate.retryAfterSec });
+      res.setHeader('Retry-After', String(gate.retryAfterSec));
+      return res.status(429).json({ error: `登录尝试过于频繁，请 ${gate.retryAfterSec} 秒后重试` });
+    }
+
     const u = findUserByName(String(username));
-    if (!u || !verifyPassword(String(password), u.passwordHash)) {
+    // 用户不存在也对 dummy 哈希跑 scrypt，均衡耗时（§6.3.4 不泄露用户名是否存在）。
+    const stored = u ? u.passwordHash : await dummyHash();
+    const ok = u ? await verifyPassword(String(password), stored) : false;
+    if (!u || !ok) {
+      loginThrottle.recordFailure(ip, normUser);
+      logAuthEvent('login_failed', { username: normUser, ip });
       return res.status(401).json({ error: '用户名或密码错误' });
     }
+
+    loginThrottle.recordSuccess(ip, normUser);
     const token = createSession(u.id);
     setSessionCookie(res, token);
+    logAuthEvent('login_success', { username: normUser, ip });
     return res.json({ user: { id: u.id, username: u.username, displayName: u.displayName } });
   });
 

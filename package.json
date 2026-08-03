@@ -18,6 +18,7 @@
     "test:ml-features": "python ml/lith_segments_selftest.py",
     "test:ml-flow": "tsx server/mlFlow.selftest.ts",
     "test:ml-paths": "python ml/path_safety_selftest.py",
+    "test:auth": "tsx server/auth.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {
