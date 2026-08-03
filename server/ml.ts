@@ -803,13 +803,29 @@ export const predictionRouter = (): Router => {
   return router;
 };
 
+// plan §9.3.2/§9.3.4：支持每 Worker 独立凭据与令牌轮换——ML_INTERNAL_TOKEN(S) 可为逗号分隔集合，
+// 每个 Worker 持其一；轮换时更新集合并重启 Worker。生产仍禁用默认 'dev-ml-token'。
+const validInternalTokens = (): Set<string> => {
+  const raw = `${process.env.ML_INTERNAL_TOKEN ?? ''},${process.env.ML_INTERNAL_TOKENS ?? ''}`;
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  );
+};
+const DEFAULT_INTERNAL_TOKEN = 'dev-ml-token';
+
 const internalAuth = (req: Request, res: Response, next: NextFunction): void => {
-  const configured = process.env.ML_INTERNAL_TOKEN ?? 'dev-ml-token';
-  if (process.env.NODE_ENV === 'production' && configured === 'dev-ml-token') {
-    res.status(503).json({ error: '生产环境未配置 ML_INTERNAL_TOKEN' });
+  const tokens = validInternalTokens();
+  const usingDefault =
+    tokens.size === 0 || (tokens.size === 1 && tokens.has(DEFAULT_INTERNAL_TOKEN));
+  if (process.env.NODE_ENV === 'production' && usingDefault) {
+    res.status(503).json({ error: '生产环境未配置 ML_INTERNAL_TOKEN(S)' });
     return;
   }
-  if (req.header('X-ML-Token') !== configured) {
+  const set = tokens.size > 0 ? tokens : new Set([DEFAULT_INTERNAL_TOKEN]);
+  if (!req.header('X-ML-Token') || !set.has(req.header('X-ML-Token') as string)) {
     res.status(401).json({ error: 'invalid ML token' });
     return;
   }
