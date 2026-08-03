@@ -99,6 +99,11 @@ class TrainConfig:
     reproducibility_mode: str = "strict"
     # plan §10.3 混合精度："" 关闭 / "bf16" / "fp16"（仅 CUDA；CPU 强制关闭）。
     amp_dtype: str = ""
+    # plan §10.2 DataLoader：num_workers 默认 0（Windows 多进程兼容回退；>0 需验证可启动）；
+    # persistent_workers/prefetch_factor 仅在 num_workers>0 时生效。
+    num_workers: int = 0
+    persistent_workers: bool = False
+    prefetch_factor: int = 2
 
 
 def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
@@ -116,6 +121,9 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
         "lambdaCons": "lambda_cons",
         "reproducibilityMode": "reproducibility_mode",
         "ampDtype": "amp_dtype",
+        "numWorkers": "num_workers",
+        "persistentWorkers": "persistent_workers",
+        "prefetchFactor": "prefetch_factor",
     }
     data = {aliases.get(k, k): v for k, v in raw.items()}
     if "num_feats" in data:
@@ -144,6 +152,10 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
     # CPU 不支持 AMP；强制关闭以免 autocast 报错。
     if cfg.device == "cpu" and cfg.amp_dtype:
         object.__setattr__(cfg, "amp_dtype", "")
+    # §10.2 DataLoader 参数校验
+    object.__setattr__(cfg, "num_workers", max(0, min(16, int(cfg.num_workers))))
+    object.__setattr__(cfg, "persistent_workers", bool(cfg.persistent_workers) and cfg.num_workers > 0)
+    object.__setattr__(cfg, "prefetch_factor", max(2, int(cfg.prefetch_factor)))
     return cfg
 
 
@@ -154,6 +166,22 @@ def _emit(emit: EventFn, **event: Any) -> None:
 def _check_cancel(cancelled: CancelFn) -> None:
     if cancelled():
         raise InterruptedError("任务已取消")
+
+
+def _data_loader(dataset, cfg: TrainConfig, *, shuffle: bool, generator=None) -> DataLoader:
+    """构造 DataLoader（plan §10.2）：num_workers/pin_memory/persistent_workers/prefetch_factor。
+    num_workers=0 为 Windows 兼容回退；>0 时启用 persistent_workers/prefetch_factor。"""
+    kwargs: dict[str, Any] = dict(
+        batch_size=cfg.batch_size,
+        shuffle=shuffle,
+        num_workers=cfg.num_workers,
+        pin_memory=cfg.device == "cuda",
+        generator=generator,
+    )
+    if cfg.num_workers > 0:
+        kwargs["persistent_workers"] = cfg.persistent_workers
+        kwargs["prefetch_factor"] = cfg.prefetch_factor
+    return DataLoader(dataset, **kwargs)
 
 
 def _seed(seed: int, mode: str = "strict") -> None:
@@ -638,10 +666,8 @@ def _train_fold(
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise ValueError(f"Fold {fold_index} 无有效训练或验证窗口")
     generator = torch.Generator().manual_seed(cfg.seed)
-    train_loader = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, generator=generator,
-                              pin_memory=device.startswith("cuda"))
-    val_loader = DataLoader(val_ds, batch_size=cfg.batch_size, shuffle=False,
-                            pin_memory=device.startswith("cuda"))
+    train_loader = _data_loader(train_ds, cfg, shuffle=True, generator=generator)
+    val_loader = _data_loader(val_ds, cfg, shuffle=False)
     model_kwargs = _model_kwargs(cfg, artifacts)
     model = build_model(cfg.model_name, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -784,8 +810,7 @@ def _train_final(
         return_seg_id=need_seg_id,
     )
     generator = torch.Generator().manual_seed(cfg.seed)
-    loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, generator=generator,
-                        pin_memory=device.startswith("cuda"))
+    loader = _data_loader(dataset, cfg, shuffle=True, generator=generator)
     model_kwargs = _model_kwargs(cfg, artifacts)
     model = build_model(cfg.model_name, **model_kwargs).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
