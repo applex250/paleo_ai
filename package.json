@@ -22,6 +22,7 @@
     "test:ml-aggregate": "python ml/predict_aggregate_selftest.py",
     "test:ml-expand": "python ml/expand_intervals_selftest.py",
     "test:ml-repair": "python ml/repair_selftest.py",
+    "test:ml-spike": "python ml/spike_selftest.py",
     "test:ml-amp": "python ml/amp_selftest.py",
     "test:auth": "tsx server/auth.selftest.ts",
     "test:auth-load": "tsx server/authLoad.selftest.ts",

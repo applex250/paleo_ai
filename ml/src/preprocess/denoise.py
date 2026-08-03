@@ -72,6 +72,59 @@ def _litho_stable(litho: np.ndarray, i: int) -> bool:
 
 
 def _spike_flags(values: np.ndarray, litho, col: str, cfg: dict) -> np.ndarray:
+    """向量化跳变检测（plan §11.3）：sliding_window_view + nanmedian 一次性计算每点窗口的中位数/MAD，
+    与逐点实现逐元素等价（窗口内有限值的中位数、|x-m| 的中位数、阈值与岩性三点一致门相同）。"""
+    n = len(values)
+    flags = np.zeros(n, dtype=bool)
+    if n < 3:
+        return flags
+    w = int(cfg["window"])
+    k = float(cfg["k"])
+    eps = float(cfg["eps"])
+
+    if col in RESISTIVITY_LOG10_COLS:
+        v = values.astype(float).copy()
+        v[v <= 0] = np.nan
+        v = np.log10(v)
+    else:
+        v = values.astype(float).copy()
+
+    # 岩性三点一致门（与 _litho_stable 等价的向量化掩码）。
+    stable = np.zeros(n, dtype=bool)
+    if litho is not None:
+        la = np.asarray(litho, dtype=float)
+        if la.shape == v.shape:
+            fin = np.isfinite(la)
+            stable[1:-1] = (
+                fin[:-2] & fin[1:-1] & fin[2:]
+                & (la[:-2] == la[1:-1]) & (la[1:-1] == la[2:])
+            )
+    if not stable.any():
+        return flags
+
+    # 用 NaN 填充两端，使 sliding_window_view 覆盖所有 i（边缘点与逐点实现的 max(0,·)/min(n,·) 等价）。
+    W = 2 * w + 1
+    vp = np.pad(v, (w, w), constant_values=np.nan)
+    windows = np.lib.stride_tricks.sliding_window_view(vp, W)  # [n, W]
+    finite = np.isfinite(windows)
+    cnt = finite.sum(axis=1)
+    with np.errstate(invalid="ignore", all="ignore"):
+        m = np.nanmedian(windows, axis=1)  # 窗口内有限值的中位数
+        abs_dev = np.abs(windows - m[:, None])
+        mad = np.nanmedian(abs_dev, axis=1)
+    thr = k * 1.4826 * mad + eps
+    candidate = (
+        (cnt >= 5)
+        & np.isfinite(v)
+        & np.isfinite(m)
+        & np.isfinite(mad)
+        & (np.abs(v - m) > thr)
+    )
+    return candidate & stable
+
+
+def _spike_flags_loop(values: np.ndarray, litho, col: str, cfg: dict) -> np.ndarray:
+    """旧逐点实现（参考，仅供一致性测试）。"""
     n = len(values)
     flags = np.zeros(n, dtype=bool)
     if n < 3:
