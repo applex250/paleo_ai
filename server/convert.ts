@@ -38,7 +38,11 @@ export async function runConvert(
     let w: Worker;
     try {
       // execArgv 让子线程也走 tsx 加载器（否则 Node 原生 worker 不认 .ts）
-      w = new Worker(workerPath, { execArgv: ['--import', 'tsx'] });
+      // resourceLimits 限制 worker 堆上限（plan §8.1.2 内存边界，防异常工作簿撑爆内存）
+      w = new Worker(workerPath, {
+        execArgv: ['--import', 'tsx'],
+        resourceLimits: { maxOldGenerationSizeMb: 1024, maxYoungGenerationSizeMb: 256 },
+      });
     } catch (e) {
       return syncFallback(`worker spawn 失败: ${(e as Error)?.message ?? e}`, null); // 降级①spawn 抛错
     }

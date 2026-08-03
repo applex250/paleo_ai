@@ -22,6 +22,7 @@
     "test:upload": "tsx server/upload.selftest.ts",
     "test:authz": "tsx server/authz.selftest.ts",
     "test:rbac": "tsx server/rbacMatrix.selftest.ts",
+    "test:zip": "tsx server/zipPreflight.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {

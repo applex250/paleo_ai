@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { preflightXlsxZip } from './zipPreflight';
 import {
   REQUIRED_SHEET_CATEGORIES,
   OPTIONAL_SHEET_CATEGORIES,
@@ -144,7 +145,38 @@ export function validateWellWorkbook(wb: XLSX.WorkBook): string {
   return [...wells][0]!;
 }
 
+// 结构上限（plan §8.1.4）：防超大工作表在 SheetJS 解析后撑爆下游处理。
+const MAX_SHEETS = 64;
+const MAX_CELLS_PER_SHEET = 2_000_000;
+
+function assertSheetBounds(wb: XLSX.WorkBook): void {
+  if ((wb.SheetNames?.length ?? 0) > MAX_SHEETS) {
+    throw new WorkbookValidationError(`工作表数量超限（${wb.SheetNames.length} > ${MAX_SHEETS}）`);
+  }
+  for (const name of wb.SheetNames ?? []) {
+    const ws = wb.Sheets[name];
+    const ref = ws?.['!ref'];
+    if (!ref) continue;
+    const r = XLSX.utils.decode_range(ref);
+    const cells = (r.e.r - r.s.r + 1) * (r.e.c - r.s.c + 1);
+    if (cells > MAX_CELLS_PER_SHEET) {
+      throw new WorkbookValidationError(
+        `工作表「${name}」单元格数超限（${cells} > ${MAX_CELLS_PER_SHEET}）`,
+      );
+    }
+  }
+}
+
 function readWorkbook(buf: Uint8Array, format: SourceFormat): XLSX.WorkBook {
+  // xlsx 是 ZIP 容器：先做 zip bomb / 体积预检（plan §8.1.3），再交给 SheetJS 解析。
+  if (format === 'xlsx') {
+    try {
+      preflightXlsxZip(buf);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new WorkbookValidationError(msg || 'XLSX 预检失败');
+    }
+  }
   try {
     // cellDates 保留日期；raw 保留数字类型，利于后续解析
     return XLSX.read(buf, {
@@ -186,6 +218,7 @@ export function convertCore(buf: Uint8Array, format: SourceFormat): ConvertResul
   if (!wb.SheetNames || wb.SheetNames.length === 0) {
     throw new WorkbookValidationError('无法解析工作簿或工作簿为空');
   }
+  assertSheetBounds(wb); // plan §8.1.4：工作表数/单元格数上限
 
   const wellName = validateWellWorkbook(wb);
 
