@@ -89,14 +89,14 @@ def _spike_flags(values: np.ndarray, litho, col: str, cfg: dict) -> np.ndarray:
     else:
         v = values.astype(float).copy()
 
-    # 岩性三点一致门（与 _litho_stable 等价的向量化掩码）。
+    # 岩性三点一致门（与 _litho_stable 等价的向量化掩码）。岩性可为字符串列，故用 object + pd.isna。
     stable = np.zeros(n, dtype=bool)
     if litho is not None:
-        la = np.asarray(litho, dtype=float)
+        la = np.asarray(litho, dtype=object)
         if la.shape == v.shape:
-            fin = np.isfinite(la)
+            nonnull = ~pd.isna(la)
             stable[1:-1] = (
-                fin[:-2] & fin[1:-1] & fin[2:]
+                nonnull[:-2] & nonnull[1:-1] & nonnull[2:]
                 & (la[:-2] == la[1:-1]) & (la[1:-1] == la[2:])
             )
     if not stable.any():

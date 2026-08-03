@@ -45,6 +45,14 @@ def main() -> None:
 
     print("[spike] GR + RXO(log10) + NaN + 岩性翻转：向量化与逐点逐元素一致 [OK]")
 
+    # 岩性为字符串列（真实数据形态：'细砂岩' 等）——验证不触发 float 转换
+    str_litho = np.array(["细砂岩"] * n, dtype=object)
+    for i in rng.choice(range(1, n - 1), size=80, replace=False):
+        str_litho[i] = "泥岩"
+    vals_gr = (rng.randn(n) * 50 + 100).astype(np.float32)
+    check(vals_gr, str_litho, "GR")
+    print("[spike] 字符串岩性列（'细砂岩' 等）：向量化与逐点一致，不触发 float 转换 [OK]")
+
     # 性能
     big = (rng.randn(20000) * 50 + 100).astype(np.float32)
     big_litho = rng.randint(0, 5, size=20000).astype(float)
