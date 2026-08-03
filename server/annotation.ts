@@ -15,11 +15,13 @@ import {
   replaceMicroPhaseRuleGroups,
   countMicroPhaseRuleStats,
   ensureFaciesColors,
+  getDanjingFileScoped,
   normalizeFaciesName,
   type MicroPhaseRuleGroup,
 } from './db';
 import { DATA_DIR } from './util';
 import { enqueue } from './queue';
+import { resolveProjectScope, toDanjingAccessScope } from './authz';
 import { runIntervalSave, type IntervalOpIn, type OpResult } from './intervalSave';
 
 const LOCK_TTL_MS = 10 * 60 * 1000; // 锁有效期 10 分钟
@@ -137,11 +139,22 @@ const writeDatasetFile = (id: number, buf: Buffer): void => {
 // 锁归属判定（在 enqueue 任务内调用，保证与后续 UPDATE 串行）
 // 'ok' 持锁且未过期 | 'other' 被他人持锁且未过期 | 'none' 无锁/已过期 | 'missing' 记录不存在
 type LockState = 'ok' | 'other' | 'none' | 'missing';
-const lockState = (id: number, username: string): LockState => {
+const lockState = (id: number, userId: number, username: string): LockState => {
   const row = db
-    .prepare('SELECT locked_by AS by, lock_expire_at AS exp FROM danjing_dataset WHERE id = ?')
-    .get(id) as { by?: string; exp?: string } | undefined;
+    .prepare(
+      'SELECT locked_by AS by, lock_expire_at AS exp, created_by AS cb, project FROM danjing_dataset WHERE id = ?',
+    )
+    .get(id) as { by?: string; exp?: string; cb?: number; project?: string } | undefined;
   if (!row) return 'missing';
+  // RBAC（plan §7）：无权访问视为不存在（→404，不泄露存在性）。
+  const scope = resolveProjectScope(userId);
+  if (
+    !scope.admin &&
+    Number(row.cb) !== scope.userId &&
+    !(typeof row.project === 'string' && scope.projects.includes(row.project))
+  ) {
+    return 'missing';
+  }
   if (!row.by || !row.exp) return 'none';
   if (new Date(row.exp).getTime() < Date.now()) return 'none'; // 已过期
   if (row.by !== username) return 'other';
@@ -305,6 +318,9 @@ export const annotationRouter = (): Router => {
   // POST /api/annotation/micro-phase-rules?filename=xxx.xlsx body=原始字节
   // 列式规则：解析后原子替换历史规则并持久化（同事务内为每条微相注册颜色）
   r.post('/micro-phase-rules', rawBody, (req: Request, res: Response) => {
+    if (!resolveProjectScope(req.user!.id).admin) {
+      return res.status(403).json({ ok: false, error: '仅管理员可修改全局亚相规则' });
+    }
     const filename = String((req.query.filename as string | undefined) ?? '');
     if (!/\.xlsx$/i.test(filename)) {
       return res.status(400).json({ ok: false, error: '仅支持 .xlsx 文件' });
@@ -331,6 +347,9 @@ export const annotationRouter = (): Router => {
   // POST /api/annotation/facies-colors  body={ names: string[] }
   // 批量确保相名称已登记，返回名称→HEX 映射（requireAuth 由 index 挂载）
   r.post('/facies-colors', jsonBody, (req: Request, res: Response) => {
+    if (!resolveProjectScope(req.user!.id).admin) {
+      return res.status(403).json({ ok: false, error: '仅管理员可登记相颜色' });
+    }
     const parsed = parseFaciesColorsPayload(req.body);
     if (!parsed.ok) {
       return res.status(400).json({ ok: false, error: parsed.error });
@@ -348,7 +367,10 @@ export const annotationRouter = (): Router => {
     const id = validateId(req.params.id);
     if (id == null) return res.status(400).json({ error: 'invalid id' });
     const username = req.user!.username;
+    const dscope = toDanjingAccessScope(resolveProjectScope(req.user!.id));
     enqueue<RouteResult>(() => {
+      // RBAC：不存在或无权访问 → 404（不泄露存在性）。
+      if (!getDanjingFileScoped(id, dscope)) return fail(404, '记录不存在');
       const row = db
         .prepare('SELECT locked_by AS by, lock_expire_at AS exp FROM danjing_dataset WHERE id = ?')
         .get(id) as { by?: string; exp?: string } | undefined;
@@ -378,7 +400,7 @@ export const annotationRouter = (): Router => {
     const username = req.user!.username;
     const buf = req.body as Buffer;
     enqueue<RouteResult>(() => {
-      const err = lockErr(lockState(id, username));
+      const err = lockErr(lockState(id, req.user!.id, username));
       if (err) return err;
       if (Buffer.isBuffer(buf) && buf.length > 0) writeDatasetFile(id, buf);
       return { ok: true };
@@ -397,7 +419,7 @@ export const annotationRouter = (): Router => {
     const username = req.user!.username;
     const buf = req.body as Buffer;
     enqueue<RouteResult>(() => {
-      const err = lockErr(lockState(id, username));
+      const err = lockErr(lockState(id, req.user!.id, username));
       if (err) return err;
       if (Buffer.isBuffer(buf) && buf.length > 0) writeDatasetFile(id, buf);
       db.prepare(
@@ -419,7 +441,7 @@ export const annotationRouter = (): Router => {
     const username = req.user!.username;
     const { active, content } = (req.body ?? {}) as { active?: boolean; content?: string };
     enqueue<RouteResult>(() => {
-      const err = lockErr(lockState(id, username));
+      const err = lockErr(lockState(id, req.user!.id, username));
       if (err) return err;
       if (active) {
         db.prepare('UPDATE danjing_dataset SET lock_expire_at = ? WHERE id = ?').run(
@@ -447,7 +469,7 @@ export const annotationRouter = (): Router => {
     const username = req.user!.username;
     const buf = req.body as Buffer;
     enqueue<RouteResult>(() => {
-      const err = lockErr(lockState(id, username));
+      const err = lockErr(lockState(id, req.user!.id, username));
       if (err) return err;
       if (Buffer.isBuffer(buf) && buf.length > 0) writeDatasetFile(id, buf);
       db.prepare(
@@ -484,7 +506,7 @@ export const annotationRouter = (): Router => {
     const filePath = danjingXlsxPath(id);
 
     enqueue<RouteResult>(async () => {
-      const err = lockErr(lockState(id, username));
+      const err = lockErr(lockState(id, req.user!.id, username));
       if (err) return err;
       if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
         return fail(404, 'xlsx 文件不存在');
