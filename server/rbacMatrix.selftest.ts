@@ -74,6 +74,16 @@ const insPred = (id: string, owner: number, modelId: string) =>
     .run(id, `pred-${id}`, modelId, owner, nowIso(), nowIso(), ws(id));
 insPred('pred-alice', aliceId, 'model-alice');
 insPred('pred-bob', bobId, 'model-bob');
+// 单井数据（created_by + project 区分）
+const insDj = (id: number, owner: number, project: string) =>
+  db
+    .prepare(
+      `INSERT INTO danjing_dataset (id, name, format, size_bytes, created_at, stored_file, status, project, created_by)
+       VALUES (?, ?, 'xlsx', 1, ?, ?, 3, ?, ?)`,
+    )
+    .run(id, `dj-${id}`, nowIso(), `${id}.xlsx`, project, owner);
+insDj(1001, aliceId, '项目A');
+insDj(1002, bobId, '项目B');
 closeDb();
 
 let exitCode = 0;
@@ -201,6 +211,40 @@ try {
     'alice 仅见自己的推理任务',
   );
   assert.equal((await get('/api/prediction/jobs/pred-bob', alice)).status, 404, 'alice 访问 bob 推理 → 404');
+
+  // ---- 单井数据：list / 下载 / 删除 ----
+  const aliceDs = (await (await get('/api/datasets?key=danjing', alice)).json()) as {
+    files: { id: number }[];
+  };
+  const bobDs = (await (await get('/api/datasets?key=danjing', bob)).json()) as {
+    files: { id: number }[];
+  };
+  assert.deepEqual(
+    aliceDs.files.map((f) => f.id),
+    [1001],
+    'alice 仅见自己项目A 的单井数据',
+  );
+  assert.deepEqual(
+    bobDs.files.map((f) => f.id),
+    [1002],
+    'bob 仅见自己项目B 的单井数据',
+  );
+  assert.equal(
+    (await get('/api/datasets/danjing/file?id=1002', alice)).status,
+    404,
+    'alice 下载 bob 单井数据 → 404',
+  );
+  const delCross = await fetch(`${base}/api/datasets/danjing?id=1002`, {
+    method: 'DELETE',
+    headers: { Cookie: alice },
+  });
+  assert.equal(delCross.status, 404, 'alice 删除 bob 单井数据 → 404');
+  // 成员访问地震/切片（无归属元数据）→ 403
+  assert.equal(
+    (await get('/api/datasets?key=dizhen', alice)).status,
+    403,
+    'alice（member）访问地震数据 → 403',
+  );
 
   console.log('rbacMatrix.selftest: PASS');
 } catch (error) {

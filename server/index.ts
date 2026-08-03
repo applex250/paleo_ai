@@ -2,12 +2,19 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, sanitize, listFiles } from './util';
-import { listDanjing, importDanjing, deleteDanjing, getDanjingFile, closeDb } from './db';
+import {
+  listDanjingScoped,
+  getDanjingFileScoped,
+  importDanjing,
+  deleteDanjingScoped,
+  closeDb,
+} from './db';
 import { runConvert } from './convert';
 import { isValidationFailure } from './convertCore';
 import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
 import { authRouter, requireAuth, bootstrapAuth } from './auth';
+import { resolveProjectScope, canAccessProject, toDanjingAccessScope } from './authz';
 import { makeUploadLimiter } from './uploadLimiter';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
 import {
@@ -39,7 +46,15 @@ const send = (res: express.Response, code: number, data: unknown) =>
 app.get('/api/datasets', (req, res) => {
   const key = req.query.key as string | undefined;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
-  const files = FOLDERS[key].useDb ? listDanjing() : listFiles(key);
+  const scope = resolveProjectScope(req.user!.id);
+  let files;
+  if (FOLDERS[key].useDb) {
+    files = listDanjingScoped(toDanjingAccessScope(scope));
+  } else {
+    // 地震/切片暂无 DB 归属元数据（plan §7.2 后续工作），member 不可见。
+    if (!scope.admin) return send(res, 403, { error: '该数据类别仅管理员可访问' });
+    files = listFiles(key);
+  }
   return send(res, 200, {
     key,
     label: FOLDERS[key].label,
@@ -56,10 +71,12 @@ app.get('/api/datasets/:key/file', (req, res) => {
   if (FOLDERS[key].useDb) {
     const idRaw = req.query.id as string | undefined;
     if (idRaw == null || !/^\d+$/.test(idRaw)) return send(res, 400, { error: 'invalid id' });
-    const f = getDanjingFile(Number(idRaw));
-    if (!f) return send(res, 404, { error: '记录不存在' });
+    const f = getDanjingFileScoped(Number(idRaw), toDanjingAccessScope(resolveProjectScope(req.user!.id)));
+    if (!f) return send(res, 404, { error: '记录不存在' }); // 不存在或无权 → 404
     fileName = f;
   } else {
+    if (!resolveProjectScope(req.user!.id).admin)
+      return send(res, 403, { error: '该数据类别仅管理员可访问' });
     fileName = (req.query.name as string | undefined) ?? null;
   }
   if (!fileName) return send(res, 400, { error: '缺少文件名' });
@@ -77,6 +94,8 @@ app.get('/api/datasets/:key/file', (req, res) => {
 app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: `${MAX_UPLOAD_MB}mb` }), async (req, res) => {
   const key = req.params.key;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
+  const scope = resolveProjectScope(req.user!.id);
+  if (!FOLDERS[key].useDb && !scope.admin) return send(res, 403, { error: '该数据类别仅管理员可上传' });
   const filename = (req.query.filename as string | undefined) || 'upload';
   const ext = filename.includes('.') ? (filename.split('.').pop() as string).toLowerCase() : '';
   const buf = req.body as Buffer;
@@ -88,13 +107,18 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
       // 单井：必须提供修剪后非空的 project
       const project = String((req.query.project as string | undefined) ?? '').trim();
       if (!project) return send(res, 400, { error: '项目名称不能为空' });
+      if (!canAccessProject(scope, project)) {
+        return send(res, 403, { error: '无权在指定项目下上传数据' });
+      }
       // 单井：仅接受 xls/xlsx；校验失败 → 400；xls→xlsx 转换，xlsx 原样入库
       if (ext !== 'xls' && ext !== 'xlsx') {
         return send(res, 400, { error: '仅支持 .xls 或 .xlsx 文件' });
       }
       const result = await runConvert(Uint8Array.from(buf), ext);
       const data = Buffer.from(result.bytes);
-      const { id, storedFile } = await enqueue(() => importDanjing(data, friendlyName, project));
+      const { id, storedFile } = await enqueue(() =>
+        importDanjing(data, friendlyName, project, req.user!.id),
+      );
       return send(res, 200, {
         ok: true,
         key,
@@ -128,14 +152,18 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
 app.delete('/api/datasets/:key', async (req, res) => {
   const key = req.params.key;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
+  const scope = resolveProjectScope(req.user!.id);
   try {
     if (FOLDERS[key].useDb) {
       const idRaw = req.query.id as string | undefined;
       if (idRaw == null || !/^\d+$/.test(idRaw)) return send(res, 400, { error: 'invalid id' });
-      const deleted = await enqueue(() => deleteDanjing(Number(idRaw)));
-      if (!deleted) return send(res, 404, { error: '记录不存在' });
+      const deleted = await enqueue(() =>
+        deleteDanjingScoped(Number(idRaw), toDanjingAccessScope(scope)),
+      );
+      if (!deleted) return send(res, 404, { error: '记录不存在' }); // 不存在或无权 → 404
       return send(res, 200, { ok: true, deletedFile: deleted });
     }
+    if (!scope.admin) return send(res, 403, { error: '该数据类别仅管理员可删除' });
     const name = req.query.name as string | undefined;
     if (!name) return send(res, 400, { error: '缺少文件名' });
     const safe = path.basename(name);

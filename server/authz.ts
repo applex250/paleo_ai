@@ -7,6 +7,18 @@ export type ProjectScope =
   | { admin: true }
   | { admin: false; userId: number; projects: string[] };
 
+/** 数据集访问范围的扁平表示（供 db.ts 的 scoped 查询使用，避免 db↔authz 运行时循环依赖）。 */
+export interface DanjingAccessScope {
+  admin: boolean;
+  userId: number;
+  projects: string[];
+}
+
+export const toDanjingAccessScope = (scope: ProjectScope): DanjingAccessScope =>
+  scope.admin
+    ? { admin: true, userId: 0, projects: [] }
+    : { admin: false, userId: scope.userId, projects: scope.projects };
+
 /** 查用户角色（session 不载 role，按 id 查库；主键查询，廉价）。 */
 export const getUserRole = (userId: number): string =>
   (

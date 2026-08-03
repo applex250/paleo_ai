@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DATA_DIR, formatBytes } from './util';
 import type { FileMeta } from './types';
+import type { DanjingAccessScope } from './authz';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = path.resolve(DATA_DIR, 'metadata.db');
@@ -453,15 +454,16 @@ export const importDanjing = (
   buf: Buffer,
   friendlyName: string,
   project: string,
+  createdBy: number | null = null,
 ): { id: number; storedFile: string } => {
   const createdAt = new Date().toISOString().slice(0, 10);
   const insert = db.prepare(
-    `INSERT INTO danjing_dataset (name, format, size_bytes, created_at, stored_file, project)
-     VALUES (?, 'xlsx', ?, ?, '', ?)`,
+    `INSERT INTO danjing_dataset (name, format, size_bytes, created_at, stored_file, project, created_by)
+     VALUES (?, 'xlsx', ?, ?, '', ?, ?)`,
   );
   const updateFile = db.prepare(`UPDATE danjing_dataset SET stored_file = ? WHERE id = ?`);
   return tx(() => {
-    const res = insert.run(friendlyName, buf.length, createdAt, project) as {
+    const res = insert.run(friendlyName, buf.length, createdAt, project, createdBy) as {
       lastInsertRowid: number | bigint;
     };
     const id = Number(res.lastInsertRowid);
@@ -476,6 +478,67 @@ export const importDanjing = (
 export const deleteDanjing = (id: number): string | null => {
   const file = getDanjingFile(id);
   if (!file) return null;
+  db.prepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
+  try {
+    fs.unlinkSync(path.join(DATA_DIR, 'danjing', path.basename(file)));
+  } catch {
+    /* 文件已不在则忽略 */
+  }
+  return path.basename(file);
+};
+
+// ---------- RBAC scoped 访问（plan §7.3）：member 仅见所属项目或本人创建的 单井数据 ----------
+const danjingScopeSql = (
+  s: DanjingAccessScope,
+): { sql: string; params: Array<number | string> } => {
+  if (s.admin) return { sql: '', params: [] };
+  const ph = s.projects.length
+    ? ` OR project IN (${s.projects.map(() => '?').join(',')})`
+    : '';
+  return { sql: ` AND (created_by = ?${ph})`, params: [s.userId, ...s.projects] };
+};
+
+export const listDanjingScoped = (s: DanjingAccessScope): FileMeta[] => {
+  const { sql, params } = danjingScopeSql(s);
+  const rows = db
+    .prepare(
+      `SELECT id, name, size_bytes AS sizeBytes, created_at AS createdAt,
+              status, stored_file AS storedFile, project
+       FROM danjing_dataset WHERE 1=1${sql} ORDER BY id DESC`,
+    )
+    .all(...params) as Array<{
+    id: number;
+    name: string;
+    sizeBytes: number;
+    createdAt: string;
+    status: number;
+    storedFile: string;
+    project: string | null;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    filename: r.storedFile,
+    name: r.name,
+    ext: 'xlsx',
+    sizeText: formatBytes(r.sizeBytes || 0),
+    date: r.createdAt,
+    status: r.status,
+    statusLabel: STATUS_LABEL[r.status] ?? '原始',
+    project: r.project ?? undefined,
+  }));
+};
+
+export const getDanjingFileScoped = (id: number, s: DanjingAccessScope): string | null => {
+  const { sql, params } = danjingScopeSql(s);
+  const row = db
+    .prepare(`SELECT stored_file AS f FROM danjing_dataset WHERE id = ?${sql}`)
+    .get(id, ...params) as { f?: string } | undefined;
+  return row?.f ?? null;
+};
+
+export const deleteDanjingScoped = (id: number, s: DanjingAccessScope): string | null => {
+  const file = getDanjingFileScoped(id, s);
+  if (!file) return null; // 不存在或无权 → 调用方返回 404
   db.prepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
   try {
     fs.unlinkSync(path.join(DATA_DIR, 'danjing', path.basename(file)));
