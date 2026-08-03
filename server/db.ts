@@ -42,6 +42,22 @@ db.exec(`
   );
 `);
 
+// 地震/切片等文件型数据集元数据（plan §7.2）：具备 owner + project 归属，供 RBAC 授权。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS file_dataset (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    category    TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    project     TEXT,
+    created_by  INTEGER,
+    size_bytes  INTEGER,
+    created_at  TEXT NOT NULL,
+    UNIQUE (category, filename)
+  );
+  CREATE INDEX IF NOT EXISTS idx_file_dataset_project_creator
+    ON file_dataset(category, project, created_by);
+`);
+
 // 用户表（最小登录系统）
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -374,6 +390,30 @@ const migrateRbac = (): void => {
 };
 migrateRbac();
 
+// 历史地震/切片文件元数据迁移（plan §7.2）：把磁盘上既有文件登记进 file_dataset（owner=首位 admin，
+// project=默认项目），幂等（UNIQUE(category,filename) + INSERT OR IGNORE）。
+const migrateFileDatasets = (): void => {
+  const admin = db
+    .prepare(`SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1`)
+    .get() as { id?: number } | undefined;
+  const now = new Date().toISOString();
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO file_dataset (category, filename, project, created_by, size_bytes, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  );
+  for (const category of ['dizhen', 'qiepian']) {
+    const dir = path.join(DATA_DIR, category);
+    if (!fs.existsSync(dir)) continue;
+    for (const f of fs.readdirSync(dir)) {
+      const fp = path.join(dir, f);
+      const st = fs.statSync(fp);
+      if (!st.isFile()) continue;
+      insert.run(category, f, DEFAULT_PROJECT, admin?.id ?? null, st.size, now);
+    }
+  }
+};
+migrateFileDatasets();
+
 // 项目成员管理（plan §7.1/§7.2）。projects.name 为权威项目名；danjing_dataset/jobs.project 以文本引用。
 export interface ProjectSummary {
   id: number;
@@ -542,6 +582,91 @@ export const deleteDanjingScoped = (id: number, s: DanjingAccessScope): string |
   db.prepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
   try {
     fs.unlinkSync(path.join(DATA_DIR, 'danjing', path.basename(file)));
+  } catch {
+    /* 文件已不在则忽略 */
+  }
+  return path.basename(file);
+};
+
+// ---------- 地震/切片文件型数据集的 scoped 访问（plan §7.2）----------
+const fileScopeSql = (s: DanjingAccessScope): { sql: string; params: Array<number | string> } => {
+  if (s.admin) return { sql: '', params: [] };
+  const ph = s.projects.length ? ` OR project IN (${s.projects.map(() => '?').join(',')})` : '';
+  return { sql: ` AND (created_by = ?${ph})`, params: [s.userId, ...s.projects] };
+};
+
+export interface FileDatasetMeta {
+  id: number;
+  filename: string;
+  name: string;
+  ext: string;
+  sizeText: string;
+  date: string;
+  project?: string;
+}
+
+export const listFileDatasets = (category: string, s: DanjingAccessScope): FileDatasetMeta[] => {
+  const { sql, params } = fileScopeSql(s);
+  const rows = db
+    .prepare(
+      `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt
+       FROM file_dataset WHERE category = ?${sql} ORDER BY id DESC`,
+    )
+    .all(category, ...params) as Array<{
+    id: number;
+    filename: string;
+    project: string | null;
+    sizeBytes: number;
+    createdAt: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    filename: r.filename,
+    name: r.filename.replace(/\.[^.]+$/, ''),
+    ext: r.filename.includes('.') ? (r.filename.split('.').pop() as string).toLowerCase() : '',
+    sizeText: formatBytes(r.sizeBytes || 0),
+    date: r.createdAt,
+    project: r.project ?? undefined,
+  }));
+};
+
+/** 返回文件名（若存在且范围内），否则 null（→404，不泄露存在性）。 */
+export const findFileDatasetScoped = (
+  category: string,
+  filename: string,
+  s: DanjingAccessScope,
+): string | null => {
+  const { sql, params } = fileScopeSql(s);
+  const row = db
+    .prepare(`SELECT filename FROM file_dataset WHERE category = ? AND filename = ?${sql}`)
+    .get(category, filename, ...params) as { filename?: string } | undefined;
+  return row?.filename ?? null;
+};
+
+export const addFileDataset = (
+  category: string,
+  filename: string,
+  project: string,
+  createdBy: number,
+  sizeBytes: number,
+): void => {
+  db.prepare(
+    `INSERT OR REPLACE INTO file_dataset (category, filename, project, created_by, size_bytes, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(category, filename, project, createdBy, sizeBytes, new Date().toISOString());
+};
+
+/** 删除文件型数据集（范围内）；返回文件名或 null（不存在/无权 →404）。 */
+export const deleteFileDatasetScoped = (
+  category: string,
+  filename: string,
+  s: DanjingAccessScope,
+): string | null => {
+  const file = findFileDatasetScoped(category, filename, s);
+  if (!file) return null;
+  db.prepare(`DELETE FROM file_dataset WHERE category = ? AND filename = ?`).run(category, file);
+  try {
+    fs.unlinkSync(path.join(DATA_DIR, category, path.basename(file)));
   } catch {
     /* 文件已不在则忽略 */
   }

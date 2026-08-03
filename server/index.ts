@@ -8,6 +8,10 @@ import {
   getDanjingFileScoped,
   importDanjing,
   deleteDanjingScoped,
+  listFileDatasets,
+  findFileDatasetScoped,
+  addFileDataset,
+  deleteFileDatasetScoped,
   closeDb,
 } from './db';
 import { runConvert } from './convert';
@@ -63,9 +67,8 @@ app.get('/api/datasets', (req, res) => {
   if (FOLDERS[key].useDb) {
     files = listDanjingScoped(toDanjingAccessScope(scope));
   } else {
-    // 地震/切片暂无 DB 归属元数据（plan §7.2 后续工作），member 不可见。
-    if (!scope.admin) return send(res, 403, { error: '该数据类别仅管理员可访问' });
-    files = listFiles(key);
+    // 地震/切片（plan §7.2）：file_dataset 元数据 + RBAC scope。
+    files = listFileDatasets(key, toDanjingAccessScope(scope));
   }
   return send(res, 200, {
     key,
@@ -129,17 +132,20 @@ app.get('/api/datasets/danjing/:id/summary', async (req, res) => {
 app.get('/api/datasets/:key/file', (req, res) => {
   const key = req.params.key;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
+  const scope = resolveProjectScope(req.user!.id);
   let fileName: string | null = null;
   if (FOLDERS[key].useDb) {
     const idRaw = req.query.id as string | undefined;
     if (idRaw == null || !/^\d+$/.test(idRaw)) return send(res, 400, { error: 'invalid id' });
-    const f = getDanjingFileScoped(Number(idRaw), toDanjingAccessScope(resolveProjectScope(req.user!.id)));
+    const f = getDanjingFileScoped(Number(idRaw), toDanjingAccessScope(scope));
     if (!f) return send(res, 404, { error: '记录不存在' }); // 不存在或无权 → 404
     fileName = f;
   } else {
-    if (!resolveProjectScope(req.user!.id).admin)
-      return send(res, 403, { error: '该数据类别仅管理员可访问' });
-    fileName = (req.query.name as string | undefined) ?? null;
+    // 地震/切片（plan §7.2）：按 file_dataset 元数据 + scope 查找；不存在/无权 → 404。
+    const name = (req.query.name as string | undefined) ?? '';
+    const found = findFileDatasetScoped(key, name, toDanjingAccessScope(scope));
+    if (!found) return send(res, 404, { error: '文件不存在' });
+    fileName = found;
   }
   if (!fileName) return send(res, 400, { error: '缺少文件名' });
   // 防路径穿越：只允许裸文件名
@@ -157,7 +163,6 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
   const key = req.params.key;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
   const scope = resolveProjectScope(req.user!.id);
-  if (!FOLDERS[key].useDb && !scope.admin) return send(res, 403, { error: '该数据类别仅管理员可上传' });
   const filename = (req.query.filename as string | undefined) || 'upload';
   const ext = filename.includes('.') ? (filename.split('.').pop() as string).toLowerCase() : '';
   const buf = req.body as Buffer;
@@ -192,15 +197,21 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
         wellName: result.wellName,
       });
     }
-    // 地震/切片：原样落盘（同样走队列串行写）
+    // 地震/切片（plan §7.2）：须提供可访问项目；原样落盘 + 登记 file_dataset 元数据（owner+project）。
+    const project = String((req.query.project as string | undefined) ?? '').trim();
+    if (!project) return send(res, 400, { error: '项目名称不能为空' });
+    if (!canAccessProject(scope, project)) {
+      return send(res, 403, { error: '无权在指定项目下上传数据' });
+    }
     const outName = sanitize(filename);
     await enqueue(() => {
       const dir = path.join(DATA_DIR, key);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, outName), buf);
+      addFileDataset(key, outName, project, req.user!.id, buf.length);
       return outName;
     });
-    return send(res, 200, { ok: true, key, savedAs: outName, toXlsx: false });
+    return send(res, 200, { ok: true, key, savedAs: outName, toXlsx: false, project });
   } catch (e) {
     if (isValidationFailure(e)) {
       const msg = e instanceof Error && e.message ? e.message : '工作簿校验失败';
@@ -225,17 +236,11 @@ app.delete('/api/datasets/:key', async (req, res) => {
       if (!deleted) return send(res, 404, { error: '记录不存在' }); // 不存在或无权 → 404
       return send(res, 200, { ok: true, deletedFile: deleted });
     }
-    if (!scope.admin) return send(res, 403, { error: '该数据类别仅管理员可删除' });
-    const name = req.query.name as string | undefined;
-    if (!name) return send(res, 400, { error: '缺少文件名' });
-    const safe = path.basename(name);
-    if (!safe || safe !== name || safe.includes('..')) return send(res, 400, { error: '非法文件名' });
-    await enqueue(() => {
-      const fp = path.join(DATA_DIR, key, safe);
-      if (fs.existsSync(fp) && fs.statSync(fp).isFile()) fs.unlinkSync(fp);
-      return safe;
-    });
-    return send(res, 200, { ok: true, deletedFile: safe });
+    // 地震/切片（plan §7.2）：scoped 删除；不存在/无权 → 404。
+    const name = (req.query.name as string | undefined) ?? '';
+    const deleted = await enqueue(() => deleteFileDatasetScoped(key, name, toDanjingAccessScope(scope)));
+    if (!deleted) return send(res, 404, { error: '文件不存在' });
+    return send(res, 200, { ok: true, deletedFile: deleted });
   } catch (e) {
     return send(res, 500, { error: String(e) });
   }

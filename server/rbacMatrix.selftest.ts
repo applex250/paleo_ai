@@ -84,6 +84,16 @@ const insDj = (id: number, owner: number, project: string) =>
     .run(id, `dj-${id}`, nowIso(), `${id}.xlsx`, project, owner);
 insDj(1001, aliceId, '项目A');
 insDj(1002, bobId, '项目B');
+// 地震数据（file_dataset 元数据，§7.2：owner + project 区分）
+const insFile = (category: string, filename: string, owner: number, project: string) =>
+  db
+    .prepare(
+      `INSERT INTO file_dataset (category, filename, project, created_by, size_bytes, created_at)
+       VALUES (?, ?, ?, ?, 1, ?)`,
+    )
+    .run(category, filename, project, owner, nowIso());
+insFile('dizhen', 'dz-alice.segy', aliceId, '项目A');
+insFile('dizhen', 'dz-bob.segy', bobId, '项目B');
 closeDb();
 
 let exitCode = 0;
@@ -239,11 +249,27 @@ try {
     headers: { Cookie: alice },
   });
   assert.equal(delCross.status, 404, 'alice 删除 bob 单井数据 → 404');
-  // 成员访问地震/切片（无归属元数据）→ 403
+  // 地震数据（file_dataset 元数据，§7.2）：member 仅见所属项目的文件；跨用户下载 → 404。
+  const aliceDz = (await (await get('/api/datasets?key=dizhen', alice)).json()) as {
+    files: { filename: string }[];
+  };
+  const bobDz = (await (await get('/api/datasets?key=dizhen', bob)).json()) as {
+    files: { filename: string }[];
+  };
+  assert.deepEqual(
+    aliceDz.files.map((f) => f.filename),
+    ['dz-alice.segy'],
+    'alice 仅见自己项目A 的地震数据',
+  );
+  assert.deepEqual(
+    bobDz.files.map((f) => f.filename),
+    ['dz-bob.segy'],
+    'bob 仅见自己项目B 的地震数据',
+  );
   assert.equal(
-    (await get('/api/datasets?key=dizhen', alice)).status,
-    403,
-    'alice（member）访问地震数据 → 403',
+    (await get('/api/datasets/dizhen/file?name=dz-bob.segy', alice)).status,
+    404,
+    'alice 下载 bob 地震数据 → 404（不泄露存在性）',
   );
 
   console.log('rbacMatrix.selftest: PASS');
