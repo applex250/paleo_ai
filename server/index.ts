@@ -396,6 +396,19 @@ app.post('/api/ops/snapshots/cleanup', requireAuth, async (req, res) => {
   }
 });
 
+// 历史快照迁移（plan §12.2.6，仅管理员；幂等可重复）。
+app.post('/api/ops/snapshots/migrate', requireAuth, async (req, res) => {
+  if (!resolveProjectScope(req.user!.id).admin) {
+    return send(res, 403, { error: '仅管理员可执行快照迁移' });
+  }
+  try {
+    const { migrateLegacySnapshots } = await import('./mlCore');
+    return send(res, 200, migrateLegacySnapshots());
+  } catch (e) {
+    return send(res, 500, { error: String(e) });
+  }
+});
+
 // ---- 数据编辑（锁 + 状态机）---- 需登录
 app.use('/api/annotation', requireAuth, annotationRouter());
 

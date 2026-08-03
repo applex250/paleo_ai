@@ -820,6 +820,32 @@ export function cleanOrphanSnapshots(): { removed: string[]; kept: number; total
   return { removed, kept, total: kept + removed.length };
 }
 
+/**
+ * 历史快照迁移（plan §12.2.6）：把已存在任务的 snapshot_file 纳入内容寻址存储（populate canonical）。
+ * 幂等（ensureCanonicalSnapshot 命中既有 canonical 即 no-op），可重复执行；不改动既有任务输入文件，
+ * 仅让既有快照的 hash 进入 canonical 库，便于后续去重/孤儿清理统计。回滚：不删除原 snapshot_file。
+ */
+export function migrateLegacySnapshots(): { migrated: number; skipped: number } {
+  let migrated = 0;
+  let skipped = 0;
+  for (const t of ['training_job_datasets', 'prediction_job_datasets']) {
+    const rows = db.prepare(`SELECT snapshot_file AS f FROM ${t}`).all() as Array<{ f?: string }>;
+    for (const r of rows) {
+      if (!r.f || !fs.existsSync(r.f)) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        ensureCanonicalSnapshot(r.f);
+        migrated += 1;
+      } catch {
+        skipped += 1;
+      }
+    }
+  }
+  return { migrated, skipped };
+}
+
 export function snapshotDatasets(
   rows: MlDatasetRow[],
   inputDir: string,
