@@ -106,6 +106,32 @@ def _spike_flags(values: np.ndarray, litho, col: str, cfg: dict) -> np.ndarray:
 
 
 def _repair(values: np.ndarray, noise: np.ndarray) -> np.ndarray:
+    """向量化修复（plan §11.3）：对噪声位置用 searchsorted 在 good 上找最近前后有效索引，
+    替代旧逐点 O(n²) 重复扫描。语义与旧逐点实现一致（前后都有→均值；仅前/仅后→取该侧）。"""
+    out = values.astype(float).copy()
+    good = np.where(~noise)[0]
+    if good.size == 0:
+        return out
+    noisy = np.where(noise)[0]
+    if noisy.size == 0:
+        return out
+    pos = np.searchsorted(good, noisy)  # good 中 < noisy 的元素数
+    has_prev = pos > 0
+    has_next = pos < good.size
+    prev_idx = np.where(has_prev, good[np.maximum(pos - 1, 0)], 0)
+    next_idx = np.where(has_next, good[np.minimum(pos, good.size - 1)], 0)
+    pv = out[prev_idx]  # 用 float64 副本，与旧逐点 out[pi] 精度一致
+    nv = out[next_idx]
+    both = has_prev & has_next
+    only_prev = has_prev & ~has_next
+    only_next = ~has_prev & has_next
+    repair = np.where(both, (pv + nv) / 2.0, np.where(only_prev, pv, np.where(only_next, nv, np.nan)))
+    out[noisy] = repair
+    return out
+
+
+def _repair_loop(values: np.ndarray, noise: np.ndarray) -> np.ndarray:
+    """旧逐点实现（float64 参考，仅供一致性测试）。"""
     n = len(values)
     out = values.astype(float).copy()
     good = np.where(~noise)[0]
