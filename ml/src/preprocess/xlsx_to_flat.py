@@ -72,15 +72,16 @@ def expand_intervals(depth: np.ndarray, intervals: pd.DataFrame,
     bots = iv[bot_col].to_numpy(dtype=float)
     vals = iv[value_col].to_numpy()
 
-    # 每个深度点：找最后一条 top<=depth
+    # 每个深度点：找最后一条 top<=depth（searchsorted），再向量化校验是否落在区间内。
     idx = np.searchsorted(tops, depth, side="right") - 1
-    for i in range(len(depth)):
-        j = int(idx[i])
-        if j < 0:
-            continue
-        # 落在该区间内（含末段闭区间，避免漏掉井底）
-        if depth[i] >= tops[j] and depth[i] <= bots[j]:
-            out[i] = vals[j]
+    out = np.full(len(depth), None, dtype=object)
+    mask = idx >= 0
+    if not mask.any():
+        return out
+    cand = idx[mask]  # 候选区间下标（仅 depth 点）
+    hit = (depth[mask] >= tops[cand]) & (depth[mask] <= bots[cand])
+    out_positions = np.where(mask)[0][hit]
+    out[out_positions] = vals[cand[hit]]
     return out
 
 

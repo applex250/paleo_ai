@@ -478,6 +478,34 @@ def _structured_metrics(y_true: np.ndarray, y_pred: np.ndarray, k: int) -> dict[
     }
 
 
+def _accumulate_into(prob_sum, counts, truths, probs, gids, y=None):
+    """向量化累计窗口概率到深度点（plan §11.2）：np.add.at 处理重复 gid，float32 累计。
+
+    与旧双循环逐元素等价（prob_sum/counts 累加；truths 最后出现者覆盖）。
+    """
+    gids_flat = np.asarray(gids).reshape(-1).astype(np.int64, copy=False)
+    probs_flat = np.asarray(probs).reshape(-1, np.asarray(probs).shape[-1])
+    np.add.at(prob_sum, gids_flat, probs_flat)
+    np.add.at(counts, gids_flat, 1)
+    if truths is not None and y is not None:
+        truths[gids_flat] = np.asarray(y).reshape(-1)
+
+
+def _accumulate_into_loop(prob_sum, counts, truths, probs, gids, y=None):
+    """旧双循环实现（float64 参考基准，仅供一致性测试）。"""
+    gids_np = np.asarray(gids)
+    probs_np = np.asarray(probs)
+    y_np = np.asarray(y) if y is not None else None
+    for i in range(gids_np.shape[0]):
+        for j in range(gids_np.shape[1]):
+            gid = int(gids_np[i, j])
+            prob_sum[gid] += probs_np[i, j]
+            counts[gid] += 1
+            if truths is not None and y_np is not None:
+                truths[gid] = int(y_np[i, j])
+
+
+
 def _predict_points(
     model: torch.nn.Module,
     frame: pd.DataFrame,
@@ -491,7 +519,7 @@ def _predict_points(
     work["_gid"] = np.arange(len(work), dtype=int)
     dataset = PointWindowDataset(work, artifacts["xNumCols"], cfg.window, with_labels=with_labels)
     loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=False, num_workers=0)
-    prob_sum = np.zeros((len(work), artifacts["K"]), dtype=np.float64)
+    prob_sum = np.zeros((len(work), artifacts["K"]), dtype=np.float32)
     counts = np.zeros(len(work), dtype=np.int64)
     truths = np.full(len(work), -1, dtype=np.int64) if with_labels else None
     model.eval()
@@ -508,13 +536,8 @@ def _predict_points(
             probs = torch.softmax(logits, dim=-1).cpu().numpy()
             gids_np = gids.numpy()
             y_np = y.numpy() if y is not None else None
-            for i in range(gids_np.shape[0]):
-                for j in range(gids_np.shape[1]):
-                    gid = int(gids_np[i, j])
-                    prob_sum[gid] += probs[i, j]
-                    counts[gid] += 1
-                    if truths is not None and y_np is not None:
-                        truths[gid] = int(y_np[i, j])
+            # plan §11.2：np.add.at 向量化累计（float32），替代双 Python 循环。
+            _accumulate_into(prob_sum, counts, truths, probs, gids_np, y_np)
     if (counts == 0).any():
         raise RuntimeError("存在未被推理窗口覆盖的深度点")
     avg_prob = prob_sum / counts[:, None]
