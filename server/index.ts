@@ -193,6 +193,43 @@ app.delete('/api/datasets/:key', async (req, res) => {
 // ---- 认证 ----
 app.use('/api/auth', authRouter());
 
+// ---- 运维指标（plan §14.4，仅管理员）----
+const dirSizeBytes = (dir: string): number => {
+  if (!fs.existsSync(dir)) return 0;
+  let total = 0;
+  for (const entry of fs.readdirSync(dir)) {
+    const p = path.join(dir, entry);
+    const st = fs.statSync(p);
+    total += st.isDirectory() ? dirSizeBytes(p) : st.size;
+  }
+  return total;
+};
+const eventLoopLagMs = (): Promise<number> =>
+  new Promise((resolve) => {
+    const start = Date.now();
+    setImmediate(() => resolve(Date.now() - start));
+  });
+app.get('/api/ops/metrics', requireAuth, async (req, res) => {
+  if (!resolveProjectScope(req.user!.id).admin) {
+    return send(res, 403, { error: '仅管理员可访问运维指标' });
+  }
+  const { db } = await import('./db');
+  const active = (table: string): number =>
+    (db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE status NOT IN ('completed','failed','canceled')`).get() as { n: number }).n;
+  const mlDir = path.join(DATA_DIR, 'ml');
+  const metrics = {
+    diskBytes: {
+      data: dirSizeBytes(DATA_DIR),
+      mlSnapshots: dirSizeBytes(path.join(mlDir, 'snapshots')),
+      preflightCache: dirSizeBytes(path.join(mlDir, 'preflight-cache')),
+    },
+    queue: { activeTraining: active('training_jobs'), activePrediction: active('prediction_jobs') },
+    eventLoopLagMs: await eventLoopLagMs(),
+    uploadedAt: new Date().toISOString(),
+  };
+  return send(res, 200, metrics);
+});
+
 // ---- 数据编辑（锁 + 状态机）---- 需登录
 app.use('/api/annotation', requireAuth, annotationRouter());
 
