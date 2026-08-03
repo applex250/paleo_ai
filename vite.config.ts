@@ -13,4 +13,16 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // 拆分大体积第三方到独立命名 chunk，避免它们塞进入口或重复打包进各页面 chunk（plan §13.1）。
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router', 'react-router-dom'],
+          recharts: ['recharts'],
+          xlsx: ['xlsx'],
+        },
+      },
+    },
+  },
 });

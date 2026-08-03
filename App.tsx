@@ -1,18 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, lazy, Suspense } from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Layout from './components/Layout';
-import Home from './pages/Home';
-import Dashboard from './pages/Dashboard';
-import DataManager from './pages/DataManager';
-import Annotation from './pages/Annotation';
-import Training from './pages/Training';
-import ModelRegistry from './pages/ModelRegistry';
-import Evaluation from './pages/Evaluation';
-import Serving from './pages/Serving';
-import Monitoring from './pages/Monitoring';
 import Login from './pages/Login';
 import { apiFetch, setUnauthorizedHandler } from './services/http';
 import type { AuthUser } from './types';
+
+// 路由级按需加载（plan §13.1）：welllog/recharts/xlsx 等重依赖随对应页面拆到独立 chunk，
+// 入口只保留 App/Layout/Login/router。首次访问非训练页不下载训练图表/xlsx 解析代码。
+const Home = lazy(() => import('./pages/Home'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const DataManager = lazy(() => import('./pages/DataManager'));
+const Annotation = lazy(() => import('./pages/Annotation'));
+const Training = lazy(() => import('./pages/Training'));
+const ModelRegistry = lazy(() => import('./pages/ModelRegistry'));
+const Evaluation = lazy(() => import('./pages/Evaluation'));
+const Serving = lazy(() => import('./pages/Serving'));
+const Monitoring = lazy(() => import('./pages/Monitoring'));
+
+const PageFallback: React.FC = () => (
+  <div className="flex items-center justify-center h-96 text-slate-400 text-sm">加载中…</div>
+);
+
+/** 包裹懒加载路由，统一 Suspense 边界。 */
+const lazyRoute = (Comp: React.ComponentType): React.ReactElement => (
+  <Suspense fallback={<PageFallback />}>
+    <Comp />
+  </Suspense>
+);
 
 // Placeholder components for routes not yet fully implemented
 const Placeholder: React.FC<{ title: string }> = ({ title }) => (
@@ -68,15 +82,15 @@ const App: React.FC = () => {
           path="/"
           element={user ? <Layout user={user} onLogout={handleLogout} /> : <Navigate to="/login" replace />}
         >
-          <Route index element={<Home />} />
-          <Route path="overview" element={<Dashboard />} />
-          <Route path="data" element={<DataManager />} />
-          <Route path="annotation" element={<Annotation />} />
-          <Route path="training" element={<Training />} />
-          <Route path="evaluation" element={<Evaluation />} />
-          <Route path="models" element={<ModelRegistry />} />
-          <Route path="serving" element={<Serving />} />
-          <Route path="monitoring" element={<Monitoring />} />
+          <Route index element={lazyRoute(Home)} />
+          <Route path="overview" element={lazyRoute(Dashboard)} />
+          <Route path="data" element={lazyRoute(DataManager)} />
+          <Route path="annotation" element={lazyRoute(Annotation)} />
+          <Route path="training" element={lazyRoute(Training)} />
+          <Route path="evaluation" element={lazyRoute(Evaluation)} />
+          <Route path="models" element={lazyRoute(ModelRegistry)} />
+          <Route path="serving" element={lazyRoute(Serving)} />
+          <Route path="monitoring" element={lazyRoute(Monitoring)} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
