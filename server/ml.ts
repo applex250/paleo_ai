@@ -95,6 +95,30 @@ function insertEvent(jobId: string, kind: 'training' | 'prediction', event: unkn
   db.prepare(
     'INSERT INTO ml_job_events (job_id, kind, event_json, created_at) VALUES (?, ?, ?, ?)',
   ).run(jobId, kind, JSON.stringify(event), now());
+  notifyJobEvent(jobId); // plan §13.2.4：事件唤醒 SSE 订阅者，替代每连接每秒查 SQLite
+}
+
+// plan §13.2.4 SSE 事件总线：insertEvent → notifyJobEvent → 各 SSE 连接的 send()。
+// 连接不再独立轮询数据库；仅保留低频 heartbeat 维持链路。
+const sseSubscribers = new Map<string, Set<() => void>>();
+const notifyJobEvent = (jobId: string): void => {
+  const subs = sseSubscribers.get(jobId);
+  if (subs) for (const fn of subs) fn();
+};
+const subscribeJobEvents = (jobId: string, fn: () => void): (() => void) => {
+  let set = sseSubscribers.get(jobId);
+  if (!set) {
+    set = new Set();
+    sseSubscribers.set(jobId, set);
+  }
+  set.add(fn);
+  return () => {
+    const s = sseSubscribers.get(jobId);
+    if (s) {
+      s.delete(fn);
+      if (s.size === 0) sseSubscribers.delete(jobId);
+    }
+  };
 }
 
 function safeWorkspaceChild(workspace: string, candidate: string): string {
@@ -293,11 +317,14 @@ function streamEvents(req: Request, res: Response, jobId: string): void {
     }
   };
   send();
-  const timer = setInterval(() => {
-    send();
-    res.write(': heartbeat\n\n');
-  }, 1_000);
-  req.on('close', () => clearInterval(timer));
+  // plan §13.2.4：事件驱动——insertEvent 经 notifyJobEvent 唤醒本连接的 send()，
+  // 不再每秒独立查 SQLite；heartbeat 仅维持链路（25s，不查库）。
+  const unsubscribe = subscribeJobEvents(jobId, send);
+  const timer = setInterval(() => res.write(': heartbeat\n\n'), 25_000);
+  req.on('close', () => {
+    clearInterval(timer);
+    unsubscribe();
+  });
 }
 
 export const trainingRouter = (): Router => {
@@ -363,14 +390,14 @@ export const trainingRouter = (): Router => {
       if (!project || !canAccessProject(scope, project)) {
         return res.status(403).json({ error: '无权在指定项目下创建任务' });
       }
-      try {
-        assertQueueCapacity(req.user!.id); // plan §9.2：每用户/全局队列上限，超限 429
-      } catch (qe) {
-        return res.status(429).json({ error: qe instanceof Error ? qe.message : String(qe) });
-      }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
+      try {
+        assertQueueCapacity(req.user!.id, project, datasetIds.length); // plan §9.2
+      } catch (qe) {
+        return res.status(429).json({ error: qe instanceof Error ? qe.message : String(qe) });
+      }
       const created = createTrainingJob(
         String(req.body?.name ?? ''),
         project,

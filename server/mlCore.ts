@@ -217,29 +217,64 @@ export function validateTrainingResources(cfg: MlTrainConfig): void {
 }
 
 /**
- * 队列容量校验（plan §9.2）：每用户最大活跃任务数 + 全局队列上限。超限抛错（路由映射 429）。
- * 活跃 = 非 completed/failed/canceled。上限可经 ML_QUEUE_PER_USER / ML_QUEUE_GLOBAL 覆盖。
+ * 队列容量与输入边界校验（plan §9.2）：每用户/每项目/全局活跃任务上限、单任务输入数据集数上限、
+ * 磁盘预算预留。超限抛错（路由映射 429）。活跃 = 非 completed/failed/canceled。
+ * 上限可经 ML_QUEUE_PER_USER / ML_QUEUE_PER_PROJECT / ML_QUEUE_GLOBAL /
+ * ML_MAX_INPUT_DATASETS / ML_DISK_BUDGET_GB 覆盖。
  */
-export function assertQueueCapacity(createdBy: number): void {
+export function assertQueueCapacity(createdBy: number, project?: string, datasetCount = 0): void {
   const perUser = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_PER_USER ?? 4)));
+  const perProject = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_PER_PROJECT ?? 8)));
   const global = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_GLOBAL ?? 16)));
+  const maxInput = Math.max(1, Math.trunc(Number(process.env.ML_MAX_INPUT_DATASETS ?? 50)));
+  const activeNotIn = "status NOT IN ('completed','failed','canceled')";
+
+  if (datasetCount > maxInput) {
+    throw new Error(`单任务输入数据集数 ${datasetCount} 超过上限 ${maxInput}（ML_MAX_INPUT_DATASETS）`);
+  }
+
   const userActive = (
     db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM training_jobs WHERE created_by = ? AND status NOT IN ('completed','failed','canceled')`,
-      )
+      .prepare(`SELECT COUNT(*) AS n FROM training_jobs WHERE created_by = ? AND ${activeNotIn}`)
       .get(createdBy) as { n: number }
   ).n;
   if (userActive >= perUser) {
     throw new Error(`已达每用户最大活跃任务数 ${perUser}（当前 ${userActive}），请等待已有任务结束`);
   }
+
+  if (project) {
+    const projActive = (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM training_jobs WHERE project = ? AND ${activeNotIn}`)
+        .get(project) as { n: number }
+    ).n;
+    if (projActive >= perProject) {
+      throw new Error(`已达每项目最大活跃任务数 ${perProject}（项目 ${project}，当前 ${projActive}）`);
+    }
+  }
+
   const globalActive = (
-    db.prepare(
-      `SELECT COUNT(*) AS n FROM training_jobs WHERE status NOT IN ('completed','failed','canceled')`,
-    ) .get() as { n: number }
+    db.prepare(`SELECT COUNT(*) AS n FROM training_jobs WHERE ${activeNotIn}`).get() as { n: number }
   ).n;
   if (globalActive >= global) {
     throw new Error(`已达全局队列上限 ${global}（当前 ${globalActive}），请稍后重试`);
+  }
+
+  // 磁盘预算预留：可用空间不足则拒绝（避免训练把磁盘写满）。
+  const budgetGb = Math.max(0, Number(process.env.ML_DISK_BUDGET_GB ?? 5));
+  if (budgetGb > 0) {
+    try {
+      const stat = fs.statfsSync(DATA_DIR);
+      const availBytes = stat.bavail * stat.bsize;
+      if (availBytes < budgetGb * 1024 ** 3) {
+        throw new Error(
+          `可用磁盘 ${(availBytes / 1024 ** 3).toFixed(1)} GiB 低于预留预算 ${budgetGb} GiB（ML_DISK_BUDGET_GB）`,
+        );
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes('预留预算')) throw e;
+      /* statfs 不可用则跳过磁盘校验 */
+    }
   }
 }
 
