@@ -54,6 +54,11 @@ let closeDatabase: (() => void) | undefined;
 try {
   const { db, importDanjing, closeDb } = await import('./db');
   closeDatabase = closeDb;
+  // 本测试用 mock req.user={id:1}（不走真实登录），需在库内建对应 admin 用户，
+  // 以满足 RBAC（plan §7）的创建/访问校验。
+  db.prepare(
+    "INSERT OR IGNORE INTO users (id, username, password_hash, display_name, created_at, role) VALUES (1, 'selftest', 'x', 'selftest', ?, 'admin')",
+  ).run(new Date().toISOString());
   const { mlInternalRouter, sweepMlLeases, trainingRouter } = await import('./ml');
   const ids: number[] = [];
   for (const well of ['CTRL-A', 'CTRL-B']) {

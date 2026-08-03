@@ -22,6 +22,18 @@ import {
   type MlPreflightResult,
   type MlTrainConfig,
 } from './mlCore';
+import { resolveProjectScope, canAccessProject, projectScopeClause, type ProjectScope } from './authz';
+
+/** 任务/模型行是否在用户访问范围内（admin 全部；member：本人创建或所属项目）。 */
+const jobRowAccessible = (
+  row: { createdBy?: unknown; project?: unknown },
+  scope: ProjectScope,
+): boolean => {
+  if (scope.admin) return true;
+  if (Number(row.createdBy) === scope.userId) return true;
+  const p = row.project;
+  return typeof p === 'string' && scope.projects.includes(p);
+};
 
 const LEASE_MS = 45_000;
 const ACTIVE_TRAINING = [
@@ -294,14 +306,19 @@ export const trainingRouter = (): Router => {
 
   router.get('/eligible', (req, res) => {
     const project = String(req.query.project ?? '').trim();
+    const scope = resolveProjectScope(req.user!.id);
+    if (project && !canAccessProject(scope, project)) {
+      return res.json({ datasets: [] }); // 无权项目不返回数据（不暴露存在性）
+    }
+    const { sql, params } = projectScopeClause(scope);
     const rows = db
       .prepare(
         `SELECT id, name, project, status, stored_file AS storedFile, created_at AS createdAt
          FROM danjing_dataset
-         WHERE status = 3 AND (? = '' OR project = ?)
+         WHERE status = 3 AND (? = '' OR project = ?)${sql}
          ORDER BY project, id DESC`,
       )
-      .all(project, project);
+      .all(project, project, ...params);
     return res.json({ datasets: rows });
   });
 
@@ -334,6 +351,10 @@ export const trainingRouter = (): Router => {
   router.post('/jobs', (req, res) => {
     try {
       const project = String(req.body?.project ?? '').trim();
+      const scope = resolveProjectScope(req.user!.id);
+      if (!project || !canAccessProject(scope, project)) {
+        return res.status(403).json({ error: '无权在指定项目下创建任务' });
+      }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
@@ -351,7 +372,9 @@ export const trainingRouter = (): Router => {
     }
   });
 
-  router.get('/jobs', (_req, res) => {
+  router.get('/jobs', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const { sql, params } = projectScopeClause(scope, 'j.project', 'j.created_by');
     const rows = db
       .prepare(
         `SELECT j.id, j.name, j.project, j.config_json AS configJson, j.status, j.stage,
@@ -361,20 +384,24 @@ export const trainingRouter = (): Router => {
                 COUNT(d.dataset_id) AS datasetCount
          FROM training_jobs j
          LEFT JOIN training_job_datasets d ON d.job_id = j.id
+         WHERE 1=1${sql}
          GROUP BY j.id ORDER BY j.created_at DESC`,
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
     return res.json({ jobs: rows.map(publicTrainingJob) });
   });
 
   router.get('/jobs/:id/events', (req, res) => {
-    if (!trainingJobRow(req.params.id)) return res.status(404).json({ error: '任务不存在' });
+    const row = trainingJobRow(req.params.id);
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     streamEvents(req, res, req.params.id);
   });
 
   router.get('/jobs/:id', (req, res) => {
     const row = trainingJobRow(req.params.id);
-    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const datasets = db
       .prepare(
         `SELECT dataset_id AS datasetId, well_name AS wellName, project, file_hash AS fileHash
@@ -399,7 +426,8 @@ export const trainingRouter = (): Router => {
 
   router.post('/jobs/:id/cancel', (req, res) => {
     const row = trainingJobRow(req.params.id);
-    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const status = String(row.status);
     if (['completed', 'failed', 'canceled'].includes(status)) {
       return res.status(409).json({ error: '当前状态不能取消' });
@@ -425,7 +453,8 @@ export const trainingRouter = (): Router => {
 
   router.post('/jobs/:id/retry', (req, res) => {
     const original = trainingJobRow(req.params.id);
-    if (!original) return res.status(404).json({ error: '任务不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!original || !jobRowAccessible(original, scope)) return res.status(404).json({ error: '任务不存在' });
     if (!['failed', 'canceled'].includes(String(original.status))) {
       return res.status(409).json({ error: '只有失败或已取消任务可以重试' });
     }
@@ -473,7 +502,7 @@ export const trainingRouter = (): Router => {
         project: String(original.project),
         config: originalConfig,
         labelMap: parseJson(String(original.labelMapJson ?? '{}'), {}),
-        createdBy: req.user?.id as number,
+        createdBy: Number(original.createdBy),
         datasets,
         retryOf: req.params.id,
         attempt: Number(original.attempt ?? 1) + 1,
@@ -489,15 +518,19 @@ export const trainingRouter = (): Router => {
 
 export const modelRouter = (): Router => {
   const router = Router();
-  router.get('/', (_req, res) => {
+  router.get('/', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const memberClause = scope.admin
+      ? { where: '', params: [] as Array<number | string> }
+      : { where: 'WHERE created_by = ?', params: [scope.userId] as Array<number | string> };
     const rows = db
       .prepare(
         `SELECT id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
                 status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
                 created_at AS createdAt
-         FROM model_versions ORDER BY created_at DESC`,
+         FROM model_versions ${memberClause.where} ORDER BY created_at DESC`,
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(...memberClause.params) as Array<Record<string, unknown>>;
     return res.json({
       models: rows.map((row) => ({
         ...row,
@@ -511,9 +544,11 @@ export const modelRouter = (): Router => {
   });
   router.get('/:id/download', (req, res) => {
     const row = db
-      .prepare('SELECT artifact_dir AS artifactDir FROM model_versions WHERE id = ?')
-      .get(req.params.id) as { artifactDir?: string } | undefined;
-    if (!row?.artifactDir) return res.status(404).json({ error: '模型不存在' });
+      .prepare('SELECT artifact_dir AS artifactDir, created_by AS createdBy FROM model_versions WHERE id = ?')
+      .get(req.params.id) as { artifactDir?: string; createdBy?: unknown } | undefined;
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row?.artifactDir || !jobRowAccessible({ createdBy: row.createdBy }, scope))
+      return res.status(404).json({ error: '模型不存在' });
     const file = String(req.query.file ?? 'manifest.json');
     if (!['manifest.json', 'metrics.json', 'fold_metrics.csv', 'model.pt'].includes(file)) {
       return res.status(400).json({ error: '不允许下载该文件' });
@@ -531,7 +566,8 @@ export const modelRouter = (): Router => {
          FROM model_versions WHERE id = ?`,
       )
       .get(req.params.id) as Record<string, unknown> | undefined;
-    if (!row) return res.status(404).json({ error: '模型不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '模型不存在' });
     return res.json({
       model: {
         ...row,
@@ -552,17 +588,26 @@ export const predictionRouter = (): Router => {
 
   router.post('/jobs', (req, res) => {
     try {
+      const scope = resolveProjectScope(req.user!.id);
       const modelVersionId = String(req.body?.modelVersionId ?? '').trim();
       const model = db
-        .prepare('SELECT id, artifact_dir AS artifactDir, manifest_json AS manifestJson FROM model_versions WHERE id = ?')
-        .get(modelVersionId) as { id: string; artifactDir: string; manifestJson: string } | undefined;
+        .prepare('SELECT id, artifact_dir AS artifactDir, manifest_json AS manifestJson, created_by AS createdBy FROM model_versions WHERE id = ?')
+        .get(modelVersionId) as { id: string; artifactDir: string; manifestJson: string; createdBy?: unknown } | undefined;
       if (!model) return res.status(400).json({ error: '模型版本不存在' });
+      if (!scope.admin && Number(model.createdBy) !== scope.userId) {
+        return res.status(403).json({ error: '无权使用该模型版本' });
+      }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
       const rows = selectDatasetRows(datasetIds);
       if (rows.length === 0 || rows.length !== new Set(datasetIds).size) {
         return res.status(400).json({ error: '部分单井数据不存在' });
+      }
+      for (const r of rows) {
+        if (!canAccessProject(scope, (r as { project?: string }).project)) {
+          return res.status(403).json({ error: '无权使用部分单井数据' });
+        }
       }
       const manifest = parseJson<Record<string, any>>(model.manifestJson, {});
       const manifestConfig = manifest.config && typeof manifest.config === 'object' ? manifest.config : {};
@@ -615,19 +660,26 @@ export const predictionRouter = (): Router => {
     }
   });
 
-  router.get('/jobs', (_req, res) => {
+  router.get('/jobs', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const memberClause = scope.admin
+      ? { where: '', params: [] as Array<number | string> }
+      : { where: 'WHERE created_by = ?', params: [scope.userId] as Array<number | string> };
     const rows = db
-      .prepare('SELECT id FROM prediction_jobs ORDER BY created_at DESC')
-      .all() as Array<{ id: string }>;
+      .prepare(`SELECT id FROM prediction_jobs ${memberClause.where} ORDER BY created_at DESC`)
+      .all(...memberClause.params) as Array<{ id: string }>;
     return res.json({ jobs: rows.map((row) => predictionJobRow(row.id)) });
   });
   router.get('/jobs/:id/events', (req, res) => {
-    if (!predictionJobRow(req.params.id)) return res.status(404).json({ error: '任务不存在' });
+    const row = predictionJobRow(req.params.id);
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     streamEvents(req, res, req.params.id);
   });
   router.get('/jobs/:id/download', (req, res) => {
     const row = predictionJobRow(req.params.id);
-    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const result = row.result as Record<string, unknown> | null;
     const file = String(req.query.file ?? 'csv');
     if (file === 'csv') {
@@ -642,7 +694,8 @@ export const predictionRouter = (): Router => {
   });
   router.get('/jobs/:id', (req, res) => {
     const row = predictionJobRow(req.params.id);
-    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const datasets = db
       .prepare(
         `SELECT dataset_id AS datasetId, well_name AS wellName, project, file_hash AS fileHash
@@ -653,7 +706,8 @@ export const predictionRouter = (): Router => {
   });
   router.post('/jobs/:id/cancel', (req, res) => {
     const row = predictionJobRow(req.params.id);
-    if (!row) return res.status(404).json({ error: '任务不存在' });
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const status = String(row.status);
     if (['completed', 'failed', 'canceled'].includes(status)) {
       return res.status(409).json({ error: '当前状态不能取消' });

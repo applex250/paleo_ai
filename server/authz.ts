@@ -39,7 +39,7 @@ export const projectScopeClause = (
   scope: ProjectScope,
   projectCol = 'project',
   creatorCol = 'created_by',
-): { sql: string; params: unknown[] } => {
+): { sql: string; params: Array<number | string> } => {
   if (scope.admin) return { sql: '', params: [] };
   const placeholders = scope.projects.map(() => '?').join(',');
   const projectIn = scope.projects.length ? ` OR ${projectCol} IN (${placeholders})` : '';
