@@ -14,6 +14,7 @@ import {
   listFormationGroups,
   normalizeMlConfig,
   preflightTraining,
+  assertQueueCapacity,
   selectDatasetRows,
   sha256File,
   snapshotDatasets,
@@ -355,6 +356,11 @@ export const trainingRouter = (): Router => {
       if (!project || !canAccessProject(scope, project)) {
         return res.status(403).json({ error: '无权在指定项目下创建任务' });
       }
+      try {
+        assertQueueCapacity(req.user!.id); // plan §9.2：每用户/全局队列上限，超限 429
+      } catch (qe) {
+        return res.status(429).json({ error: qe instanceof Error ? qe.message : String(qe) });
+      }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
@@ -388,7 +394,9 @@ export const trainingRouter = (): Router => {
          GROUP BY j.id ORDER BY j.created_at DESC`,
       )
       .all(...params) as Array<Record<string, unknown>>;
-    return res.json({ jobs: rows.map(publicTrainingJob) });
+  const jobs = rows.map(publicTrainingJob);
+  if (!scope.admin) jobs.forEach((j) => { delete (j as Record<string, unknown>).traceback; }); // §9.3.6 traceback 仅管理员
+  return res.json({ jobs });
   });
 
   router.get('/jobs/:id/events', (req, res) => {
@@ -421,7 +429,9 @@ export const trainingRouter = (): Router => {
       metrics: parseJson(String(metric.metricsJson), {}),
       metricsJson: undefined,
     }));
-    return res.json({ job: publicTrainingJob(row), datasets, metrics });
+    const jobDetail = publicTrainingJob(row);
+    if (!scope.admin) delete (jobDetail as Record<string, unknown>).traceback; // §9.3.6 traceback 仅管理员
+    return res.json({ job: jobDetail, datasets, metrics });
   });
 
   router.post('/jobs/:id/cancel', (req, res) => {

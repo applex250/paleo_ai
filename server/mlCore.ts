@@ -129,7 +129,118 @@ export function normalizeMlConfig(raw: unknown): MlTrainConfig {
   if (config.window < 16 || config.window > 4096) throw new Error('窗口必须在 16..4096');
   if (config.stride < 1 || config.stride > config.window) throw new Error('步长必须在 1..窗口');
   if (!(config.lr > 0) || !(config.weightDecay >= 0)) throw new Error('学习率或权重衰减无效');
+  validateTrainingResources(config); // plan §9.1：模型相关窗口/batch 上限、CPU 上限、显存预估
   return config;
+}
+
+// ---------- 训练资源边界（plan §9.1）----------
+// 注意力模型窗口² 为 O(window²) 显存，需更严格上限；其余沿用通用上限。
+const ATTENTION_MODELS = new Set(['transformer', 'tcn_bilstm_attn', 'tcn_bilstm_markov']);
+const MODEL_WINDOW_CAPS: Record<string, number> = {
+  transformer: 1024,
+  tcn_bilstm_attn: 1024,
+  tcn_bilstm_markov: 1024,
+};
+const MODEL_BATCH_CAPS: Record<string, number> = {
+  transformer: 64,
+  tcn_bilstm_attn: 64,
+  tcn_bilstm_markov: 64,
+};
+// CPU 训练单独的更紧窗口/batch/epoch 上限（plan §9.1.5）。
+const CPU_LIMITS = { window: 512, batchSize: 128, epochs: 50 };
+// 各模型参数量级粗估（用于参数+优化器状态显存估算）。
+const MODEL_PARAM_ESTIMATE: Record<string, number> = {
+  cnn: 2e5,
+  lstm: 1e6,
+  cnnlstm: 1.2e6,
+  transformer: 3e6,
+  tcn: 8e5,
+  tcn_bilstm: 1.5e6,
+  tcn_bilstm_attn: 1.8e6,
+  tcn_bilstm_markov: 2e6,
+};
+
+/** 估算单步训练峰值显存（字节）。保守按 fp32；注意力项 O(batch·window²)。 */
+export function estimateTrainingVramBytes(cfg: MlTrainConfig): number {
+  const dtypeBytes = 4;
+  const { window, batchSize: batch } = cfg;
+  let bytes = 0;
+  if (ATTENTION_MODELS.has(cfg.modelName)) {
+    // Q,K,V,attn 矩阵 + 缩放 + 反向梯度，保守 8 缓冲。
+    bytes += batch * window * window * dtypeBytes * 8;
+  }
+  const featDim = cfg.numFeats.length + (cfg.useLithSegFeatures ? 5 : 0);
+  bytes += batch * window * featDim * dtypeBytes * 12 * 2; // 激活×层(12)×梯度
+  const baseParams = MODEL_PARAM_ESTIMATE[cfg.modelName] ?? 1e6;
+  bytes += baseParams * dtypeBytes * 3; // 参数 + AdamW 两阶状态
+  return Math.ceil(bytes * 1.2); // 安全系数
+}
+
+/** Worker 显存配额（GB），可经 ML_MAX_VRAM_GB 覆盖；默认 24（常见 GPU，偏保守）。 */
+export const workerVramQuotaBytes = (): number =>
+  Math.max(1, Number(process.env.ML_MAX_VRAM_GB ?? 24)) * 1024 ** 3;
+
+/**
+ * 校验训练资源边界：模型相关窗口/batch 上限、CPU 上限、显存预估超配额则拒绝（plan §9.1）。
+ * 在任务入队前（normalizeMlConfig 末尾）调用，避免等待 CUDA OOM。违例抛错（→ 路由 400）。
+ */
+export function validateTrainingResources(cfg: MlTrainConfig): void {
+  const windowCap = MODEL_WINDOW_CAPS[cfg.modelName] ?? 4096;
+  if (cfg.window > windowCap) {
+    throw new Error(`模型 ${cfg.modelName} 的窗口上限为 ${windowCap}（当前 ${cfg.window}）`);
+  }
+  const batchCap = MODEL_BATCH_CAPS[cfg.modelName] ?? 1024;
+  if (cfg.batchSize > batchCap) {
+    throw new Error(`模型 ${cfg.modelName} 的 batch 上限为 ${batchCap}（当前 ${cfg.batchSize}）`);
+  }
+  if (cfg.device === 'cpu') {
+    if (cfg.window > CPU_LIMITS.window) {
+      throw new Error(`CPU 训练窗口上限 ${CPU_LIMITS.window}（当前 ${cfg.window}）`);
+    }
+    if (cfg.batchSize > CPU_LIMITS.batchSize) {
+      throw new Error(`CPU 训练 batch 上限 ${CPU_LIMITS.batchSize}（当前 ${cfg.batchSize}）`);
+    }
+    if (cfg.epochs > CPU_LIMITS.epochs) {
+      throw new Error(`CPU 训练 epoch 上限 ${CPU_LIMITS.epochs}（当前 ${cfg.epochs}）`);
+    }
+  }
+  if (cfg.device === 'cuda') {
+    const est = estimateTrainingVramBytes(cfg);
+    const quota = workerVramQuotaBytes();
+    if (est > quota) {
+      throw new Error(
+        `预估显存 ${(est / 1024 ** 3).toFixed(2)} GiB 超过配额 ${(quota / 1024 ** 3).toFixed(0)} GiB` +
+          `（可经 ML_MAX_VRAM_GB 调整），任务已拒绝`,
+      );
+    }
+  }
+}
+
+/**
+ * 队列容量校验（plan §9.2）：每用户最大活跃任务数 + 全局队列上限。超限抛错（路由映射 429）。
+ * 活跃 = 非 completed/failed/canceled。上限可经 ML_QUEUE_PER_USER / ML_QUEUE_GLOBAL 覆盖。
+ */
+export function assertQueueCapacity(createdBy: number): void {
+  const perUser = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_PER_USER ?? 4)));
+  const global = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_GLOBAL ?? 16)));
+  const userActive = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM training_jobs WHERE created_by = ? AND status NOT IN ('completed','failed','canceled')`,
+      )
+      .get(createdBy) as { n: number }
+  ).n;
+  if (userActive >= perUser) {
+    throw new Error(`已达每用户最大活跃任务数 ${perUser}（当前 ${userActive}），请等待已有任务结束`);
+  }
+  const globalActive = (
+    db.prepare(
+      `SELECT COUNT(*) AS n FROM training_jobs WHERE status NOT IN ('completed','failed','canceled')`,
+    ) .get() as { n: number }
+  ).n;
+  if (globalActive >= global) {
+    throw new Error(`已达全局队列上限 ${global}（当前 ${globalActive}），请稍后重试`);
+  }
 }
 
 export interface MlDatasetRow {
