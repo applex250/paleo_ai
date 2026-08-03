@@ -36,6 +36,13 @@ const jobRowAccessible = (
   return typeof p === 'string' && scope.projects.includes(p);
 };
 
+/** 分页参数（plan §14.1）：limit 默认 100、上限 500；offset 默认 0。 */
+const parsePagination = (req: Request): { limit: number; offset: number } => {
+  const limit = Math.min(Math.max(Math.trunc(Number(req.query.limit ?? 100)) || 100, 1), 500);
+  const offset = Math.max(Math.trunc(Number(req.query.offset ?? 0)) || 0, 0);
+  return { limit, offset };
+};
+
 const LEASE_MS = 45_000;
 const ACTIVE_TRAINING = [
   'preprocessing',
@@ -381,6 +388,7 @@ export const trainingRouter = (): Router => {
   router.get('/jobs', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
     const { sql, params } = projectScopeClause(scope, 'j.project', 'j.created_by');
+    const { limit, offset } = parsePagination(req);
     const rows = db
       .prepare(
         `SELECT j.id, j.name, j.project, j.config_json AS configJson, j.status, j.stage,
@@ -391,12 +399,17 @@ export const trainingRouter = (): Router => {
          FROM training_jobs j
          LEFT JOIN training_job_datasets d ON d.job_id = j.id
          WHERE 1=1${sql}
-         GROUP BY j.id ORDER BY j.created_at DESC`,
+         GROUP BY j.id ORDER BY j.created_at DESC LIMIT ? OFFSET ?`,
       )
-      .all(...params) as Array<Record<string, unknown>>;
-  const jobs = rows.map(publicTrainingJob);
-  if (!scope.admin) jobs.forEach((j) => { delete (j as Record<string, unknown>).traceback; }); // §9.3.6 traceback 仅管理员
-  return res.json({ jobs });
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+    const total = (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM training_jobs j WHERE 1=1${sql}`)
+        .get(...params) as { n: number }
+    ).n;
+    const jobs = rows.map(publicTrainingJob);
+    if (!scope.admin) jobs.forEach((j) => { delete (j as Record<string, unknown>).traceback; }); // §9.3.6 traceback 仅管理员
+    return res.json({ jobs, total, limit, offset });
   });
 
   router.get('/jobs/:id/events', (req, res) => {
@@ -533,14 +546,20 @@ export const modelRouter = (): Router => {
     const memberClause = scope.admin
       ? { where: '', params: [] as Array<number | string> }
       : { where: 'WHERE created_by = ?', params: [scope.userId] as Array<number | string> };
+    const { limit, offset } = parsePagination(req);
     const rows = db
       .prepare(
         `SELECT id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
                 status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
                 created_at AS createdAt
-         FROM model_versions ${memberClause.where} ORDER BY created_at DESC`,
+         FROM model_versions ${memberClause.where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       )
-      .all(...memberClause.params) as Array<Record<string, unknown>>;
+      .all(...memberClause.params, limit, offset) as Array<Record<string, unknown>>;
+    const total = (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM model_versions ${memberClause.where}`)
+        .get(...memberClause.params) as { n: number }
+    ).n;
     return res.json({
       models: rows.map((row) => ({
         ...row,
@@ -550,6 +569,9 @@ export const modelRouter = (): Router => {
         metricsJson: undefined,
         manifestJson: undefined,
       })),
+      total,
+      limit,
+      offset,
     });
   });
   router.get('/:id/download', (req, res) => {
@@ -675,10 +697,18 @@ export const predictionRouter = (): Router => {
     const memberClause = scope.admin
       ? { where: '', params: [] as Array<number | string> }
       : { where: 'WHERE created_by = ?', params: [scope.userId] as Array<number | string> };
+    const { limit, offset } = parsePagination(req);
     const rows = db
-      .prepare(`SELECT id FROM prediction_jobs ${memberClause.where} ORDER BY created_at DESC`)
-      .all(...memberClause.params) as Array<{ id: string }>;
-    return res.json({ jobs: rows.map((row) => predictionJobRow(row.id)) });
+      .prepare(
+        `SELECT id FROM prediction_jobs ${memberClause.where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...memberClause.params, limit, offset) as Array<{ id: string }>;
+    const total = (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM prediction_jobs ${memberClause.where}`)
+        .get(...memberClause.params) as { n: number }
+    ).n;
+    return res.json({ jobs: rows.map((row) => predictionJobRow(row.id)), total, limit, offset });
   });
   router.get('/jobs/:id/events', (req, res) => {
     const row = predictionJobRow(req.params.id);
