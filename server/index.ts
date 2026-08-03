@@ -8,6 +8,7 @@ import { isValidationFailure } from './convertCore';
 import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
 import { authRouter, requireAuth, bootstrapAuth } from './auth';
+import { makeUploadLimiter } from './uploadLimiter';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
 import {
   mlInternalRouter,
@@ -21,9 +22,14 @@ const app = express();
 const PORT = Number(process.env.PORT ?? 2999);
 const HOST = process.env.HOST ?? (process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0');
 
-// 上传：前端把文件原始字节作为 body 发送（非 multipart）
-app.use('/api/datasets', express.raw({ type: '*/*', limit: '200mb' }));
-// 所有 /api/datasets 需登录（登录态覆盖全站，避免匿名绕过锁机制删数据）
+// 上传资源边界（plan §6.4.3）：默认体积上限 50MB（由 200MB 下调，仍 ≥ §15.3 的 35MB 用例），
+// 全局并发上传上限 4，均可经环境变量覆盖。
+const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB ?? 50);
+const MAX_CONCURRENT_UPLOADS = Number(process.env.MAX_CONCURRENT_UPLOADS ?? 4);
+const uploadLimiter = makeUploadLimiter(MAX_CONCURRENT_UPLOADS);
+
+// 所有 /api/datasets 需登录，且鉴权必须在任何 body 解析之前（plan §6.4.1/§6.4.4）：
+// 未认证请求在读取主体前返回 401，避免大请求体撑大进程 RSS。
 app.use('/api/datasets', requireAuth);
 
 const send = (res: express.Response, code: number, data: unknown) =>
@@ -66,7 +72,9 @@ app.get('/api/datasets/:key/file', (req, res) => {
 });
 
 // POST /api/datasets/:key?filename=<原名>  body=原始文件字节
-app.post('/api/datasets/:key', async (req, res) => {
+// raw body parser 仅挂在上传路由（requireAuth 已在前全局拦截未认证请求），位于并发限流之后：
+// 顺序 requireAuth → uploadLimiter → express.raw → handler。
+app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: `${MAX_UPLOAD_MB}mb` }), async (req, res) => {
   const key = req.params.key;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
   const filename = (req.query.filename as string | undefined) || 'upload';
