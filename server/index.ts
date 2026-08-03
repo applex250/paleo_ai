@@ -74,6 +74,56 @@ app.get('/api/datasets', (req, res) => {
   });
 });
 
+// GET /api/datasets/danjing/:id/summary  —— 服务端解析摘要（plan §13.3）：浏览器预览不下载/解析完整 XLSX。
+// 返回 井号、曲线列、深度范围、行数；鉴权 + RBAC scope 同下载。
+app.get('/api/datasets/danjing/:id/summary', async (req, res) => {
+  const idRaw = req.params.id;
+  if (!/^\d+$/.test(idRaw)) return send(res, 400, { error: 'invalid id' });
+  const scope = resolveProjectScope(req.user!.id);
+  const file = getDanjingFileScoped(Number(idRaw), toDanjingAccessScope(scope));
+  if (!file) return send(res, 404, { error: '记录不存在' }); // 不存在/无权 → 404
+  const fp = path.join(DATA_DIR, 'danjing', path.basename(file));
+  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) return send(res, 404, { error: '文件不存在' });
+  try {
+    const XLSX = await import('xlsx');
+    const wb = XLSX.read(fs.readFileSync(fp), { type: 'buffer', cellDates: false });
+    const sheetName = (wb.SheetNames as string[]).find((s) => String(s).includes('测井曲线')) ?? wb.SheetNames[0];
+    const ws = sheetName ? wb.Sheets[sheetName] : null;
+    if (!ws) return send(res, 200, { wellName: null, columns: [], depthMin: null, depthMax: null, rowCount: 0 });
+    const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: false }) as unknown[][];
+    const headers = (matrix[0] ?? []).map((h) => String(h ?? '').trim()).filter(Boolean);
+    const depthIdx = headers.indexOf('深度');
+    let depthMin: number | null = null;
+    let depthMax: number | null = null;
+    if (depthIdx >= 0) {
+      for (let r = 1; r < matrix.length; r++) {
+        const v = Number((matrix[r] as unknown[])[depthIdx]);
+        if (Number.isFinite(v)) {
+          depthMin = depthMin == null ? v : Math.min(depthMin, v);
+          depthMax = depthMax == null ? v : Math.max(depthMax, v);
+        }
+      }
+    }
+    const wellName = (() => {
+      const wellIdx = headers.indexOf('井号');
+      for (let r = 1; r < matrix.length; r++) {
+        const v = wellIdx >= 0 ? (matrix[r] as unknown[])[wellIdx] : null;
+        if (v != null && String(v).trim() !== '') return String(v).trim();
+      }
+      return null;
+    })();
+    return send(res, 200, {
+      wellName,
+      columns: headers,
+      depthMin,
+      depthMax,
+      rowCount: Math.max(0, matrix.length - 1),
+    });
+  } catch (e) {
+    return send(res, 500, { error: String(e) });
+  }
+});
+
 // GET /api/datasets/:key/file?id=<id> | &name=<name>  —— 下载真实文件
 app.get('/api/datasets/:key/file', (req, res) => {
   const key = req.params.key;
