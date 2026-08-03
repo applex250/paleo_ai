@@ -60,19 +60,20 @@ const isProduction = (): boolean => process.env.NODE_ENV === 'production';
 export const normalizeUsername = (username: string): string => String(username ?? '').trim().toLowerCase();
 
 // 默认开发预置（仅显式 ALLOW_DEV_SEED_USERS=true 时创建）。
-const DEFAULT_SEED_ENTRIES: ReadonlyArray<{ username: string; pass: string; displayName: string }> = [
-  { username: 'admin', pass: 'changeme123', displayName: '管理员' },
-  { username: 'user1', pass: '12345', displayName: '用户1' },
-  { username: 'user2', pass: '12345', displayName: '用户2' },
-  { username: 'user3', pass: '12345', displayName: '用户3' },
-  { username: 'user4', pass: '12345', displayName: '用户4' },
-  { username: 'user5', pass: '12345', displayName: '用户5' },
+const DEFAULT_SEED_ENTRIES: ReadonlyArray<SeedEntry> = [
+  { username: 'admin', pass: 'changeme123', displayName: '管理员', role: 'admin' },
+  { username: 'user1', pass: '12345', displayName: '用户1', role: 'member' },
+  { username: 'user2', pass: '12345', displayName: '用户2', role: 'member' },
+  { username: 'user3', pass: '12345', displayName: '用户3', role: 'member' },
+  { username: 'user4', pass: '12345', displayName: '用户4', role: 'member' },
+  { username: 'user5', pass: '12345', displayName: '用户5', role: 'member' },
 ];
 
 interface SeedEntry {
   username: string;
   pass: string;
   displayName: string;
+  role: string; // 'admin' | 'member'
 }
 
 const parseSeedEnv = (raw: string | undefined): SeedEntry[] => {
@@ -86,7 +87,8 @@ const parseSeedEnv = (raw: string | undefined): SeedEntry[] => {
       const username = (parts[0] ?? '').trim();
       const pass = parts[1] ?? '';
       const displayName = (parts[2] ?? '').trim() || username;
-      return { username, pass, displayName };
+      const role = (parts[3] ?? '').trim().toLowerCase() === 'member' ? 'member' : 'admin';
+      return { username, pass, displayName, role };
     })
     .filter((e) => e.username);
 };
@@ -97,7 +99,7 @@ const collectExplicitSeed = (): SeedEntry[] => {
   const adminUser = (process.env.ADMIN_USERNAME ?? '').trim();
   const adminPass = process.env.ADMIN_PASSWORD ?? '';
   if (adminUser && !fromSeedUser.some((e) => e.username === adminUser.toLowerCase())) {
-    fromSeedUser.push({ username: adminUser, pass: adminPass, displayName: adminUser });
+    fromSeedUser.push({ username: adminUser, pass: adminPass, displayName: adminUser, role: 'admin' });
   }
   return fromSeedUser;
 };
@@ -152,13 +154,13 @@ export const bootstrapAuth = async (): Promise<void> => {
     ),
   );
   const stmt = db.prepare(
-    'INSERT OR IGNORE INTO users (username, password_hash, display_name, created_at) VALUES (?, ?, ?, ?)',
+    'INSERT OR IGNORE INTO users (username, password_hash, display_name, created_at, role) VALUES (?, ?, ?, ?, ?)',
   );
   const now = isoNow();
   const created: string[] = [];
   for (const e of toCreate) {
     if (existing.has(e.username)) continue; // 已存在不重置密码
-    stmt.run(e.username, await hashPassword(e.pass), e.displayName, now);
+    stmt.run(e.username, await hashPassword(e.pass), e.displayName, now, e.role);
     created.push(e.username);
   }
   if (created.length > 0) {

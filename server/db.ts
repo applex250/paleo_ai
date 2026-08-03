@@ -284,8 +284,9 @@ const migrateDatasetSchema = (): void => {
 };
 migrateDatasetSchema();
 
-// 可重入迁移：为存量库补 project 列；仅对缺失/空项目的历史记录随机写入 项目A/B/C
-const LEGACY_PROJECT_LABELS = ['项目A', '项目B', '项目C'] as const;
+// 可重入迁移：为存量库补 project 列；缺失/空项目的历史记录统一写入「默认项目」
+// （plan §7.2：历史迁移禁止随机分配项目，必须采用显式归属）。
+const DEFAULT_PROJECT = '默认项目';
 const migrateProjectColumn = (): void => {
   const cols = db.prepare('PRAGMA table_info(danjing_dataset)').all() as Array<{ name: string }>;
   const hasProject = cols.some((c) => c.name === 'project');
@@ -302,11 +303,10 @@ const migrateProjectColumn = (): void => {
   const update = db.prepare(`UPDATE danjing_dataset SET project = ? WHERE id = ?`);
   tx(() => {
     for (const row of emptyRows) {
-      const label = LEGACY_PROJECT_LABELS[Math.floor(Math.random() * LEGACY_PROJECT_LABELS.length)];
-      update.run(label, row.id);
+      update.run(DEFAULT_PROJECT, row.id);
     }
   });
-  console.log(`[db] 已为 ${emptyRows.length} 条历史单井记录随机写入项目归属`);
+  console.log(`[db] 已为 ${emptyRows.length} 条历史单井记录写入默认项目归属「${DEFAULT_PROJECT}」`);
 };
 
 // 事务辅助
@@ -324,6 +324,91 @@ const tx = <T>(fn: () => T): T => {
 
 // project 迁移依赖 tx，故在 tx 定义之后执行
 migrateProjectColumn();
+
+// RBAC 迁移（plan §7.2）：users.role、projects、project_members、danjing_dataset.created_by。
+// 存量用户视为 admin（单租户存量部署保持可用）；存量数据归给首位 admin 与「默认项目」。
+const migrateRbac = (): void => {
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'role')) {
+    db.exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'`);
+    db.exec(`UPDATE users SET role = 'admin'`); // 存量用户 → admin
+    console.log('[db] RBAC：users.role 已添加，存量用户设为 admin');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS projects (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      name       TEXT UNIQUE NOT NULL,
+      created_by INTEGER,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS project_members (
+      project_id INTEGER NOT NULL,
+      user_id    INTEGER NOT NULL,
+      role       TEXT NOT NULL DEFAULT 'member',
+      PRIMARY KEY (project_id, user_id)
+    );
+  `);
+  const djCols = db.prepare('PRAGMA table_info(danjing_dataset)').all() as Array<{ name: string }>;
+  if (!djCols.some((c) => c.name === 'created_by')) {
+    db.exec(`ALTER TABLE danjing_dataset ADD COLUMN created_by INTEGER`);
+  }
+  const admin = db
+    .prepare(`SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1`)
+    .get() as { id: number } | undefined;
+  const now = new Date().toISOString();
+  tx(() => {
+    db.prepare(
+      `INSERT OR IGNORE INTO projects (name, created_by, created_at) VALUES (?, ?, ?)`,
+    ).run(DEFAULT_PROJECT, admin?.id ?? null, now);
+    if (admin) {
+      db.prepare(`UPDATE danjing_dataset SET created_by = ? WHERE created_by IS NULL`).run(
+        admin.id,
+      );
+    }
+  });
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_danjing_created_by_project ON danjing_dataset(created_by, project)`,
+  );
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_project_members_user ON project_members(user_id)`);
+};
+migrateRbac();
+
+// 项目成员管理（plan §7.1/§7.2）。projects.name 为权威项目名；danjing_dataset/jobs.project 以文本引用。
+export interface ProjectSummary {
+  id: number;
+  name: string;
+  createdBy: number | null;
+}
+export const listProjects = (): ProjectSummary[] =>
+  db
+    .prepare(`SELECT id, name, created_by AS createdBy FROM projects ORDER BY id`)
+    .all() as Array<{ id: number; name: string; createdBy: number | null }>;
+export const findProjectByName = (name: string): ProjectSummary | null =>
+  (db
+    .prepare(`SELECT id, name, created_by AS createdBy FROM projects WHERE name = ?`)
+    .get(name) as { id: number; name: string; createdBy: number | null } | undefined) ?? null;
+export const addProject = (name: string, createdBy: number | null): ProjectSummary => {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT OR IGNORE INTO projects (name, created_by, created_at) VALUES (?, ?, ?)`,
+  ).run(name, createdBy, now);
+  const row = findProjectByName(name);
+  // findProjectByName 一定非空（刚 INSERT OR IGNORE，且 name 唯一）
+  return row ?? { id: 0, name, createdBy };
+};
+export const addProjectMember = (projectId: number, userId: number, role = 'member'): void => {
+  db.prepare(
+    `INSERT OR IGNORE INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)`,
+  ).run(projectId, userId, role);
+};
+export const listProjectsForUser = (userId: number): string[] =>
+  (db
+    .prepare(
+      `SELECT p.name AS name
+       FROM projects p JOIN project_members m ON m.project_id = p.id
+       WHERE m.user_id = ? ORDER BY p.id`,
+    )
+    .all(userId) as Array<{ name: string }>).map((r) => r.name);
 
 // 列表：直接查库（不扫文件夹、不解析大文件 → 毫秒级）
 export const listDanjing = (): FileMeta[] => {
@@ -419,8 +504,7 @@ const migrateDanjingIfNeeded = (): number => {
       const fp = path.join(dir, f);
       const st = fs.statSync(fp);
       if (!st.isFile()) continue;
-      const project =
-        LEGACY_PROJECT_LABELS[Math.floor(Math.random() * LEGACY_PROJECT_LABELS.length)];
+      const project = DEFAULT_PROJECT;
       const res = insert.run(
         f.replace(/\.[^.]+$/, ''),
         st.size,

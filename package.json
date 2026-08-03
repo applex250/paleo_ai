@@ -20,6 +20,7 @@
     "test:ml-paths": "python ml/path_safety_selftest.py",
     "test:auth": "tsx server/auth.selftest.ts",
     "test:upload": "tsx server/upload.selftest.ts",
+    "test:authz": "tsx server/authz.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {
