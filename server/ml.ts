@@ -456,22 +456,28 @@ export const trainingRouter = (): Router => {
          FROM training_job_datasets WHERE job_id = ? ORDER BY dataset_id`,
       )
       .all(req.params.id);
+    const { limit: mLimit, offset: mOffset } = parsePagination(req);
     const metrics = (
       db
         .prepare(
           `SELECT id, scope, fold_index AS foldIndex, well_name AS wellName, epoch,
                   metrics_json AS metricsJson, created_at AS createdAt
-           FROM training_metrics WHERE job_id = ? ORDER BY id`,
+           FROM training_metrics WHERE job_id = ? ORDER BY id LIMIT ? OFFSET ?`,
         )
-        .all(req.params.id) as Array<Record<string, unknown>>
+        .all(req.params.id, mLimit, mOffset) as Array<Record<string, unknown>>
     ).map((metric) => ({
       ...metric,
       metrics: parseJson(String(metric.metricsJson), {}),
       metricsJson: undefined,
     }));
+    const metricsTotal = (
+      db
+        .prepare('SELECT COUNT(*) AS n FROM training_metrics WHERE job_id = ?')
+        .get(req.params.id) as { n: number }
+    ).n;
     const jobDetail = publicTrainingJob(row);
     if (!scope.admin) delete (jobDetail as Record<string, unknown>).traceback; // §9.3.6 traceback 仅管理员
-    return res.json({ job: jobDetail, datasets, metrics });
+    return res.json({ job: jobDetail, datasets, metrics, metricsTotal, metricsLimit: mLimit, metricsOffset: mOffset });
   });
 
   router.post('/jobs/:id/cancel', (req, res) => {

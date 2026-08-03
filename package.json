@@ -24,6 +24,7 @@
     "test:ml-repair": "python ml/repair_selftest.py",
     "test:ml-amp": "python ml/amp_selftest.py",
     "test:auth": "tsx server/auth.selftest.ts",
+    "test:auth-load": "tsx server/authLoad.selftest.ts",
     "test:upload": "tsx server/upload.selftest.ts",
     "test:authz": "tsx server/authz.selftest.ts",
     "test:rbac": "tsx server/rbacMatrix.selftest.ts",
