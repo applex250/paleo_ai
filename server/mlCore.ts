@@ -755,6 +755,36 @@ export function linkSnapshot(canonical: string, target: string): void {
   }
 }
 
+/**
+ * 清理无引用的 canonical 快照（plan §12.2.5）：删除其 hash 不被任何
+ * training_job_datasets / prediction_job_datasets file_hash 引用的 canonical。安全（仅删孤儿）。
+ */
+export function cleanOrphanSnapshots(): { removed: string[]; kept: number; total: number } {
+  if (!fs.existsSync(SNAPSHOT_STORE)) return { removed: [], kept: 0, total: 0 };
+  const referenced = new Set<string>();
+  for (const t of ['training_job_datasets', 'prediction_job_datasets']) {
+    const rows = db.prepare(`SELECT DISTINCT file_hash AS h FROM ${t}`).all() as Array<{ h?: string }>;
+    for (const r of rows) if (r.h) referenced.add(r.h);
+  }
+  const removed: string[] = [];
+  let kept = 0;
+  for (const f of fs.readdirSync(SNAPSHOT_STORE)) {
+    if (!f.endsWith('.xlsx')) continue;
+    const hash = f.replace(/\.xlsx$/, '');
+    if (referenced.has(hash)) {
+      kept += 1;
+      continue;
+    }
+    try {
+      fs.unlinkSync(path.join(SNAPSHOT_STORE, f));
+      removed.push(hash);
+    } catch {
+      /* 忽略删除失败 */
+    }
+  }
+  return { removed, kept, total: kept + removed.length };
+}
+
 export function snapshotDatasets(
   rows: MlDatasetRow[],
   inputDir: string,

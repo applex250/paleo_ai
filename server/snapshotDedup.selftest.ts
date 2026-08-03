@@ -12,7 +12,7 @@ import path from 'node:path';
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-labeling-snap-'));
 process.env.DATA_DIR = path.join(tempRoot, 'data01');
 
-const { ensureCanonicalSnapshot, linkSnapshot, sha256File } = await import('./mlCore');
+const { ensureCanonicalSnapshot, linkSnapshot, sha256File, cleanOrphanSnapshots } = await import('./mlCore');
 const { closeDb } = await import('./db');
 
 const snapshotStoreBytes = (): number => {
@@ -66,6 +66,13 @@ try {
   // 4. 快照隔离：变更源不影响 canonical
   fs.appendFileSync(srcA1, Buffer.from('MUTATION'));
   assert.equal(sha256File(r1.canonical), r1.hash, '源变更后 canonical 应保持不变（快照隔离）');
+
+  // 5. 孤儿 canonical 清理（plan §12.2.5）：测试库无 job 引用 → 全部为孤儿可清理
+  const beforeClean = snapshotStoreBytes();
+  assert.ok(beforeClean > 0, '清理前应有 canonical 存储');
+  const result = cleanOrphanSnapshots();
+  assert.ok(result.removed.length >= 2, `应清理孤儿 canonical，got ${result.removed.length}`);
+  assert.equal(snapshotStoreBytes(), 0, '清理后 canonical 存储应归零');
 
   console.log('snapshotDedup.selftest: PASS');
 } catch (error) {

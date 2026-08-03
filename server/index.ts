@@ -370,7 +370,30 @@ app.post('/api/ops/retention/cleanup', requireAuth, async (req, res) => {
     }
     deleted += 1;
   }
-  return send(res, 200, { dryRun: false, deleted, skipped, retentionDays: RETENTION_DAYS });
+  // 清理任务删除后产生的孤儿 canonical 快照（plan §12.2.5）。
+  let snapshotCleanup = { removed: 0, kept: 0 };
+  try {
+    const { cleanOrphanSnapshots } = await import('./mlCore');
+    const sc = cleanOrphanSnapshots();
+    snapshotCleanup = { removed: sc.removed.length, kept: sc.kept };
+  } catch {
+    /* 快照清理失败不影响任务清理结果 */
+  }
+  return send(res, 200, { dryRun: false, deleted, skipped, snapshotCleanup, retentionDays: RETENTION_DAYS });
+});
+
+// 清理无引用的 canonical 快照（plan §12.2.5，仅管理员；可独立调用，也可在保留清理后自动执行）。
+app.post('/api/ops/snapshots/cleanup', requireAuth, async (req, res) => {
+  if (!resolveProjectScope(req.user!.id).admin) {
+    return send(res, 403, { error: '仅管理员可清理快照' });
+  }
+  try {
+    const { cleanOrphanSnapshots } = await import('./mlCore');
+    const result = cleanOrphanSnapshots();
+    return send(res, 200, result);
+  } catch (e) {
+    return send(res, 500, { error: String(e) });
+  }
 });
 
 // ---- 数据编辑（锁 + 状态机）---- 需登录
