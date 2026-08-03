@@ -28,6 +28,7 @@
     "test:zip": "tsx server/zipPreflight.selftest.ts",
     "test:res": "tsx server/resourceLimits.selftest.ts",
     "test:snap": "tsx server/snapshotDedup.selftest.ts",
+    "test:preflight": "tsx server/preflightCache.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {

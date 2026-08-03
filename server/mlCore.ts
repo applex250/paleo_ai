@@ -631,6 +631,11 @@ export function validatePredictionFormationScope(
   return errors;
 }
 
+// 预检缓存（plan §12.1）：按 文件 SHA-256 + 配置摘要 + 预检/Schema 版本 持久化到磁盘 JSON。
+// 文件修改/标注保存（改 <id>.xlsx）/Schema 升级 → 文件哈希或版本变化 → 自动失效（不命中）。
+const PREFLIGHT_CACHE_DIR = path.join(ML_ROOT, 'preflight-cache');
+const PRECHECK_SCHEMA_VERSION = 1;
+
 export function preflightTraining(
   project: string,
   datasetIds: number[],
@@ -645,6 +650,38 @@ export function preflightTraining(
   if (!config.formationGroup) errors.push('必须选择一个地层组');
   const rows = selectDatasetRows(ids, { project, completedOnly: true });
   if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
+
+  // 缓存键：文件内容哈希 + 配置摘要 + Schema 版本 + 项目。
+  const fileHashes = rows
+    .map((r) => {
+      try {
+        return sha256File(path.join(DATA_DIR, 'danjing', path.basename(r.storedFile)));
+      } catch {
+        return `missing-${r.id}`;
+      }
+    })
+    .sort();
+  const configSummary = [
+    config.modelName,
+    config.formationGroup,
+    config.numFeats.join(','),
+    config.window,
+    config.stride,
+    config.batchSize,
+    config.useLithSegFeatures ? 1 : 0,
+    config.lossMode,
+  ].join('|');
+  const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${project}|${fileHashes.join(',')}|${configSummary}`;
+  const keyHash = createHash('sha256').update(keyMaterial).digest('hex');
+  const cacheFile = path.join(PREFLIGHT_CACHE_DIR, `${keyHash}.json`);
+  if (fs.existsSync(cacheFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as MlPreflightResult;
+    } catch {
+      /* 损坏的缓存条目 → 落到重新计算 */
+    }
+  }
+
   const wells = config.formationGroup
     ? rows
       .map((row) => inspectWorkbook(row, config, errors, warnings))
@@ -660,7 +697,7 @@ export function preflightTraining(
     const missing = well.labels.filter((label) => !trainLabels.has(label));
     if (missing.length) errors.push(`${well.wellName} 含其他训练井未覆盖的微相：${missing.join('、')}`);
   }
-  return {
+  const result: MlPreflightResult = {
     ok: errors.length === 0,
     config,
     errors,
@@ -668,6 +705,13 @@ export function preflightTraining(
     wells,
     labelNames: [...allLabels].sort((a, b) => a.localeCompare(b, 'zh-CN')),
   };
+  try {
+    fs.mkdirSync(PREFLIGHT_CACHE_DIR, { recursive: true });
+    fs.writeFileSync(cacheFile, JSON.stringify(result));
+  } catch {
+    /* 缓存写入失败不影响预检结果 */
+  }
+  return result;
 }
 
 export function sha256File(filePath: string): string {
