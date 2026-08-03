@@ -586,6 +586,20 @@ def _train_fold(
     progress_span: float,
 ) -> dict[str, Any]:
     _seed(cfg.seed, cfg.reproducibility_mode)
+    # plan §11.1.5 fold 进度恢复：已完成的折（结果 + checkpoint 均存在）直接跳过重训，
+    # 使 Worker 重启后无需重跑已完成折。
+    result_file = out_dir / f"fold_{fold_index:02d}.result.json"
+    if result_file.exists() and (out_dir / fold_checkpoint_relpath(fold_index)).exists():
+        try:
+            _emit(
+                emit,
+                stage="cross_validation",
+                progress=progress_start + progress_span,
+                message=f"Fold {fold_index} 命中已完成进度，跳过重训",
+            )
+            return json.loads(result_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass  # 进度文件损坏 → 落到重新训练
     train_raw = all_df[all_df["井号"].astype(str) != val_well].copy()
     val_raw = all_df[all_df["井号"].astype(str) == val_well].copy()
     check_train_val_split(
@@ -737,7 +751,12 @@ def _train_fold(
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return {"foldIndex": fold_index, "wellName": val_well, **metrics}
+    result = {"foldIndex": fold_index, "wellName": val_well, **metrics}
+    try:
+        result_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass  # 进度落盘失败不影响结果
+    return result
 
 
 def _train_final(
@@ -871,6 +890,10 @@ def run_training_job(
         message=f"预检通过：{summary['wellCount']} 口井、{summary['rowCount']} 个深度点",
     )
     wells = summary["wells"]
+    # plan §11.1.1 折无关预计算：一次性按 (井号, 深度) 排序，各折切片继承顺序，
+    # _prepare_frames 的 per-fold 排序成为 no-op（排序不依赖折划分/标签，无验证井泄漏风险）。
+    # 注意：词表/scaler/lith-seg 仍按各折训练井拟合（§11.1.2），不缓存。
+    all_df = all_df.sort_values(["井号", "深度"]).reset_index(drop=True)
     fold_results: list[dict[str, Any]] = []
     fold_span = 58.0 / len(wells)
     for idx, well in enumerate(wells, start=1):
