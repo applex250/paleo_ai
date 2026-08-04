@@ -2,6 +2,7 @@ import React, { useEffect, useState, lazy, Suspense } from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Layout from './components/Layout';
 import Login from './pages/Login';
+import { ToastProvider } from './components/ui/Toast';
 import { apiFetch, setUnauthorizedHandler } from './services/http';
 import type { AuthUser } from './types';
 
@@ -76,6 +77,7 @@ const App: React.FC = () => {
 
   return (
     <HashRouter>
+      <ToastProvider>
       <Routes>
         <Route path="/login" element={<Login onLogin={setUser} />} />
         <Route
@@ -94,6 +96,7 @@ const App: React.FC = () => {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
+      </ToastProvider>
     </HashRouter>
   );
 };

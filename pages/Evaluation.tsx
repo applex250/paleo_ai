@@ -20,9 +20,9 @@ const Evaluation: React.FC = () => {
 
   useEffect(() => {
     fetchModels()
-      .then((items) => {
-        setModels(items);
-        setSelectedId(items[0]?.id ?? '');
+      .then((res) => {
+        setModels(res.models);
+        setSelectedId(res.models[0]?.id ?? '');
       })
       .finally(() => setLoading(false));
   }, []);

@@ -107,6 +107,8 @@ export interface RegisteredModel {
   deployed: boolean;
   metrics: Record<string, any>;
   manifest?: Record<string, any>;
+  tags: string[];
+  notes: string;
   createdAt: string;
 }
 
@@ -213,16 +215,75 @@ export const cancelTrainingJob = async (id: string): Promise<void> => {
 export const retryTrainingJob = async (id: string): Promise<{ id: string }> =>
   json(await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' }));
 
-export const fetchModels = async (): Promise<RegisteredModel[]> => {
-  const data = await json<{ models: RegisteredModel[] }>(await apiFetch('/api/models'));
-  return data.models ?? [];
+// plan §7.3：模型/推理列表签名重构（breaking）——分页 + 过滤，返回 {models|jobs, total, limit, offset}。
+export interface ModelListParams {
+  q?: string;
+  status?: string;
+  deployed?: 0 | 1;
+  tag?: string;
+  sort?: 'created_at' | 'name';
+  order?: 'asc' | 'desc';
+  limit?: number;
+  offset?: number;
+}
+export interface ListResult<T> {
+  total: number;
+  limit: number;
+  offset: number;
+}
+export interface ModelListResult extends ListResult<RegisteredModel> {
+  models: RegisteredModel[];
+}
+export interface PredictionListParams {
+  q?: string;
+  status?: string;
+  modelVersionId?: string;
+  limit?: number;
+  offset?: number;
+}
+export interface PredictionListResult extends ListResult<PredictionJob> {
+  jobs: PredictionJob[];
+}
+
+const toQs = (params?: Record<string, unknown>): string => {
+  const qs = new URLSearchParams();
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    }
+  }
+  return qs.toString();
 };
+
+export const fetchModels = async (params?: ModelListParams): Promise<ModelListResult> =>
+  json<ModelListResult>(await apiFetch(`/api/models?${toQs(params as Record<string, unknown>)}`));
 
 export const fetchModel = async (id: string): Promise<RegisteredModel> => {
   const data = await json<{ model: RegisteredModel }>(
     await apiFetch(`/api/models/${encodeURIComponent(id)}`),
   );
   return data.model;
+};
+
+export interface ModelPatch {
+  name?: string;
+  status?: string;
+  deployed?: boolean;
+  tags?: string[];
+  notes?: string;
+}
+export const updateModel = async (id: string, patch: ModelPatch): Promise<RegisteredModel> => {
+  const data = await json<{ ok: boolean; model: RegisteredModel }>(
+    await apiFetch(`/api/models/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  );
+  return data.model;
+};
+export const deleteModel = async (id: string): Promise<void> => {
+  await json(await apiFetch(`/api/models/${encodeURIComponent(id)}`, { method: 'DELETE' }));
 };
 
 export const createPredictionJob = async (input: {
@@ -238,11 +299,32 @@ export const createPredictionJob = async (input: {
     }),
   );
 
-export const fetchPredictionJobs = async (): Promise<PredictionJob[]> => {
-  const data = await json<{ jobs: PredictionJob[] }>(await apiFetch('/api/prediction/jobs'));
-  return (data.jobs ?? []).filter(Boolean);
-};
+export const fetchPredictionJobs = async (params?: PredictionListParams): Promise<PredictionListResult> =>
+  json<PredictionListResult>(
+    await apiFetch(`/api/prediction/jobs?${toQs(params as Record<string, unknown>)}`),
+  );
 
 export const cancelPredictionJob = async (id: string): Promise<void> => {
   await json(await apiFetch(`/api/prediction/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }));
+};
+export const deletePredictionJob = async (id: string): Promise<void> => {
+  await json(await apiFetch(`/api/prediction/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }));
+};
+export const batchDeletePredictionJobs = async (
+  ids: string[],
+): Promise<Array<{ id: string; ok: boolean; code?: string; error?: string }>> => {
+  const data = await json<{ ok: boolean; results: Array<{ id: string; ok: boolean; code?: string; error?: string }> }>(
+    await apiFetch('/api/prediction/jobs/batch-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }),
+  );
+  return data.results;
+};
+export const fetchPredictionSummary = async (id: string): Promise<Record<string, any>> => {
+  const data = await json<{ summary: Record<string, any> }>(
+    await apiFetch(`/api/prediction/jobs/${encodeURIComponent(id)}/summary`),
+  );
+  return data.summary;
 };

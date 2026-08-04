@@ -46,6 +46,8 @@ import {
   SurfaceCard,
   type BadgeTone,
 } from '../components/ui/OilUI';
+import { Link, useSearchParams } from 'react-router-dom';
+import { usePolling } from '../services/usePolling';
 
 const terminalStatuses = new Set(['completed', 'failed', 'canceled']);
 
@@ -119,13 +121,19 @@ const Training: React.FC = () => {
       .catch((e) => setError(e instanceof Error ? e.message : '训练模块加载失败'));
   }, []);
 
+  // plan §7.5：裸 setInterval 改用 usePolling（in-flight 防重 + 不可见暂停 + 错误退避）。
+  // §13.2.1：存在非终态任务且未选中任务时才轮询（选中时 SSE 已在推送）。
+  const pollActive = jobs.some((job) => !terminalStatuses.has(job.status)) && !selectedJobId;
+  usePolling(async () => {
+    await loadJobs();
+  }, 3_000, pollActive);
+
+  // plan §7.5：URL ?job=x → 自动选中该任务（复用现有选中态逻辑）。
+  const [searchParams] = useSearchParams();
   useEffect(() => {
-    const active = jobs.some((job) => !terminalStatuses.has(job.status));
-    // plan §13.2.1：选中任务时 SSE 已在推送事件（含 loadJobs），停用与之重复的高频轮询。
-    if (!active || selectedJobId) return;
-    const timer = window.setInterval(loadJobs, 3_000);
-    return () => window.clearInterval(timer);
-  }, [jobs, loadJobs, selectedJobId]);
+    const jobParam = searchParams.get('job');
+    if (jobParam) setSelectedJobId(jobParam);
+  }, [searchParams]);
 
   const projects = useMemo(
     () => [...new Set(datasets.map((dataset) => dataset.project).filter(Boolean))],
@@ -164,6 +172,15 @@ const Training: React.FC = () => {
 
   const patchConfig = <K extends keyof MlConfig>(key: K, value: MlConfig[K]) => {
     setConfig((current) => (current ? { ...current, [key]: value } : current));
+    setPreflight(null);
+  };
+
+  const patchDevice = (device: MlConfig['device']) => {
+    setConfig((current) => current ? {
+      ...current,
+      device,
+      ampDtype: device === 'cpu' ? '' : current.ampDtype,
+    } : current);
     setPreflight(null);
   };
 
@@ -336,7 +353,7 @@ const Training: React.FC = () => {
                   </select>
                 </Field>
                 <Field label="计算设备">
-                  <select className={inputClass} value={config.device} onChange={(e) => patchConfig('device', e.target.value as 'cuda' | 'cpu')}>
+                  <select className={inputClass} value={config.device} onChange={(e) => patchDevice(e.target.value as 'cuda' | 'cpu')}>
                     <option value="cuda">GPU / CUDA</option><option value="cpu">CPU</option>
                   </select>
                 </Field>
@@ -423,18 +440,35 @@ const Training: React.FC = () => {
             ) : jobs.map((job) => {
               const selected = selectedJobId === job.id;
               return (
-                <button
+                <div
                   key={job.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setSelectedJobId(job.id)}
-                  className={`w-full text-left grid grid-cols-[6px_1fr_auto] gap-4 px-5 py-4 transition-colors ${selected ? 'bg-stone-50' : 'hover:bg-stone-50/70'}`}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedJobId(job.id);
+                    }
+                  }}
+                  className={`w-full text-left grid grid-cols-[6px_1fr_auto] gap-4 px-5 py-4 transition-colors cursor-pointer ${selected ? 'bg-stone-50' : 'hover:bg-stone-50/70'}`}
                 >
                   <span className="relative h-full min-h-16 bg-slate-100 overflow-hidden">
                     <span className="absolute inset-x-0 bottom-0 bg-oil-red transition-all" style={{ height: `${job.progress}%` }} />
                   </span>
                   <span className="min-w-0">
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2 flex-wrap">
                       <strong className="text-sm text-slate-800 truncate">{job.name}</strong>
                       <StatusBadge tone={statusTone(job.status)}>{job.statusLabel}</StatusBadge>
+                      {job.status === 'completed' && job.modelVersionId && (
+                        <Link
+                          to={`/models?focus=${job.modelVersionId}`}
+                          onClick={(e) => e.stopPropagation()}
+                          className="text-xs text-oil-red hover:underline"
+                        >
+                          查看模型
+                        </Link>
+                      )}
                     </span>
                     <span className="block text-xs text-slate-500 mt-1.5">{stageNames[job.stage] ?? job.stage} · {job.datasetCount ?? 0} 口井 · {job.config?.formationGroup || '历史全井'} · {job.config?.modelName}</span>
                     <span className="block text-[11px] text-slate-400 mt-1 truncate">{job.latestMessage || '等待状态更新'}</span>
@@ -443,7 +477,7 @@ const Training: React.FC = () => {
                     <span className="font-mono text-xs text-slate-500">{Math.round(job.progress)}%</span>
                     <ChevronRight size={16} className="text-slate-300" />
                   </span>
-                </button>
+                </div>
               );
             })}
           </div>

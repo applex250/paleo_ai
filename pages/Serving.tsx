@@ -37,10 +37,10 @@ const Serving: React.FC = () => {
       fetchPredictionJobs(),
       apiFetch('/api/datasets?key=danjing').then((response) => response.json()),
     ]);
-    setModels(nextModels);
-    setJobs(nextJobs);
+    setModels(nextModels.models);
+    setJobs(nextJobs.jobs);
     setDatasets(Array.isArray(datasetResponse.files) ? datasetResponse.files : []);
-    setModelId((current) => current || nextModels[0]?.id || '');
+    setModelId((current) => current || nextModels.models[0]?.id || '');
   }, []);
 
   useEffect(() => {
