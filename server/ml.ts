@@ -572,40 +572,140 @@ export const trainingRouter = (): Router => {
   return router;
 };
 
+// plan §5：模型 CRUD 列与序列化。tags 存 JSON 字符串，输出为 string[]；notes 为字符串。
+const MODEL_SELECT_COLS = `id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
+  status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
+  tags, notes, created_by AS createdBy, created_at AS createdAt`;
+const VALID_MODEL_STATUSES = ['开发中', '已验证', '已废弃'];
+
+function serializeModel(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...row,
+    deployed: Boolean(row.deployed),
+    metrics: parseJson(String(row.metricsJson), {}),
+    manifest: parseJson(String(row.manifestJson), {}),
+    tags: parseJson<string[]>(String(row.tags ?? '[]'), []),
+    notes: String(row.notes ?? ''),
+    metricsJson: undefined,
+    manifestJson: undefined,
+  };
+}
+
+/** plan §5.3：逐字段校验 PATCH 输入，返回 { sets, params } 或错误响应（null 表示已 res 过）。 */
+function buildModelPatchSets(
+  body: Record<string, unknown>,
+  res: Response,
+): { sets: string[]; params: Array<string | number> } | null {
+  const sets: string[] = [];
+  const params: Array<string | number> = [];
+  if (body.name !== undefined) {
+    const name = String(body.name).trim();
+    if (name.length < 1 || name.length > 80) {
+      res.status(400).json({ code: 'INVALID_NAME', error: '模型名称需为 1-80 个字符' });
+      return null;
+    }
+    sets.push('name = ?');
+    params.push(name);
+  }
+  if (body.status !== undefined) {
+    const status = String(body.status);
+    if (!VALID_MODEL_STATUSES.includes(status)) {
+      res
+        .status(400)
+        .json({ code: 'INVALID_STATUS', error: '非法模型状态，仅支持：开发中/已验证/已废弃' });
+      return null;
+    }
+    sets.push('status = ?');
+    params.push(status);
+  }
+  if (body.deployed !== undefined) {
+    if (typeof body.deployed !== 'boolean') {
+      res.status(400).json({ code: 'INVALID_DEPLOYED', error: 'deployed 需为布尔值' });
+      return null;
+    }
+    sets.push('deployed = ?');
+    params.push(body.deployed ? 1 : 0);
+  }
+  if (body.tags !== undefined) {
+    if (!Array.isArray(body.tags) || body.tags.length > 10) {
+      res
+        .status(400)
+        .json({ code: 'INVALID_TAGS', error: '标签需为不超过 10 个、每个 1-20 字符的字符串' });
+      return null;
+    }
+    const cleaned: string[] = [];
+    for (const tag of body.tags) {
+      const s = String(tag).trim();
+      if (s.length < 1 || s.length > 20) {
+        res
+          .status(400)
+          .json({ code: 'INVALID_TAGS', error: '标签需为不超过 10 个、每个 1-20 字符的字符串' });
+        return null;
+      }
+      if (!cleaned.includes(s)) cleaned.push(s); // 去重
+    }
+    sets.push('tags = ?');
+    params.push(JSON.stringify(cleaned));
+  }
+  if (body.notes !== undefined) {
+    const notes = String(body.notes);
+    if (notes.length > 500) {
+      res.status(400).json({ code: 'INVALID_NOTES', error: '备注不能超过 500 字符' });
+      return null;
+    }
+    sets.push('notes = ?');
+    params.push(notes);
+  }
+  return { sets, params };
+}
+
 export const modelRouter = (): Router => {
   const router = Router();
+  router.use(express.json({ limit: '2mb' }));
+
+  // plan §5.5：动态 where 组装——q/status/deployed/tag 过滤 + 白名单 sort/order；全部参数化。
   router.get('/', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
-    const memberClause = scope.admin
-      ? { where: '', params: [] as Array<number | string> }
-      : { where: 'WHERE created_by = ?', params: [scope.userId] as Array<number | string> };
+    const conds: string[] = [];
+    const params: Array<number | string> = [];
+    if (!scope.admin) {
+      conds.push('created_by = ?');
+      params.push(scope.userId);
+    }
+    const q = String(req.query.q ?? '').trim();
+    if (q) {
+      conds.push('name LIKE ?');
+      params.push(`%${q}%`);
+    }
+    const status = String(req.query.status ?? '').trim();
+    if (status) {
+      conds.push('status = ?');
+      params.push(status);
+    }
+    const deployed = String(req.query.deployed ?? '');
+    if (deployed === '0' || deployed === '1') {
+      conds.push('deployed = ?');
+      params.push(deployed);
+    }
+    const tag = String(req.query.tag ?? '').trim();
+    if (tag) {
+      conds.push('tags LIKE ?');
+      params.push(`%"${tag}"%`);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const sortMap: Record<string, string> = { created_at: 'created_at', name: 'name' };
+    const sortCol = sortMap[String(req.query.sort)] ?? 'created_at'; // 列名仅取白名单
+    const order = String(req.query.order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
     const { limit, offset } = parsePagination(req);
     const rows = db
       .prepare(
-        `SELECT id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
-                status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
-                created_at AS createdAt
-         FROM model_versions ${memberClause.where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+        `SELECT ${MODEL_SELECT_COLS} FROM model_versions ${where} ORDER BY ${sortCol} ${order} LIMIT ? OFFSET ?`,
       )
-      .all(...memberClause.params, limit, offset) as Array<Record<string, unknown>>;
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
     const total = (
-      db
-        .prepare(`SELECT COUNT(*) AS n FROM model_versions ${memberClause.where}`)
-        .get(...memberClause.params) as { n: number }
+      db.prepare(`SELECT COUNT(*) AS n FROM model_versions ${where}`).get(...params) as { n: number }
     ).n;
-    return res.json({
-      models: rows.map((row) => ({
-        ...row,
-        deployed: Boolean(row.deployed),
-        metrics: parseJson(String(row.metricsJson), {}),
-        manifest: parseJson(String(row.manifestJson), {}),
-        metricsJson: undefined,
-        manifestJson: undefined,
-      })),
-      total,
-      limit,
-      offset,
-    });
+    return res.json({ models: rows.map(serializeModel), total, limit, offset });
   });
   router.get('/:id/download', (req, res) => {
     const row = db
@@ -624,25 +724,76 @@ export const modelRouter = (): Router => {
   });
   router.get('/:id', (req, res) => {
     const row = db
-      .prepare(
-        `SELECT id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
-                status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
-                created_by AS createdBy, created_at AS createdAt
-         FROM model_versions WHERE id = ?`,
-      )
+      .prepare(`SELECT ${MODEL_SELECT_COLS} FROM model_versions WHERE id = ?`)
       .get(req.params.id) as Record<string, unknown> | undefined;
     const scope = resolveProjectScope(req.user!.id);
     if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '模型不存在' });
-    return res.json({
-      model: {
-        ...row,
-        deployed: Boolean(row.deployed),
-        metrics: parseJson(String(row.metricsJson), {}),
-        manifest: parseJson(String(row.manifestJson), {}),
-        metricsJson: undefined,
-        manifestJson: undefined,
-      },
-    });
+    return res.json({ model: serializeModel(row) });
+  });
+
+  // plan §5.3：PATCH 重命名/备注/状态/上线开关/标签。逐字段校验，动态拼 SET，全部参数化。
+  router.patch('/:id', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const row = db
+      .prepare('SELECT id, created_by AS createdBy FROM model_versions WHERE id = ?')
+      .get(req.params.id) as { id: string; createdBy?: unknown } | undefined;
+    if (!row || !jobRowAccessible({ createdBy: row.createdBy }, scope)) {
+      return res.status(404).json({ error: '模型不存在' });
+    }
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const built = buildModelPatchSets(body, res);
+    if (!built) return; // 校验失败已 res
+    if (built.sets.length === 0) {
+      return res.status(400).json({ code: 'EMPTY_PATCH', error: '没有需要更新的字段' });
+    }
+    built.params.push(req.params.id);
+    db.prepare(`UPDATE model_versions SET ${built.sets.join(', ')} WHERE id = ?`).run(...built.params);
+    const updated = db
+      .prepare(`SELECT ${MODEL_SELECT_COLS} FROM model_versions WHERE id = ?`)
+      .get(req.params.id) as Record<string, unknown>;
+    return res.json({ ok: true, model: serializeModel(updated) });
+  });
+
+  // plan §5.4：保护式 DELETE——已上线/被推理引用 → 409；先磁盘后 DB；artifact_dir 须在 TRAINING_ROOT 下。
+  router.delete('/:id', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const row = db
+      .prepare('SELECT id, artifact_dir AS artifactDir, deployed, created_by AS createdBy FROM model_versions WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; artifactDir: string; deployed: number; createdBy?: unknown }
+      | undefined;
+    if (!row || !jobRowAccessible({ createdBy: row.createdBy }, scope)) {
+      return res.status(404).json({ error: '模型不存在' });
+    }
+    if (Number(row.deployed) === 1) {
+      return res.status(409).json({ code: 'MODEL_DEPLOYED', error: '模型已上线，请先下线再删除' });
+    }
+    const refN = (
+      db
+        .prepare('SELECT COUNT(*) AS n FROM prediction_jobs WHERE model_version_id = ?')
+        .get(req.params.id) as { n: number }
+    ).n;
+    if (refN > 0) {
+      return res.status(409).json({
+        code: 'MODEL_REFERENCED',
+        references: refN,
+        error: `模型被 ${refN} 条推理结果引用，请先删除对应推理结果`,
+      });
+    }
+    // 安全校验：artifact_dir 必须位于 TRAINING_ROOT 之下才允许删除（plan §13.5）。
+    const root = path.resolve(TRAINING_ROOT);
+    const dir = path.resolve(String(row.artifactDir));
+    if (!dir.startsWith(root + path.sep)) {
+      return res.status(500).json({ error: '模型产物目录异常，已中止删除' });
+    }
+    // 先磁盘后 DB：fs 失败则整体中止、DB 不动（plan §5.4/§13.6）。
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      return res.status(500).json({ error: `删除模型产物失败：${String(e)}` });
+    }
+    db.prepare('DELETE FROM model_versions WHERE id = ?').run(req.params.id);
+    return res.json({ ok: true });
   });
   return router;
 };

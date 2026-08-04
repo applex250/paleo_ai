@@ -231,6 +231,19 @@ const migrateMlTrainingColumns = (): void => {
 
 migrateMlTrainingColumns();
 
+// 模型 CRUD 列（plan §5.2）：tags（JSON 数组字符串）、notes（备注）。新列有 DEFAULT，
+// 训练完成自动注册的 INSERT（ml.ts）无需改动。幂等：PRAGMA 检查后 ALTER。
+const migrateModelCrudColumns = (): void => {
+  const cols = db.prepare('PRAGMA table_info(model_versions)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'tags')) {
+    db.exec(`ALTER TABLE model_versions ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (!cols.some((c) => c.name === 'notes')) {
+    db.exec(`ALTER TABLE model_versions ADD COLUMN notes TEXT NOT NULL DEFAULT ''`);
+  }
+};
+migrateModelCrudColumns();
+
 /**
  * 一次性迁移：丢弃旧版「扁平微相名列表」规则表。
  * 旧规则无亚相归属，不得进入推荐路径；新库仅使用 [{ subPhase, microPhases[] }] 结构。

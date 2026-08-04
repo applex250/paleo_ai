@@ -36,6 +36,7 @@
     "test:snap": "tsx server/snapshotDedup.selftest.ts",
     "test:preflight": "tsx server/preflightCache.selftest.ts",
     "test:retention": "tsx server/retentionCandidates.selftest.ts",
+    "test:model-crud": "tsx server/modelCrud.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {
