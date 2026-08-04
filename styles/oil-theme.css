@@ -28,7 +28,7 @@
 }
 
 /* ── 基础版面 ───────────────────────────────────────────────────────── */
-html { min-width: 1180px; background: var(--oil-paper); }
+html { min-width: 0; background: var(--oil-paper); }
 body {
   background: var(--oil-paper);
   color: #292524;
