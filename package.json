@@ -37,6 +37,7 @@
     "test:preflight": "tsx server/preflightCache.selftest.ts",
     "test:retention": "tsx server/retentionCandidates.selftest.ts",
     "test:model-crud": "tsx server/modelCrud.selftest.ts",
+    "test:prediction-crud": "tsx server/predictionCrud.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {

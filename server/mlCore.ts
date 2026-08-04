@@ -224,12 +224,22 @@ export function validateTrainingResources(cfg: MlTrainConfig): void {
 }
 
 /**
- * 队列容量与输入边界校验（plan §9.2）：每用户/每项目/全局活跃任务上限、单任务输入数据集数上限、
+ * 队列容量与输入边界校验（plan §9.2 / §6.7）：每用户/每项目/全局活跃任务上限、单任务输入数据集数上限、
  * 磁盘预算预留。超限抛错（路由映射 429）。活跃 = 非 completed/failed/canceled。
  * 上限可经 ML_QUEUE_PER_USER / ML_QUEUE_PER_PROJECT / ML_QUEUE_GLOBAL /
  * ML_MAX_INPUT_DATASETS / ML_DISK_BUDGET_GB 覆盖。
+ *
+ * kind='prediction'（推理路由）时，userActive 与 globalActive 统计 = training_jobs + prediction_jobs 活跃数
+ * （两者共用 GPU 队列）；默认 kind='training' 仅统计 training_jobs，保证既有训练调用点与
+ * resourceLimits.selftest.ts 行为不变。每项目检查仅在传入 project 时执行（仅统计 training_jobs，
+ * 因 prediction_jobs 无 project 列；预测路由不传 project）。
  */
-export function assertQueueCapacity(createdBy: number, project?: string, datasetCount = 0): void {
+export function assertQueueCapacity(
+  createdBy: number,
+  project?: string,
+  datasetCount = 0,
+  kind: 'training' | 'prediction' = 'training',
+): void {
   const perUser = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_PER_USER ?? 4)));
   const perProject = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_PER_PROJECT ?? 8)));
   const global = Math.max(1, Math.trunc(Number(process.env.ML_QUEUE_GLOBAL ?? 16)));
@@ -240,11 +250,19 @@ export function assertQueueCapacity(createdBy: number, project?: string, dataset
     throw new Error(`单任务输入数据集数 ${datasetCount} 超过上限 ${maxInput}（ML_MAX_INPUT_DATASETS）`);
   }
 
-  const userActive = (
-    db
-      .prepare(`SELECT COUNT(*) AS n FROM training_jobs WHERE created_by = ? AND ${activeNotIn}`)
-      .get(createdBy) as { n: number }
-  ).n;
+  // kind='prediction' 时 user/global 活跃数 = 训练 + 推理；否则仅训练（向后兼容）。
+  const countActive = (table: string, whereUser: boolean): number =>
+    (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM ${table} WHERE ${whereUser ? 'created_by = ? AND ' : ''}${activeNotIn}`,
+        )
+        .get(...(whereUser ? [createdBy] : [])) as { n: number }
+    ).n;
+  const userActive =
+    kind === 'prediction'
+      ? countActive('training_jobs', true) + countActive('prediction_jobs', true)
+      : countActive('training_jobs', true);
   if (userActive >= perUser) {
     throw new Error(`已达每用户最大活跃任务数 ${perUser}（当前 ${userActive}），请等待已有任务结束`);
   }
@@ -260,9 +278,10 @@ export function assertQueueCapacity(createdBy: number, project?: string, dataset
     }
   }
 
-  const globalActive = (
-    db.prepare(`SELECT COUNT(*) AS n FROM training_jobs WHERE ${activeNotIn}`).get() as { n: number }
-  ).n;
+  const globalActive =
+    kind === 'prediction'
+      ? countActive('training_jobs', false) + countActive('prediction_jobs', false)
+      : countActive('training_jobs', false);
   if (globalActive >= global) {
     throw new Error(`已达全局队列上限 ${global}（当前 ${globalActive}），请稍后重试`);
   }

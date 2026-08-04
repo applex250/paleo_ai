@@ -15,6 +15,7 @@ import {
   normalizeMlConfig,
   preflightTraining,
   assertQueueCapacity,
+  cleanOrphanSnapshots,
   selectDatasetRows,
   sha256File,
   snapshotDatasets,
@@ -798,6 +799,46 @@ export const modelRouter = (): Router => {
   return router;
 };
 
+// plan §6.2：推理任务保护式删除（事务删行 → 提交 → 删 workspace → 回收孤儿快照）。
+const PREDICTION_TERMINAL = ['completed', 'failed', 'canceled'];
+type PredictionDeleteResult =
+  | { ok: true }
+  | { ok: false; status: number; code?: string; error: string };
+function deletePredictionJobCascade(id: string, scope: ProjectScope): PredictionDeleteResult {
+  const row = predictionJobRow(id);
+  if (!row || !jobRowAccessible(row, scope)) {
+    return { ok: false, status: 404, error: '任务不存在' };
+  }
+  if (!PREDICTION_TERMINAL.includes(String(row.status))) {
+    return { ok: false, status: 409, code: 'JOB_ACTIVE', error: '任务仍在进行，请先取消' };
+  }
+  begin();
+  try {
+    db.prepare('DELETE FROM ml_job_events WHERE job_id = ?').run(id);
+    db.prepare('DELETE FROM prediction_job_datasets WHERE job_id = ?').run(id);
+    db.prepare('DELETE FROM prediction_jobs WHERE id = ?').run(id);
+    commit();
+  } catch (error) {
+    rollback();
+    throw error; // 路由映射 500
+  }
+  // workspace 清理：仅当位于 PREDICTION_ROOT 之下时执行（plan §13.5）。
+  const workspace = String(row.workspace ?? '');
+  if (workspace && path.resolve(workspace).startsWith(path.resolve(PREDICTION_ROOT) + path.sep)) {
+    try {
+      fs.rmSync(workspace, { recursive: true, force: true });
+    } catch {
+      /* workspace 缺失/占用则忽略，不回滚已提交的 DB 删除 */
+    }
+  }
+  try {
+    cleanOrphanSnapshots(); // plan §12.2.5：回收删除后产生的孤儿 canonical 快照
+  } catch {
+    /* 快照清理失败不影响删除结果 */
+  }
+  return { ok: true };
+}
+
 export const predictionRouter = (): Router => {
   const router = Router();
   router.use(express.json({ limit: '2mb' }));
@@ -836,6 +877,12 @@ export const predictionRouter = (): Router => {
       const window = Number(manifestConfig.window ?? DEFAULT_ML_CONFIG.window);
       const scopeErrors = validatePredictionFormationScope(rows, formationGroup, numFeats, window);
       if (scopeErrors.length > 0) return res.status(400).json({ error: scopeErrors.join('；') });
+      // plan §6.7：队列容量覆盖推理任务。单独 try/catch 映射 429，不被外层兜底 catch→400 吞掉。
+      try {
+        assertQueueCapacity(req.user!.id, undefined, datasetIds.length, 'prediction');
+      } catch (qe) {
+        return res.status(429).json({ error: qe instanceof Error ? qe.message : String(qe) });
+      }
       const id = randomUUID();
       const workspace = path.join(PREDICTION_ROOT, id);
       const snapshots = snapshotDatasets(rows, path.join(workspace, 'input'));
@@ -878,21 +925,61 @@ export const predictionRouter = (): Router => {
 
   router.get('/jobs', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
-    const memberClause = scope.admin
-      ? { where: '', params: [] as Array<number | string> }
-      : { where: 'WHERE created_by = ?', params: [scope.userId] as Array<number | string> };
+    // plan §6.5：动态 where——q/status/modelVersionId 过滤；全部参数化。
+    const conds: string[] = [];
+    const params: Array<number | string> = [];
+    if (!scope.admin) {
+      conds.push('created_by = ?');
+      params.push(scope.userId);
+    }
+    const q = String(req.query.q ?? '').trim();
+    if (q) {
+      conds.push('name LIKE ?');
+      params.push(`%${q}%`);
+    }
+    const status = String(req.query.status ?? '').trim();
+    if (status) {
+      conds.push('status = ?');
+      params.push(status);
+    }
+    const modelVersionId = String(req.query.modelVersionId ?? '').trim();
+    if (modelVersionId) {
+      conds.push('model_version_id = ?');
+      params.push(modelVersionId);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const { limit, offset } = parsePagination(req);
     const rows = db
-      .prepare(
-        `SELECT id FROM prediction_jobs ${memberClause.where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-      )
-      .all(...memberClause.params, limit, offset) as Array<{ id: string }>;
+      .prepare(`SELECT id FROM prediction_jobs ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Array<{ id: string }>;
     const total = (
-      db
-        .prepare(`SELECT COUNT(*) AS n FROM prediction_jobs ${memberClause.where}`)
-        .get(...memberClause.params) as { n: number }
+      db.prepare(`SELECT COUNT(*) AS n FROM prediction_jobs ${where}`).get(...params) as { n: number }
     ).n;
     return res.json({ jobs: rows.map((row) => predictionJobRow(row.id)), total, limit, offset });
+  });
+  // plan §6.4：批量删除——ids 须为 1-100 个字符串数组；逐项独立成败，始终 200。
+  router.post('/jobs/batch-delete', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const ids = req.body?.ids;
+    if (
+      !Array.isArray(ids) ||
+      ids.length < 1 ||
+      ids.length > 100 ||
+      ids.some((x) => typeof x !== 'string')
+    ) {
+      return res.status(400).json({ error: 'ids 需为 1-100 个任务 ID 的数组' });
+    }
+    const results = ids.map((id) => {
+      try {
+        const r = deletePredictionJobCascade(id, scope);
+        return r.ok
+          ? { id, ok: true }
+          : { id, ok: false, ...(r.code ? { code: r.code } : {}), error: r.error };
+      } catch (e) {
+        return { id, ok: false, error: String(e) };
+      }
+    });
+    return res.json({ ok: true, results });
   });
   router.get('/jobs/:id/events', (req, res) => {
     const row = predictionJobRow(req.params.id);
@@ -927,6 +1014,26 @@ export const predictionRouter = (): Router => {
       )
       .all(req.params.id);
     return res.json({ job: row, datasets });
+  });
+  // plan §6.3：删除推理任务（保护式，终态才可删）。复用共享 helper。
+  router.delete('/jobs/:id', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    try {
+      const r = deletePredictionJobCascade(req.params.id, scope);
+      if (r.ok) return res.json({ ok: true });
+      return res.status(r.status).json(r.code ? { code: r.code, error: r.error } : { error: r.error });
+    } catch (e) {
+      return res.status(500).json({ error: String(e) });
+    }
+  });
+  // plan §6.6：结果摘要——读 result.summary（worker 已写入，§6.8 含 perWell）。
+  router.get('/jobs/:id/summary', (req, res) => {
+    const row = predictionJobRow(req.params.id);
+    const scope = resolveProjectScope(req.user!.id);
+    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    const result = row.result as Record<string, unknown> | null;
+    if (!result || !result.summary) return res.status(404).json({ error: '结果摘要不存在' });
+    return res.json({ summary: result.summary });
   });
   router.post('/jobs/:id/cancel', (req, res) => {
     const row = predictionJobRow(req.params.id);

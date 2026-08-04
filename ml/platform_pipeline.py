@@ -1117,6 +1117,16 @@ def run_prediction_job(
         "formationGroup": cfg.formation_group or None,
         "meanConfidence": float(result["预测置信度"].mean()),
         "classCounts": {str(k): int(v) for k, v in result["预测微相"].value_counts().items()},
+        # plan §6.8：每井摘要（仅新推理任务写入；服务端/前端对历史结果优雅降级）。
+        "perWell": [
+            {
+                "wellName": str(well),
+                "rowCount": int(len(grp)),
+                "meanConfidence": float(grp["预测置信度"].mean()),
+                "classCounts": {str(k): int(v) for k, v in grp["预测微相"].value_counts().items()},
+            }
+            for well, grp in result.groupby("井号")
+        ],
     }
     _emit(emit, stage="completed", progress=100, message="批量推理完成")
     return {
