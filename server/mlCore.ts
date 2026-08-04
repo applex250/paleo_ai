@@ -67,6 +67,8 @@ export interface MlTrainConfig {
   lossMode: string;
   lambdaMap: number;
   lambdaCons: number;
+  reproducibilityMode: 'strict' | 'fast';
+  ampDtype: '' | 'bf16' | 'fp16';
 }
 
 export const DEFAULT_ML_CONFIG: MlTrainConfig = {
@@ -86,6 +88,8 @@ export const DEFAULT_ML_CONFIG: MlTrainConfig = {
   lossMode: 'cls',
   lambdaMap: 0.05,
   lambdaCons: 0.02,
+  reproducibilityMode: 'strict',
+  ampDtype: '',
 };
 
 const finiteNumber = (value: unknown, fallback: number): number => {

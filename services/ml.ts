@@ -17,6 +17,8 @@ export interface MlConfig {
   lossMode: string;
   lambdaMap: number;
   lambdaCons: number;
+  reproducibilityMode: 'strict' | 'fast';
+  ampDtype: '' | 'bf16' | 'fp16';
 }
 
 export interface EligibleDataset {

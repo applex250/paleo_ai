@@ -358,6 +358,19 @@ const Training: React.FC = () => {
                 <Field label="随机种子">
                   <input className={inputClass} type="number" value={config.seed} onChange={(e) => patchConfig('seed', Number(e.target.value))} />
                 </Field>
+                <Field label="训练模式">
+                  <select className={inputClass} value={config.reproducibilityMode} onChange={(e) => patchConfig('reproducibilityMode', e.target.value as 'strict' | 'fast')}>
+                    <option value="strict">strict（确定性可复现）</option>
+                    <option value="fast">fast（cuDNN benchmark）</option>
+                  </select>
+                </Field>
+                <Field label="混合精度">
+                  <select className={inputClass} value={config.ampDtype} onChange={(e) => patchConfig('ampDtype', e.target.value as '' | 'bf16' | 'fp16')} disabled={config.device === 'cpu'}>
+                    <option value="">关闭</option>
+                    <option value="bf16">BF16（推荐）</option>
+                    <option value="fp16">FP16（+GradScaler）</option>
+                  </select>
+                </Field>
               </div>
               <Field label="数值特征曲线">
                 <div className="flex flex-wrap gap-2">
