@@ -5,6 +5,7 @@
  * 运行：npm run test:preflight   （隔离 DATA_DIR，不接触 data01/）
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,7 @@ const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-labeling-preflight-')
 process.env.DATA_DIR = path.join(tempRoot, 'data01');
 
 const { db, importDanjing, closeDb } = await import('./db');
-const { preflightTraining } = await import('./mlCore');
+const { normalizeMlConfig, preflightTraining, sha256File } = await import('./mlCore');
 
 function workbookBytes(well: string): Buffer {
   const curves: unknown[][] = [['井号', '深度', 'TVD', 'TVDSS', 'GR']];
@@ -65,6 +66,35 @@ try {
   const ids = [a.id, b.id];
 
   const cacheDir = path.join(process.env.DATA_DIR!, 'ml', 'preflight-cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  // A schema-v1 cache entry predating the runtime-mode fields must never be reused.
+  const normalized = normalizeMlConfig(config);
+  assert.equal(
+    normalizeMlConfig({ ...config, ampDtype: 'bf16' }).ampDtype,
+    '',
+    'CPU training must disable AMP in the persisted effective config',
+  );
+  const legacySummary = [
+    normalized.modelName,
+    normalized.formationGroup,
+    normalized.numFeats.join(','),
+    normalized.window,
+    normalized.stride,
+    normalized.batchSize,
+    normalized.useLithSegFeatures ? 1 : 0,
+    normalized.lossMode,
+  ].join('|');
+  const fileHashes = ids
+    .map((id) => sha256File(path.join(process.env.DATA_DIR!, 'danjing', `${id}.xlsx`)))
+    .sort();
+  const legacyKey = createHash('sha256')
+    .update(`1|PROJ|${fileHashes.join(',')}|${legacySummary}`)
+    .digest('hex');
+  fs.writeFileSync(
+    path.join(cacheDir, `${legacyKey}.json`),
+    JSON.stringify({ ok: false, config: {}, errors: ['LEGACY_CACHE_HIT'], warnings: [], wells: [], labelNames: [] }),
+  );
 
   const t0 = performance.now();
   const r1 = preflightTraining('PROJ', ids, config);
@@ -89,6 +119,21 @@ try {
   );
 
   // 源文件变更 → 哈希变 → 自动失效重算（缓存文件数应增加）
+  const beforeRuntimeVariant = fs.readdirSync(cacheDir).length;
+  const fastResult = preflightTraining('PROJ', ids, {
+    ...config,
+    device: 'cuda',
+    reproducibilityMode: 'fast',
+    ampDtype: 'bf16',
+  });
+  const afterRuntimeVariant = fs.readdirSync(cacheDir).length;
+  assert.equal(fastResult.config.reproducibilityMode, 'fast', 'fast mode must not reuse a strict cache result');
+  assert.equal(fastResult.config.ampDtype, 'bf16', 'AMP dtype must not be overwritten by a cached config');
+  assert.ok(
+    afterRuntimeVariant > beforeRuntimeVariant,
+    'runtime mode or AMP changes must use a distinct preflight cache key',
+  );
+
   fs.appendFileSync(path.join(process.env.DATA_DIR!, 'danjing', `${a.id}.xlsx`), Buffer.from('x'));
   const before = fs.readdirSync(cacheDir).length;
   const r3 = preflightTraining('PROJ', ids, config);

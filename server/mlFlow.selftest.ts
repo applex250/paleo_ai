@@ -152,6 +152,8 @@ try {
     weightDecay: 0.0001,
     lambdaMap: 0.05,
     lambdaCons: 0.02,
+    reproducibilityMode: 'strict',
+    ampDtype: '',
   };
   const groupOptions = await request(
     '/api/training/formation-groups',
@@ -204,6 +206,8 @@ try {
     return body.job.status === 'canceled';
   }, 30_000, 'running training cancellation');
 
+  config.reproducibilityMode = 'fast';
+  config.ampDtype = config.device === 'cuda' ? 'bf16' : '';
   const created = await request(
     '/api/training/jobs',
     {
@@ -214,7 +218,15 @@ try {
   );
   const createdText = await created.text();
   assert.equal(created.status, 201, createdText);
-  const trainingId = String(JSON.parse(createdText).id);
+  const createdBody = JSON.parse(createdText) as any;
+  const trainingId = String(createdBody.id);
+  assert.equal(createdBody.preflight.config.reproducibilityMode, 'fast');
+  assert.equal(createdBody.preflight.config.ampDtype, config.ampDtype);
+  const persistedTraining = await request(`/api/training/jobs/${trainingId}`, {}, cookie);
+  const persistedTrainingBody = (await persistedTraining.json()) as any;
+  assert.equal(persistedTraining.status, 200);
+  assert.equal(persistedTrainingBody.job.config.reproducibilityMode, 'fast');
+  assert.equal(persistedTrainingBody.job.config.ampDtype, config.ampDtype);
   fs.appendFileSync(sourcePath, Buffer.from('source-mutated-after-training-submit'));
   assert.notEqual(sha256(sourcePath), sourceHash);
   let modelVersionId = '';
@@ -235,6 +247,8 @@ try {
   assert.equal(modelDetailResponse.status, 200);
   const modelDetail = (await modelDetailResponse.json()) as any;
   assert.equal(modelDetail.model.manifest.modelName, 'cnn');
+  assert.equal(modelDetail.model.manifest.config.reproducibility_mode, 'fast');
+  assert.equal(modelDetail.model.manifest.config.amp_dtype, config.ampDtype);
   assert.deepEqual(modelDetail.model.manifest.trainingScope, { type: 'formation_group', name: '恩平组' });
   assert.equal(modelDetail.model.manifest.dataSummary.formationGroup, '恩平组');
   assert.equal(modelDetail.model.manifest.dataSummary.wellScopes.length, 3);

@@ -121,6 +121,7 @@ export function normalizeMlConfig(raw: unknown): MlTrainConfig {
     reproducibilityMode: input.reproducibilityMode === 'fast' ? 'fast' : 'strict',
     ampDtype: input.ampDtype === 'bf16' ? 'bf16' : input.ampDtype === 'fp16' ? 'fp16' : '',
   };
+  if (config.device === 'cpu') config.ampDtype = '';
   if (!(SUPPORTED_ML_MODELS as readonly string[]).includes(config.modelName)) {
     throw new Error(`不支持的模型架构：${config.modelName}`);
   }
@@ -682,7 +683,7 @@ export function validatePredictionFormationScope(
 // 预检缓存（plan §12.1）：按 文件 SHA-256 + 配置摘要 + 预检/Schema 版本 持久化到磁盘 JSON。
 // 文件修改/标注保存（改 <id>.xlsx）/Schema 升级 → 文件哈希或版本变化 → 自动失效（不命中）。
 const PREFLIGHT_CACHE_DIR = path.join(ML_ROOT, 'preflight-cache');
-const PRECHECK_SCHEMA_VERSION = 1;
+const PRECHECK_SCHEMA_VERSION = 2;
 
 export function preflightTraining(
   project: string,
@@ -709,16 +710,9 @@ export function preflightTraining(
       }
     })
     .sort();
-  const configSummary = [
-    config.modelName,
-    config.formationGroup,
-    config.numFeats.join(','),
-    config.window,
-    config.stride,
-    config.batchSize,
-    config.useLithSegFeatures ? 1 : 0,
-    config.lossMode,
-  ].join('|');
+  // The cached result includes config and is later persisted verbatim into the job.
+  // Key every normalized field so no training setting can be replaced by a stale result.
+  const configSummary = JSON.stringify(config);
   const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${project}|${fileHashes.join(',')}|${configSummary}`;
   const keyHash = createHash('sha256').update(keyMaterial).digest('hex');
   const cacheFile = path.join(PREFLIGHT_CACHE_DIR, `${keyHash}.json`);
