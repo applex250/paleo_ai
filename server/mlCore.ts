@@ -118,6 +118,8 @@ export function normalizeMlConfig(raw: unknown): MlTrainConfig {
     lossMode: String(input.lossMode ?? DEFAULT_ML_CONFIG.lossMode).trim().toLowerCase(),
     lambdaMap: finiteNumber(input.lambdaMap, DEFAULT_ML_CONFIG.lambdaMap),
     lambdaCons: finiteNumber(input.lambdaCons, DEFAULT_ML_CONFIG.lambdaCons),
+    reproducibilityMode: input.reproducibilityMode === 'fast' ? 'fast' : 'strict',
+    ampDtype: input.ampDtype === 'bf16' ? 'bf16' : input.ampDtype === 'fp16' ? 'fp16' : '',
   };
   if (!(SUPPORTED_ML_MODELS as readonly string[]).includes(config.modelName)) {
     throw new Error(`不支持的模型架构：${config.modelName}`);

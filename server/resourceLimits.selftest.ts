@@ -25,6 +25,8 @@ const base = {
   lossMode: 'cls',
   lambdaMap: 0.05,
   lambdaCons: 0.02,
+  reproducibilityMode: 'strict' as const,
+  ampDtype: '' as const,
 };
 
 let exitCode = 0;
