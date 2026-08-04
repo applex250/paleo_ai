@@ -3,6 +3,8 @@ import {
   Download,
   FileText,
   Activity,
+  Waves,
+  LayoutGrid,
   CheckCircle2,
   AlertCircle,
   Loader2,
@@ -26,10 +28,18 @@ import {
 } from '../services/annotation';
 import { useActivityTracker } from '../hooks/useActivityTracker';
 import { useAnnotationLock } from '../hooks/useAnnotationLock';
-import { DatasetFile, STATUS_LABEL, STATUS_STYLE } from '../types';
+import { DatasetFile, DataType, STATUS_LABEL, STATUS_STYLE } from '../types';
 import WellLogViewer from '../welllog/components/WellLogViewer';
 import WellLogEditor, { type WellLogEditorHandle } from '../welllog/components/WellLogEditor';
 import { PageHeader, PrimaryButton, SecondaryButton } from '../components/ui/OilUI';
+
+// 三类数据（互斥），与「数据与样本管理」页保持一致的类型切换
+const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '切片数据'];
+const TYPE_ICON: Record<DataType, React.FC<any>> = {
+  '单井数据': Activity,
+  '地震数据': Waves,
+  '切片数据': LayoutGrid,
+};
 
 interface Msg {
   type: 'success' | 'error';
@@ -44,6 +54,7 @@ interface ProjectGroup {
 type ExitDialogMode = null | 'unsaved';
 
 const Annotation: React.FC = () => {
+  const [activeType, setActiveType] = useState<DataType>('单井数据');
   const [files, setFiles] = useState<DatasetFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState<Msg | null>(null);
@@ -493,22 +504,56 @@ const Annotation: React.FC = () => {
     <div className="space-y-6">
       <PageHeader
         title="数据标注"
-        subtitle="对单井数据进行编辑标注，支持四级状态流转与并发编辑锁。"
+        subtitle="按数据类型组织标注任务；当前支持单井数据编辑标注，支持四级状态流转与并发编辑锁。"
         actions={
           <button
             onClick={fetchFiles}
-            className="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1"
+            className="text-sm text-oil-red hover:text-oil-red-dark flex items-center gap-1"
           >
             <RefreshCw size={14} /> 刷新
           </button>
         }
       />
 
+      {/* 互斥类型选择：与「数据与样本管理」页一致 */}
+      <div className="flex items-center gap-3 flex-wrap">
+        <div className="inline-flex rounded-xl bg-slate-100 p-1 gap-1">
+          {DATA_TYPES.map((t) => {
+            const Icon = TYPE_ICON[t];
+            const active = activeType === t;
+            return (
+              <button
+                key={t}
+                onClick={() => setActiveType(t)}
+                className={`flex items-center gap-2 px-5 py-2 rounded-lg text-sm font-medium transition-all ${
+                  active ? 'bg-white text-oil-red shadow-sm' : 'text-slate-500 hover:text-slate-700'
+                }`}
+              >
+                <Icon size={16} />
+                {t}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {activeType !== '单井数据' ? (
+        <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
+          <div className="p-12 text-center text-slate-400">
+            {(() => {
+              const Icon = TYPE_ICON[activeType];
+              return <Icon size={40} className="mx-auto mb-3 text-slate-300" />;
+            })()}
+            <p>「{activeType}」标注工作台建设中</p>
+            <p className="text-xs mt-1">当前版本支持单井数据的测井相与岩性标注，{activeType}标注能力将在后续版本接入</p>
+          </div>
+        </div>
+      ) : (
       <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
         <div className="p-4 border-b border-slate-100">
           <div className="flex items-center gap-2">
             <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2 min-w-0">
-              <Activity size={18} className="text-blue-600 shrink-0" /> 单井数据 · 标注列表
+              <Activity size={18} className="text-oil-red shrink-0" /> 单井数据 · 标注列表
               {projectGroups.length > 0 && (
                 <span className="text-sm font-normal text-slate-500">
                   · {projectGroups.length} 个项目
@@ -520,7 +565,7 @@ const Annotation: React.FC = () => {
               type="button"
               disabled={importingRules}
               onClick={() => rulesFileInputRef.current?.click()}
-              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 disabled:opacity-50"
+              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-oil-red bg-oil-red-soft border border-oil-red-line hover:bg-red-100 disabled:opacity-50"
               title="上传 .xlsx：首个工作表每列第 1 行=亚相，第 2 行起=该亚相微相"
             >
               {importingRules ? (
@@ -583,7 +628,7 @@ const Annotation: React.FC = () => {
                     ) : (
                       <ChevronDown size={16} className="text-slate-400 shrink-0" />
                     )}
-                    <FolderOpen size={16} className="text-blue-500 shrink-0" />
+                    <FolderOpen size={16} className="text-oil-red shrink-0" />
                     <span className="font-semibold text-slate-800">{g.project}</span>
                     <span className="text-xs text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
                       {g.items.length} 条
@@ -650,7 +695,7 @@ const Annotation: React.FC = () => {
                                   </button>
                                   <button
                                     onClick={() => handleEdit(d)}
-                                    className="text-blue-600 hover:text-blue-900 font-medium flex items-center gap-1 shrink-0"
+                                    className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1 shrink-0"
                                     title="进入编辑（加锁）"
                                   >
                                     <Edit3 size={14} /> 数据编辑
@@ -687,6 +732,7 @@ const Annotation: React.FC = () => {
           </div>
         )}
       </div>
+      )}
 
       {/* 删除确认 */}
       {deleteTarget && (

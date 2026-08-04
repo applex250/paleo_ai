@@ -29,7 +29,7 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
         {/* 顶部状态栏 */}
         <div className="h-8 bg-oil-ink text-stone-300 px-8 flex items-center justify-between text-[11px] tracking-wide">
           <span className="flex items-center gap-2">
-            <Radio size={12} className="text-oil-gold" /> 油气智能作业控制台 · 系统运行正常
+            <Radio size={12} className="text-oil-gold" /> 油气数据智能标注与模型作业平台 · 系统运行正常
           </span>
           <span>数据安全等级：受控 · 生产环境</span>
         </div>

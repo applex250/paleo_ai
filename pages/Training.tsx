@@ -121,10 +121,11 @@ const Training: React.FC = () => {
 
   useEffect(() => {
     const active = jobs.some((job) => !terminalStatuses.has(job.status));
-    if (!active) return;
+    // plan §13.2.1：选中任务时 SSE 已在推送事件（含 loadJobs），停用与之重复的高频轮询。
+    if (!active || selectedJobId) return;
     const timer = window.setInterval(loadJobs, 3_000);
     return () => window.clearInterval(timer);
-  }, [jobs, loadJobs]);
+  }, [jobs, loadJobs, selectedJobId]);
 
   const projects = useMemo(
     () => [...new Set(datasets.map((dataset) => dataset.project).filter(Boolean))],

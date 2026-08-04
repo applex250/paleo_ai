@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { CurveDivider, DepthRuler } from '../components/LogMotifs';
 
 const slides = [
   {
@@ -146,7 +147,8 @@ const Home: React.FC = () => {
         </button>
       </section>
 
-      <section id="platform-introduction" className="bg-white py-20">
+      <section id="platform-introduction" className="relative bg-white py-20">
+        <DepthRuler className="absolute left-10 top-20 bottom-20 hidden lg:block" />
         <div className="mx-auto grid max-w-[1120px] grid-cols-[320px_1fr] gap-16 px-10">
           <h2 className="text-[36px] font-bold leading-[1.3] text-black">
             面向油气勘探开发的智能作业平台
@@ -155,12 +157,14 @@ const Home: React.FC = () => {
             <div>
               <p className="text-lg font-semibold leading-8 text-black">油气数据智能标注与模型作业平台</p>
               <p className="mt-4 max-w-[700px] text-base font-medium leading-8 text-[#6c6c6c]">
-                面向油气勘探开发场景，统一承载数据治理、专业标注、模型训练、评估、版本管理、在线推理与运行监控，推动专业数据、业务知识与人工智能技术在统一作业流程中高效协同。
+                面向油气勘探开发场景，统一承载数据治理、专业标注、模型训练、评估、版本管理、在线推理与运行监控，推动测井解释成果、沉积相认识与地质业务知识在统一作业流程中高效协同。
               </p>
             </div>
           </div>
         </div>
       </section>
+
+      <CurveDivider variant="mono" className="bg-white px-10" />
 
       <section aria-label="油气工业场景" className="flex w-full justify-between gap-[1.3%] bg-white">
         {gallery.map(([image, alt]) => (
@@ -171,7 +175,7 @@ const Home: React.FC = () => {
       </section>
 
       <section className="mt-7 grid grid-cols-2 bg-white">
-        <div className="flex min-h-[330px] items-center justify-center bg-white px-12 py-14">
+        <div className="oil-log-grid relative flex min-h-[330px] items-center justify-center border-y border-[#e7e2dc] px-12 py-14">
           <div className="max-w-[405px]">
             <h2 className="text-[44px] font-bold leading-[1.25] text-black">平台核心能力</h2>
             <p className="mt-5 text-base font-medium leading-8 text-[#6c6c6c]">
@@ -194,7 +198,8 @@ const Home: React.FC = () => {
         ))}
       </section>
 
-      <section className="bg-[#f0f0f0] py-28">
+      <section className="relative bg-[#f0f0f0] py-28">
+        <DepthRuler className="absolute right-10 top-28 bottom-28 hidden lg:block" />
         <div className="mx-auto grid max-w-[1120px] grid-cols-[340px_1fr] px-10">
           <div className="flex min-h-[330px] items-center bg-oil-red px-14 py-12 text-white">
             <div>
@@ -227,7 +232,8 @@ const Home: React.FC = () => {
         </div>
       </section>
 
-      <section className="bg-[#f0f0f0] py-24">
+      <section className="relative bg-[#f0f0f0] py-24">
+        <DepthRuler className="absolute left-10 top-24 bottom-24 hidden lg:block" />
         <div className="mx-auto max-w-[1120px] px-10">
           <h2 className="mb-12 text-[42px] font-bold text-black">应用场景</h2>
           <div className="grid grid-cols-3 gap-7">

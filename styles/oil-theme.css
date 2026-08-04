@@ -99,6 +99,62 @@ main table thead { background: #f5f3f0; color: #57534e; }
 main table tbody tr:hover { background: var(--oil-red-soft); }
 main .divide-slate-100 > :not([hidden]) ~ :not([hidden]) { border-color: var(--oil-border); }
 
+/* ── 圆角全局收敛：直角工业风 ─────────────────────────────────────
+   历史页面残留的 rounded-xl / rounded-2xl / rounded-lg（卡片、弹窗、
+   按钮、输入框）统一压到 2px 直角；rounded-full（徽章、状态点）保留。
+*/
+main .rounded-xl, main .rounded-2xl, main .rounded-lg,
+.annotation-shell .rounded-xl, .annotation-shell .rounded-2xl, .annotation-shell .rounded-lg,
+.fixed .rounded-xl, .fixed .rounded-2xl, .fixed .rounded-lg { border-radius: 2px !important; }
+
+/* ── 测井行业视觉工具类 ─────────────────────────────────────────── */
+
+/* 工程图幅细线网格背景（浅色，叠加在纸面/深色底上均可） */
+.oil-log-grid {
+  background-image:
+    repeating-linear-gradient(0deg, rgba(40, 40, 40, .045) 0 1px, transparent 1px 24px),
+    repeating-linear-gradient(90deg, rgba(40, 40, 40, .045) 0 1px, transparent 1px 24px),
+    repeating-linear-gradient(0deg, rgba(40, 40, 40, .08) 0 1px, transparent 1px 120px),
+    repeating-linear-gradient(90deg, rgba(40, 40, 40, .08) 0 1px, transparent 1px 120px);
+}
+/* 深色底变体 */
+.oil-log-grid-dark {
+  background-image:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, .05) 0 1px, transparent 1px 24px),
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, .05) 0 1px, transparent 1px 24px),
+    repeating-linear-gradient(0deg, rgba(255, 184, 0, .10) 0 1px, transparent 1px 120px),
+    repeating-linear-gradient(90deg, rgba(255, 184, 0, .10) 0 1px, transparent 1px 120px);
+}
+
+/* 竖向深度标尺刻度条（宽度由使用方控制，建议 10–14px） */
+.oil-depth-ruler {
+  background-image:
+    repeating-linear-gradient(0deg, currentColor 0 1px, transparent 1px 10px),
+    repeating-linear-gradient(0deg, currentColor 0 2px, transparent 2px 50px);
+  background-size: 6px 100%, 100% 100%;
+  background-repeat: no-repeat;
+  background-position: right top, right top;
+}
+
+/* 指标数值：等宽表格数字，工程读数感 */
+.oil-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+  letter-spacing: -.01em;
+}
+
+/* 作业日志终端面板：墨黑底 + 金色级别标记 + 等宽字体 */
+.oil-terminal {
+  background: var(--oil-deep);
+  border: 1px solid #35332f;
+  border-top: 3px solid var(--oil-gold);
+  border-radius: 2px;
+  color: #d6d3d1;
+  font-family: "Consolas", "JetBrains Mono", "Courier New", monospace;
+}
+.oil-terminal .term-time { color: #78716c; }
+.oil-terminal .term-info { color: var(--oil-gold); font-weight: 600; }
+
 /* ── 标注工作台 shell ───────────────────────────────────────────────── */
 .annotation-shell { background: #f6f4f1; }
 .annotation-shell > header { background: var(--oil-deep); border-bottom-color: var(--oil-gold); color: #fff; }

@@ -784,7 +784,7 @@ const WellLogEditor = forwardRef<WellLogEditorHandle, Props>(function WellLogEdi
           }}
           className={`flex items-center gap-1 px-2.5 py-1 rounded border text-xs font-medium disabled:opacity-50 ${
             intervalMode
-              ? 'bg-blue-50 border-blue-400 text-blue-700'
+              ? 'bg-oil-red-soft border-oil-red text-oil-red'
               : 'border-slate-300 text-slate-600 hover:bg-slate-50'
           }`}
           title="开启后左键拖拽框选新增；右键双击岩性/微相块修改（均为 JSON 增量）"

@@ -286,7 +286,7 @@ const DataManager: React.FC = () => {
         <div className="flex items-center gap-4 flex-nowrap">
           <button
             onClick={() => handleExportRow(d)}
-            className="text-blue-600 hover:text-blue-900 font-medium flex items-center gap-1 shrink-0"
+            className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1 shrink-0"
             title="导出该数据集文件"
           >
             <Download size={14} />
@@ -328,7 +328,7 @@ const DataManager: React.FC = () => {
         <div className="flex items-center gap-4">
           <button
             onClick={() => handleExportRow(d)}
-            className="text-blue-600 hover:text-blue-900 font-medium flex items-center gap-1"
+            className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1"
             title="导出该数据集文件"
           >
             <Download size={14} />
@@ -369,7 +369,7 @@ const DataManager: React.FC = () => {
         actions={
           <button
             onClick={fetchFiles}
-            className="text-sm text-blue-600 hover:text-blue-800 flex items-center gap-1"
+            className="text-sm text-oil-red hover:text-oil-red-dark flex items-center gap-1"
           >
             <RefreshCw size={14} /> 刷新
           </button>
@@ -387,7 +387,7 @@ const DataManager: React.FC = () => {
                 key={t}
                 onClick={() => setActiveType(t)}
                 className={`flex items-center gap-2 px-5 py-2 rounded-lg text-sm font-medium transition-all ${
-                  active ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'
+                  active ? 'bg-white text-oil-red shadow-sm' : 'text-slate-500 hover:text-slate-700'
                 }`}
               >
                 <Icon size={16} />
@@ -397,7 +397,7 @@ const DataManager: React.FC = () => {
           })}
         </div>
         {TO_XLSX[activeType] && (
-          <span className="text-xs text-blue-600 bg-blue-50 border border-blue-100 px-2.5 py-1 rounded-full">
+          <span className="text-xs text-oil-red bg-oil-red-soft border border-oil-red-line px-2.5 py-1 rounded-full">
             单井仅支持 .xls / .xlsx 导入，统一存储为 .xlsx | 导出为 .xlsx
           </span>
         )}
@@ -477,7 +477,7 @@ const DataManager: React.FC = () => {
                       ) : (
                         <ChevronDown size={16} className="text-slate-400 shrink-0" />
                       )}
-                      <FolderOpen size={16} className="text-blue-500 shrink-0" />
+                      <FolderOpen size={16} className="text-oil-red shrink-0" />
                       <span className="font-semibold text-slate-800">{g.project}</span>
                       <span className="text-xs text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
                         {g.items.length} 条
@@ -533,7 +533,7 @@ const DataManager: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">
-              <div className="p-2 bg-blue-50 rounded-lg text-blue-600">
+              <div className="p-2 bg-oil-red-soft rounded-lg text-oil-red">
                 <FolderOpen size={22} />
               </div>
               <div className="flex-1 min-w-0">
@@ -557,7 +557,7 @@ const DataManager: React.FC = () => {
                         onClick={() => setProjectDraft(p)}
                         className={`px-3 py-1.5 rounded-lg text-sm border transition-colors ${
                           selected
-                            ? 'bg-blue-50 border-blue-300 text-blue-700 font-medium'
+                            ? 'bg-oil-red-soft border-oil-red-line text-oil-red font-medium'
                             : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
                         }`}
                       >
@@ -584,7 +584,7 @@ const DataManager: React.FC = () => {
                   }
                 }}
                 placeholder="输入新项目名，或点选上方已有项目"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400"
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-oil-red/20 focus:border-oil-red"
                 autoFocus
               />
             </div>

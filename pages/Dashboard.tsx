@@ -1,6 +1,7 @@
 import React from 'react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
 import { Activity, Layers, Cpu, Database, ArrowUpRight, Clock3 } from 'lucide-react';
+import { DepthRuler } from '../components/LogMotifs';
 
 const data = [
   { name: '周一', tasks: 40, gpu: 24 }, { name: '周二', tasks: 30, gpu: 43 }, { name: '周三', tasks: 20, gpu: 78 },
@@ -13,15 +14,39 @@ const metrics = [
 ];
 
 const Dashboard: React.FC = () => (
-  <div className="space-y-8">
-    <section className="relative overflow-hidden min-h-[250px] flex items-end p-9 bg-[#282828] bg-cover bg-center" style={{ backgroundImage: "linear-gradient(90deg, rgba(23,23,23,.93) 8%, rgba(23,23,23,.56) 62%, rgba(23,23,23,.25)), url('/oil-assets/hero-platform.jpg')" }}>
-      <div className="absolute top-0 left-0 h-full w-1.5 bg-[#ffb800]" />
-      <div className="relative text-white"><p className="text-xs tracking-[.22em] text-[#ffb800] mb-3">OPERATION OVERVIEW</p><h1 className="text-4xl font-bold">油气智能作业总览</h1><p className="mt-3 text-stone-200 text-sm">统一掌控数据资产、智能标注、模型训练与在线服务。</p></div>
-      <div className="relative ml-auto self-start text-right text-xs text-stone-300"><span className="inline-flex items-center gap-2 bg-black/35 px-3 py-2 border border-white/20"><span className="w-2 h-2 rounded-full bg-[#ffb800] animate-pulse" />实时运行中</span><p className="mt-3">更新时间：刚刚</p></div>
+  <div className="space-y-6">
+    {/* 页头带：墨黑底 + 图幅网格 + 深度标尺（去大图营销 hero） */}
+    <section className="relative overflow-hidden bg-oil-deep oil-log-grid-dark px-8 py-6 flex items-center">
+      <DepthRuler className="absolute left-4 top-0 bottom-0" color="rgba(255,184,0,.45)" />
+      <div className="absolute top-0 left-0 h-full w-1 bg-[#ffb800]" />
+      <div className="relative text-white pl-6">
+        <p className="text-[11px] tracking-[.22em] text-[#ffb800] mb-1.5">FIELD OPERATIONS</p>
+        <h1 className="text-2xl font-bold">油气智能作业总览</h1>
+        <p className="mt-1.5 text-stone-400 text-xs">统一掌控数据资产、专业标注、模型训练与在线服务。</p>
+      </div>
+      <div className="relative ml-auto text-right text-xs text-stone-400">
+        <span className="inline-flex items-center gap-2 border border-white/15 px-3 py-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#ffb800]" />实时运行中</span>
+        <p className="mt-2 oil-num">更新时间：刚刚</p>
+      </div>
     </section>
 
-    <section className="grid grid-cols-4 gap-5">
-      {metrics.map(([title, value, sub, Icon]) => { const MetricIcon = Icon as React.ComponentType<{ size?: number }>; return <article key={title as string} className="oil-surface p-6 relative overflow-hidden group"><div className="absolute top-0 left-0 w-full h-1 bg-[#f40404] group-hover:bg-[#ffb800]" /><div className="flex justify-between"><div><p className="text-sm text-stone-500 font-medium">{title as string}</p><p className="text-3xl font-bold text-[#282828] mt-3">{value as string}</p><p className="text-xs text-stone-400 mt-2">{sub as string}</p></div><div className="text-[#f40404] bg-red-50 p-3 h-fit"><MetricIcon size={22} /></div></div></article>; })}
+    {/* 指标卡（示例数据，视觉弱化：平直、等宽数字、无花哨交互） */}
+    <section>
+      <div className="grid grid-cols-4 gap-5">
+        {metrics.map(([title, value, sub, Icon]) => { const MetricIcon = Icon as React.ComponentType<{ size?: number }>; return (
+          <article key={title as string} className="oil-surface px-5 py-4 border-t-2 border-t-oil-border">
+            <div className="flex justify-between items-start">
+              <div>
+                <p className="text-xs text-stone-500 font-medium">{title as string}</p>
+                <p className="text-2xl font-bold text-[#282828] mt-2 oil-num">{value as string}</p>
+                <p className="text-[11px] text-stone-400 mt-1.5">{sub as string}</p>
+              </div>
+              <div className="text-stone-400 bg-[#f5f3f0] p-2 h-fit"><MetricIcon size={18} /></div>
+            </div>
+          </article>
+        ); })}
+      </div>
+      <p className="mt-2 text-right text-[11px] text-stone-400">* 当前为示例数据，接入真实遥测后自动替换</p>
     </section>
 
     <section className="grid grid-cols-3 gap-6">

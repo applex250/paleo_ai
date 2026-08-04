@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Download, Loader2, Play, RefreshCw, Sparkles, Square } from 'lucide-react';
+import { CheckCircle2, Download, Loader2, Play, RefreshCw, Waves, Square } from 'lucide-react';
 import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, type BadgeTone } from '../components/ui/OilUI';
 import { apiFetch } from '../services/http';
+import { usePolling } from '../services/usePolling';
 import {
   cancelPredictionJob,
   createPredictionJob,
@@ -45,11 +46,14 @@ const Serving: React.FC = () => {
   useEffect(() => {
     load().catch((e) => setError(e instanceof Error ? e.message : '批量推理模块加载失败'));
   }, [load]);
-  useEffect(() => {
-    if (!jobs.some((job) => !['completed', 'failed', 'canceled'].includes(job.status))) return;
-    const timer = window.setInterval(() => load().catch(() => undefined), 3_000);
-    return () => window.clearInterval(timer);
-  }, [jobs, load]);
+  // plan §13.2.3：usePolling 提供 in-flight 防重 + 不可见暂停 + 错误退避（替代裸 setInterval）。
+  usePolling(
+    async () => {
+      await load();
+    },
+    3_000,
+    jobs.some((job) => !['completed', 'failed', 'canceled'].includes(job.status)),
+  );
 
   const selectedModel = models.find((model) => model.id === modelId);
   const selectedDatasets = useMemo(
@@ -113,7 +117,7 @@ const Serving: React.FC = () => {
 
       <SurfaceCard title="推理任务" description="预测结果保留深度、标签 ID、微相名称和置信度。" padded={false}>
         {jobs.length === 0 ? (
-          <div className="p-14 text-center text-slate-400"><Sparkles className="mx-auto mb-3" />尚无批量推理任务。</div>
+          <div className="p-14 text-center text-slate-400"><Waves className="mx-auto mb-3" />尚无批量推理任务。</div>
         ) : (
           <div className="divide-y divide-slate-100">
             {jobs.map((job) => (
