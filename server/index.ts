@@ -280,6 +280,21 @@ app.get('/api/ops/metrics', requireAuth, async (req, res) => {
       preflightCache: dirSizeBytes(path.join(mlDir, 'preflight-cache')),
     },
     queue: { activeTraining: active('training_jobs'), activePrediction: active('prediction_jobs') },
+    uploadConcurrency: uploadLimiter.active, // §14.4 当前并发上传数
+    // §14.4 任务平均耗时（已完成任务的 finished - started，毫秒）
+    taskDurationMs: (() => {
+      const avg = (table: string): number | null => {
+        const rows = db
+          .prepare(
+            `SELECT started_at AS s, finished_at AS f FROM ${table} WHERE status='completed' AND started_at IS NOT NULL AND finished_at IS NOT NULL`,
+          )
+          .all() as Array<{ s: string; f: string }>;
+        if (rows.length === 0) return null;
+        const sum = rows.reduce((acc, r) => acc + (new Date(r.f).getTime() - new Date(r.s).getTime()), 0);
+        return Math.round(sum / rows.length);
+      };
+      return { trainingAvg: avg('training_jobs'), predictionAvg: avg('prediction_jobs') };
+    })(),
     eventLoopLagMs: await eventLoopLagMs(),
     uploadedAt: new Date().toISOString(),
   };

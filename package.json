@@ -24,6 +24,7 @@
     "test:ml-repair": "python ml/repair_selftest.py",
     "test:ml-spike": "python ml/spike_selftest.py",
     "test:ml-bench": "python ml/bench_strict_fast.py",
+    "test:ml-fold-resume": "python ml/fold_resume_selftest.py",
     "test:ml-amp": "python ml/amp_selftest.py",
     "test:auth": "tsx server/auth.selftest.ts",
     "test:auth-load": "tsx server/authLoad.selftest.ts",

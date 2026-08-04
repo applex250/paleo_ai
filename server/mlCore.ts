@@ -397,12 +397,19 @@ function parseNamedIntervals(
 }
 
 function intervalValueAtDepth(intervals: NamedDepthInterval[], depth: number): string | null {
-  let matched: NamedDepthInterval | null = null;
-  for (const interval of intervals) {
-    if (interval.top > depth) break;
-    if (depth <= interval.bottom) matched = interval;
+  // plan §11.3：二分查找（intervals 已按 top 排序），替代逐区间线性扫描。
+  // bisect_right：找最后一个 top <= depth 的候选，倒序检查 depth <= bottom。
+  let lo = 0;
+  let hi = intervals.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (intervals[mid]!.top <= depth) lo = mid + 1;
+    else hi = mid;
   }
-  return matched?.name ?? null;
+  for (let i = lo - 1; i >= 0; i--) {
+    if (depth <= intervals[i]!.bottom) return intervals[i]!.name;
+  }
+  return null;
 }
 
 function countWindows(depths: number[], window: number, stride: number): number {

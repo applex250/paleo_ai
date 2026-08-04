@@ -90,3 +90,7 @@ server { listen 80; server_name ailabeling.example.com; return 301 https://$host
   与应用层「生产禁用默认令牌」叠加。
 - **上传体积**：Nginx `client_max_body_size` 与应用 `MAX_UPLOAD_MB` 取严（两者任一超限即拒绝）。
 - **SSE**：训练事件流 `proxy_buffering off` 保证实时；应用侧 SSE 已是事件驱动（非每连接每秒查库）。
+- **§9.3.3 mTLS**：跨主机（Server ↔ Worker）连接的 TLS/mTLS 在 Nginx/反代层终止（上例 HTTPS
+  upstream），应用进程本身监听 HTTP（`127.0.0.1:2999`，不对外暴露）。生产部署应配置 Nginx
+  upstream 为 `proxy_ssl_verify on` + 客户端证书（mTLS），或 Worker 与 Server 同主机走 loopback。
+  应用层以 `ML_INTERNAL_TOKEN(S)` 多令牌 + 租约耦合 + `/api/internal/ml` 网络隔离 保证（§9.3）。
