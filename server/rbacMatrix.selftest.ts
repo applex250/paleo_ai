@@ -272,6 +272,32 @@ try {
     'alice 下载 bob 地震数据 → 404（不泄露存在性）',
   );
 
+  // ---- 模型/推理 CRUD 跨用户（plan §9）：新增 PATCH/DELETE/batch-delete 同样遵循「无权=404」----
+  const patchModelBob = await fetch(`${base}/api/models/model-bob`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', Cookie: alice },
+    body: JSON.stringify({ name: 'hack' }),
+  });
+  assert.equal(patchModelBob.status, 404, 'alice PATCH bob 模型 → 404');
+  const delModelBob = await fetch(`${base}/api/models/model-bob`, {
+    method: 'DELETE',
+    headers: { Cookie: alice },
+  });
+  assert.equal(delModelBob.status, 404, 'alice DELETE bob 模型 → 404');
+  const delPredBob = await fetch(`${base}/api/prediction/jobs/pred-bob`, {
+    method: 'DELETE',
+    headers: { Cookie: alice },
+  });
+  assert.equal(delPredBob.status, 404, 'alice DELETE bob 推理 → 404');
+  const batchDel = await fetch(`${base}/api/prediction/jobs/batch-delete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Cookie: alice },
+    body: JSON.stringify({ ids: ['pred-bob'] }),
+  });
+  assert.equal(batchDel.status, 200, 'batch-delete 始终 200');
+  const batchDelBody = (await batchDel.json()) as { results: Array<{ id: string; ok: boolean }> };
+  assert.equal(batchDelBody.results[0]!.ok, false, 'batch-delete 他人任务该项 ok:false');
+
   console.log('rbacMatrix.selftest: PASS');
 } catch (error) {
   console.error('rbacMatrix.selftest: FAIL');
