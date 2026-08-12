@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Download, Loader2, Play, RefreshCw, Waves, Square, Trash2, ChevronDown, X } from 'lucide-react';
-import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, type BadgeTone } from '../components/ui/OilUI';
+import { AlertTriangle, CheckCircle2, Database, Download, GitBranch, Info, Loader2, Play, RefreshCw, Square, Terminal, Trash2, Waves } from 'lucide-react';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, oilInputClass, type BadgeTone } from '../components/ui/OilUI';
+import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Pagination } from '../components/ui/Pagination';
 import { useToast } from '../components/ui/Toast';
@@ -30,8 +31,24 @@ const tone = (status: string): BadgeTone => {
 const terminal = (status: string): boolean =>
   ['completed', 'failed', 'canceled'].includes(status);
 
-const inputClass =
-  'w-full rounded-sm border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-oil-red focus:ring-2 focus:ring-oil-red/10';
+/** 任务状态图标盒配色（直角细边 + 语义色底）。 */
+const statusIconBox = (status: string): string => {
+  if (status === 'completed') return 'border-emerald-300 bg-emerald-50 text-emerald-600';
+  if (status === 'failed') return 'border-red-300 bg-red-50 text-red-600';
+  if (status === 'canceled' || status === 'canceling') return 'border-amber-300 bg-amber-50 text-amber-600';
+  if (status === 'queued') return 'border-oil-border bg-stone-50 text-slate-400';
+  return 'border-oil-red-line bg-oil-red-soft text-oil-red';
+};
+
+const StatusIcon: React.FC<{ status: string }> = ({ status }) => {
+  if (status === 'completed') return <CheckCircle2 size={20} />;
+  if (status === 'failed') return <AlertTriangle size={20} />;
+  if (status === 'canceled' || status === 'canceling') return <Square size={20} />;
+  if (status === 'queued') return <Loader2 size={20} />;
+  return <Loader2 size={20} className="animate-spin" />;
+};
+
+const inputClass = oilInputClass;
 
 const statusOptions: Array<{ value: string; label: string }> = [
   { value: '', label: '全部状态' },
@@ -276,20 +293,21 @@ const Serving: React.FC = () => {
               )}
             </div>
             {selectedModel && (
-              <div className="border-l-4 border-oil-red bg-stone-50 px-4 py-3">
-                <p className="text-xs text-slate-400 uppercase tracking-widest">当前模型</p>
-                <p className="font-medium text-slate-800 mt-1">{selectedModel.modelName}</p>
+              <div className="border border-oil-border border-l-4 border-l-oil-red bg-[#faf9f7] px-4 py-3">
+                <p className="oil-eyebrow">当前模型</p>
+                <p className="font-medium text-slate-800 mt-1.5 flex items-center gap-2"><GitBranch size={14} className="text-oil-red" />{selectedModel.modelName}</p>
                 <p className="text-xs text-oil-red mt-1">推理范围：{selectedModel.manifest?.trainingScope?.name || '历史全井'}</p>
-                <p className="text-xs text-slate-500 mt-1">Mean Accuracy {Number(selectedModel.metrics?.meanAccuracy ?? 0).toFixed(4)} · Macro F1 {Number(selectedModel.metrics?.meanMacroF1 ?? 0).toFixed(4)}</p>
+                <p className="oil-num font-mono text-xs text-slate-500 mt-1">Mean Accuracy {Number(selectedModel.metrics?.meanAccuracy ?? 0).toFixed(4)} · Macro F1 {Number(selectedModel.metrics?.meanMacroF1 ?? 0).toFixed(4)}</p>
               </div>
             )}
           </div>
           <div>
-            <div className="flex items-center justify-between mb-2"><span className="text-xs font-medium text-slate-500">待预测单井</span><span className="text-xs text-slate-400">已选 {selectedDatasets.length} 口</span></div>
+            <div className="flex items-center justify-between mb-2"><span className="text-xs font-medium text-slate-500">待预测单井</span><span className="oil-chip oil-num">已选 {selectedDatasets.length} 口</span></div>
             <div className="border border-oil-border max-h-64 overflow-y-auto divide-y divide-slate-100">
               {datasets.map((dataset) => dataset.id != null && (
-                <label key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 cursor-pointer">
+                <label key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 cursor-pointer transition-colors">
                   <input type="checkbox" checked={datasetIds.includes(dataset.id)} onChange={() => setDatasetIds((current) => current.includes(dataset.id!) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id!])} className="accent-[#c90000]" />
+                  <Database size={15} className="shrink-0 text-slate-400" />
                   <span className="flex-1 text-sm text-slate-700">{dataset.name}</span><span className="text-xs text-slate-400">{dataset.project || '未分组'} · {dataset.statusLabel}</span>
                 </label>
               ))}
@@ -305,8 +323,8 @@ const Serving: React.FC = () => {
         padded={false}
         headerExtra={
           <div className="flex flex-wrap items-center gap-2">
-            <input className={`${inputClass} w-40`} placeholder="搜索任务名称" value={qInput} onChange={(e) => setQInput(e.target.value)} />
-            <select className={`${inputClass} w-28`} value={filters.status} onChange={(e) => { setFilters((f) => ({ ...f, status: e.target.value })); setOffset(0); }}>
+            <input className={`${inputClass} !w-40`} placeholder="搜索任务名称" value={qInput} onChange={(e) => setQInput(e.target.value)} />
+            <select className={`${inputClass} !w-28`} value={filters.status} onChange={(e) => { setFilters((f) => ({ ...f, status: e.target.value })); setOffset(0); }}>
               {statusOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
             {selectedIds.size > 0 && (
@@ -316,26 +334,36 @@ const Serving: React.FC = () => {
         }
       >
         {jobs.length === 0 ? (
-          <div className="p-14 text-center text-slate-400"><Waves className="mx-auto mb-3" />尚无批量推理任务。</div>
+          <div className="p-16 text-center text-slate-400">
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center border border-oil-border bg-stone-50 text-oil-red"><Waves size={24} /></div>
+            <p className="text-sm">尚无批量推理任务。</p>
+          </div>
         ) : (
           <div className="divide-y divide-slate-100">
             {jobs.map((job) => (
-              <div key={job.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div key={job.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-colors hover:bg-stone-50/60">
                 <div className="flex gap-4 items-start min-w-0">
-                  {terminal(job.status) && (
-                    <input type="checkbox" checked={selectedIds.has(job.id)} onChange={() => toggleSelect(job.id)} className="mt-1 accent-[#c90000]" aria-label={`选择 ${job.name}`} />
+                  {terminal(job.status) ? (
+                    <input type="checkbox" checked={selectedIds.has(job.id)} onChange={() => toggleSelect(job.id)} className="mt-3 accent-[#c90000]" aria-label={`选择 ${job.name}`} />
+                  ) : (
+                    <span className="mt-3 w-[13px] shrink-0" aria-hidden="true" />
                   )}
-                  <div className={`p-2.5 border ${job.status === 'completed' ? 'border-emerald-300 text-emerald-600' : 'border-oil-border text-slate-500'}`}>{job.status === 'completed' ? <CheckCircle2 size={20} /> : <Loader2 size={20} className={['queued', 'failed', 'canceled'].includes(job.status) ? '' : 'animate-spin'} />}</div>
+                  <div className={`p-2.5 border ${statusIconBox(job.status)}`}><StatusIcon status={job.status} /></div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2"><h3 className="font-bold text-sm text-slate-800 truncate">{job.name}</h3><StatusBadge tone={tone(job.status)}>{job.statusLabel}</StatusBadge></div>
                     <p className="text-xs text-slate-500 mt-1.5">{job.latestMessage || job.stage} · {Math.round(job.progress)}%</p>
+                    {!terminal(job.status) && (
+                      <div className="mt-2 h-1 w-56 max-w-full bg-slate-100 overflow-hidden">
+                        <div className="h-full bg-oil-red transition-all" style={{ width: `${Math.round(job.progress)}%` }} />
+                      </div>
+                    )}
                     {job.error && <p className="text-xs text-red-600 mt-1">{job.error}</p>}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 lg:justify-end">
-                  <SecondaryButton size="sm" icon={ChevronDown} onClick={() => openDetail(job)}>详情</SecondaryButton>
+                  <SecondaryButton size="sm" icon={Info} onClick={() => openDetail(job)}>详情</SecondaryButton>
                   {!terminal(job.status) && <SecondaryButton size="sm" icon={Square} onClick={() => cancelPredictionJob(job.id).then(loadJobs)}>取消</SecondaryButton>}
-                  {terminal(job.status) && <SecondaryButton size="sm" icon={Trash2} onClick={() => setDeleteTarget(job)}>删除</SecondaryButton>}
+                  {terminal(job.status) && <SecondaryButton size="sm" icon={Trash2} className="border-red-200 text-red-700 hover:bg-red-50" onClick={() => setDeleteTarget(job)}>删除</SecondaryButton>}
                   {job.status === 'completed' && <>
                     <SecondaryButton size="sm" icon={Download} onClick={() => { window.location.href = `/api/prediction/jobs/${job.id}/download?file=csv`; }}>预测 CSV</SecondaryButton>
                     {(job.result?.workbooks ?? []).map((file) => {
@@ -374,78 +402,83 @@ const Serving: React.FC = () => {
 
       {/* 结果详情弹窗（摘要 + 事件日志，plan §8.3） */}
       {detailJob && (
-        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-5" onClick={() => setDetailJob(null)}>
-          <div className="bg-white w-full max-w-3xl max-h-[86vh] overflow-y-auto shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="p-6 border-b border-oil-border flex items-start justify-between gap-4 sticky top-0 bg-white">
-              <div><p className="text-[10px] text-oil-red">PREDICTION RESULT</p><h2 className="text-xl font-bold text-slate-800 mt-1">{detailJob.name}</h2><p className="font-mono text-xs text-slate-400 mt-1">{detailJob.id}</p></div>
-              <button type="button" aria-label="关闭" className="p-1 text-slate-400 hover:text-slate-700" onClick={() => setDetailJob(null)}><X size={20} /></button>
-            </div>
-            <div className="p-6 space-y-5">
-              {/* 摘要面板 */}
-              {summaryError ? (
-                <p className="text-sm text-slate-400">{summaryError}</p>
-              ) : summary ? (
-                <>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-px bg-oil-border border border-oil-border">
-                    {[
-                      ['井数', summary.wellCount ?? '—'],
-                      ['深度点数', summary.rowCount ?? '—'],
-                      ['平均置信度', summary.meanConfidence != null ? Number(summary.meanConfidence).toFixed(4) : '—'],
-                      ['地层组', summary.formationGroup ?? '—'],
-                    ].map(([label, value]) => (
-                      <div key={String(label)} className="bg-white p-3"><p className="text-[10px] text-slate-400">{label}</p><p className="text-sm font-medium mt-1">{String(value)}</p></div>
-                    ))}
-                  </div>
-                  {classCountsData.length > 0 && (
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-700">类别分布</h3>
-                      <div className="mt-2 h-48 border border-oil-border p-2">
-                        <ResponsiveContainer width="100%" height="100%">
-                          <BarChart data={classCountsData}>
-                            <XAxis dataKey="name" tick={{ fontSize: 10 }} /><YAxis width={36} tick={{ fontSize: 10 }} /><Tooltip />
-                            <Bar dataKey="count" fill="#c90000" />
-                          </BarChart>
-                        </ResponsiveContainer>
-                      </div>
-                    </div>
-                  )}
-                  {perWell.length > 0 && (
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-700">每井统计</h3>
-                      <div className="mt-2 overflow-auto border border-oil-border">
-                        <table className="w-full text-xs">
-                          <thead><tr className="text-left text-slate-400 border-b border-oil-border"><th className="px-3 py-2">井名</th><th>点数</th><th>平均置信度</th><th>类别数</th></tr></thead>
-                          <tbody>
-                            {perWell.map((w: any) => (
-                              <tr key={w.wellName} className="border-b border-slate-100 last:border-b-0">
-                                <td className="px-3 py-2 font-medium">{w.wellName}</td>
-                                <td>{w.rowCount}</td>
-                                <td className="font-mono">{w.meanConfidence != null ? Number(w.meanConfidence).toFixed(4) : '—'}</td>
-                                <td>{Object.keys(w.classCounts ?? {}).length}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 size={16} className="animate-spin" />加载摘要…</div>
-              )}
-
-              {/* 事件日志终端 */}
-              <div>
-                <h3 className="text-sm font-bold text-slate-700">事件日志</h3>
-                <div className="mt-2 bg-[#151515] text-stone-300 h-48 overflow-y-auto p-3 font-mono text-[11px] leading-5">
-                  {eventLogs.length === 0 ? <p className="text-stone-600">等待事件回放…</p> : eventLogs.map((item) => (
-                    <p key={item.id}><span className="text-red-400">[{item.createdAt ? new Date(item.createdAt).toLocaleTimeString() : item.stage ?? 'event'}]</span> {item.message ?? item.stage}</p>
+        <Modal
+          open
+          onClose={() => setDetailJob(null)}
+          width="xl"
+          eyebrow="Prediction Result"
+          title={detailJob.name}
+          subtitle={detailJob.id}
+        >
+          <div className="space-y-5">
+            {/* 摘要面板 */}
+            {summaryError ? (
+              <p className="text-sm text-slate-400">{summaryError}</p>
+            ) : summary ? (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-px bg-oil-border border border-oil-border">
+                  {[
+                    ['井数', summary.wellCount ?? '—'],
+                    ['深度点数', summary.rowCount ?? '—'],
+                    ['平均置信度', summary.meanConfidence != null ? Number(summary.meanConfidence).toFixed(4) : '—'],
+                    ['地层组', summary.formationGroup ?? '—'],
+                  ].map(([label, value]) => (
+                    <div key={String(label)} className="bg-white p-3"><p className="text-[10px] uppercase tracking-wider text-slate-400">{label}</p><p className="oil-num text-sm font-medium mt-1">{String(value)}</p></div>
                   ))}
                 </div>
+                {classCountsData.length > 0 && (
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-700">类别分布</h3>
+                    <div className="mt-2 h-48 border border-oil-border p-2">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={classCountsData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#ece7e0" vertical={false} />
+                          <XAxis dataKey="name" tick={{ fontSize: 10 }} tickLine={false} axisLine={{ stroke: '#e7e2dc' }} />
+                          <YAxis width={36} tick={{ fontSize: 10 }} tickLine={false} axisLine={false} />
+                          <Tooltip cursor={{ fill: 'rgba(244,4,4,.06)' }} />
+                          <Bar dataKey="count" fill="#c90000" maxBarSize={36} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                )}
+                {perWell.length > 0 && (
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-700">每井统计</h3>
+                    <div className="mt-2 overflow-auto border border-oil-border">
+                      <table className="w-full text-xs">
+                        <thead><tr className="text-left text-slate-400 border-b border-oil-border"><th className="px-3 py-2">井名</th><th>点数</th><th>平均置信度</th><th>类别数</th></tr></thead>
+                        <tbody>
+                          {perWell.map((w: any) => (
+                            <tr key={w.wellName} className="border-b border-slate-100 last:border-b-0">
+                              <td className="px-3 py-2 font-medium">{w.wellName}</td>
+                              <td className="oil-num">{w.rowCount}</td>
+                              <td className="oil-num font-mono">{w.meanConfidence != null ? Number(w.meanConfidence).toFixed(4) : '—'}</td>
+                              <td className="oil-num">{Object.keys(w.classCounts ?? {}).length}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 size={16} className="animate-spin" />加载摘要…</div>
+            )}
+
+            {/* 事件日志终端 */}
+            <div>
+              <h3 className="text-sm font-bold text-slate-700">事件日志</h3>
+              <div className="oil-terminal mt-2 h-48 overflow-y-auto p-3 text-[11px] leading-5">
+                <div className="flex items-center gap-2 text-stone-500 mb-2"><Terminal size={13} />PREDICTION EVENT STREAM</div>
+                {eventLogs.length === 0 ? <p className="text-stone-600">等待事件回放…</p> : eventLogs.map((item) => (
+                  <p key={item.id}><span className="term-time">[{item.createdAt ? new Date(item.createdAt).toLocaleTimeString() : item.stage ?? 'event'}]</span> {item.message ?? item.stage}</p>
+                ))}
               </div>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

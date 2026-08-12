@@ -1,9 +1,11 @@
-import React, { useEffect } from 'react';
+import React from 'react';
+import { AlertTriangle, HelpCircle } from 'lucide-react';
+import { Modal } from './Modal';
 import { PrimaryButton, SecondaryButton } from './OilUI';
 
 /**
- * 通用确认对话框（plan §7.2）：半透明遮罩 + 居中面板；busy 时禁止关闭；
- * Esc 关闭（busy 时禁用）。确认按钮 PrimaryButton（danger 时红色描边）。
+ * 通用确认对话框（plan §7.2）：基于 Modal，danger 时标题带红色警示图标；
+ * busy 时禁止关闭（Esc / 遮罩 / 取消均禁用）。确认按钮 PrimaryButton（danger 时红色描边）。
  */
 export interface ConfirmDialogProps {
   open: boolean;
@@ -27,36 +29,34 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   busy = false,
   onConfirm,
   onCancel,
-}) => {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !busy) onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, busy, onCancel]);
-
-  if (!open) return null;
-  return (
-    <div
-      className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-5"
-      onClick={() => {
-        if (!busy) onCancel();
-      }}
-    >
-      <div className="oil-surface w-full max-w-md p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <h2 className="text-lg font-bold text-slate-800">{title}</h2>
-        {description ? <div className="mt-2 text-sm text-slate-600 leading-relaxed">{description}</div> : null}
-        <div className="mt-6 flex justify-end gap-3">
-          <SecondaryButton onClick={onCancel} disabled={busy}>
-            {cancelText}
-          </SecondaryButton>
-          <PrimaryButton tone={danger ? 'danger' : 'primary'} onClick={onConfirm} disabled={busy}>
-            {busy ? '处理中…' : confirmText}
-          </PrimaryButton>
-        </div>
-      </div>
-    </div>
-  );
-};
+}) => (
+  <Modal
+    open={open}
+    onClose={onCancel}
+    closable={!busy}
+    title={
+      <span className="flex items-center gap-2.5">
+        <span
+          className={`flex h-8 w-8 shrink-0 items-center justify-center border ${
+            danger ? 'border-oil-red-line bg-oil-red-soft text-oil-red' : 'border-oil-border bg-stone-50 text-slate-500'
+          }`}
+        >
+          {danger ? <AlertTriangle size={16} /> : <HelpCircle size={16} />}
+        </span>
+        {title}
+      </span>
+    }
+    footer={
+      <>
+        <SecondaryButton onClick={onCancel} disabled={busy}>
+          {cancelText}
+        </SecondaryButton>
+        <PrimaryButton tone={danger ? 'danger' : 'primary'} onClick={onConfirm} disabled={busy}>
+          {busy ? '处理中…' : confirmText}
+        </PrimaryButton>
+      </>
+    }
+  >
+    {description ? <div className="text-sm leading-relaxed text-slate-600">{description}</div> : null}
+  </Modal>
+);

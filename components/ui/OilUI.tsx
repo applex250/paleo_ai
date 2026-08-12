@@ -2,7 +2,7 @@ import React from 'react';
 import type { LucideIcon } from 'lucide-react';
 
 /**
- * 油气智能作业平台 · 共享 UI 组件
+ * 岩相古地理AI智能服务 · 共享 UI 组件
  * -------------------------------------------------------------------------
  * 集中导出可复用、类型安全、零额外依赖的组件：
  *   - PageHeader      页面标题区（主标题 + 副标题 + 右侧操作槽）
@@ -16,6 +16,13 @@ import type { LucideIcon } from 'lucide-react';
  * 所有样式基于 styles/oil-theme.css 中的 oil-* 工具类与 Tailwind 工具类，
  * 不引入任何第三方依赖。
  */
+
+// ───────────────────────────────────────────────────────────────────────────
+// 表单控件
+// ───────────────────────────────────────────────────────────────────────────
+/** 输入框 / 下拉框统一外观（直角、细边、红色聚焦环）。 */
+export const oilInputClass =
+  'w-full rounded-sm border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-oil-red focus:ring-2 focus:ring-oil-red/10';
 
 // ───────────────────────────────────────────────────────────────────────────
 // PageHeader

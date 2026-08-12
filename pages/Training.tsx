@@ -44,6 +44,7 @@ import {
   SecondaryButton,
   StatusBadge,
   SurfaceCard,
+  oilInputClass,
   type BadgeTone,
 } from '../components/ui/OilUI';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -79,8 +80,7 @@ const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, 
   </label>
 );
 
-const inputClass =
-  'w-full rounded-sm border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-oil-red focus:ring-2 focus:ring-oil-red/10';
+const inputClass = oilInputClass;
 
 const Training: React.FC = () => {
   const [options, setOptions] = useState<{ models: string[]; curves: string[]; defaults: MlConfig } | null>(null);
@@ -532,9 +532,9 @@ const Training: React.FC = () => {
                 </div>
               )}
 
-              <div className="bg-[#151515] text-stone-300 h-44 overflow-y-auto p-3 font-mono text-[11px] leading-5">
+              <div className="oil-terminal h-44 overflow-y-auto p-3 text-[11px] leading-5">
                 <div className="flex items-center gap-2 text-stone-500 mb-2"><Terminal size={13} />TASK EVENT STREAM</div>
-                {logs.length === 0 ? <p className="text-stone-600">等待 Worker 事件…</p> : logs.map((item) => <p key={item.id}><span className="text-red-400">[{item.stage ?? 'event'}]</span> {item.message}</p>)}
+                {logs.length === 0 ? <p className="text-stone-600">等待 Worker 事件…</p> : logs.map((item) => <p key={item.id}><span className="term-info">[{item.stage ?? 'event'}]</span> {item.message}</p>)}
               </div>
             </div>
           )}

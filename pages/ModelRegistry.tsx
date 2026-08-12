@@ -1,7 +1,21 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Archive, Download, FileJson, GitBranch, Loader2, Tag, X } from 'lucide-react';
+import {
+  Archive,
+  ArrowDownToLine,
+  ArrowUpToLine,
+  Download,
+  FileJson,
+  GitBranch,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Settings2,
+  Tag,
+  Trash2,
+} from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, type BadgeTone } from '../components/ui/OilUI';
+import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, oilInputClass, type BadgeTone } from '../components/ui/OilUI';
+import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Pagination } from '../components/ui/Pagination';
 import { useToast } from '../components/ui/Toast';
@@ -80,8 +94,7 @@ const SnapshotField: React.FC<{ label: string; value: React.ReactNode; mono?: bo
   </div>
 );
 
-const inputClass =
-  'w-full rounded-sm border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-oil-red focus:ring-2 focus:ring-oil-red/10';
+const inputClass = oilInputClass;
 
 type SortKey = 'recent' | 'oldest' | 'name';
 interface Filters {
@@ -245,6 +258,7 @@ const ModelRegistry: React.FC = () => {
       <PageHeader
         title="单井模型版本库"
         subtitle="每个版本绑定训练设置、数据快照、标签映射、统一评估报告和可重新加载的 state_dict。"
+        actions={<SecondaryButton icon={RefreshCw} onClick={loadModels}>刷新</SecondaryButton>}
       />
 
       <SurfaceCard
@@ -252,13 +266,13 @@ const ModelRegistry: React.FC = () => {
         headerExtra={
           <div className="flex flex-wrap items-center gap-2">
             <input
-              className={`${inputClass} w-40`}
+              className={`${inputClass} !w-40`}
               placeholder="搜索模型名称"
               value={qInput}
               onChange={(e) => setQInput(e.target.value)}
             />
             <select
-              className={`${inputClass} w-32`}
+              className={`${inputClass} !w-32`}
               value={filters.status}
               onChange={(e) => {
                 setFilters((f) => ({ ...f, status: e.target.value }));
@@ -271,7 +285,7 @@ const ModelRegistry: React.FC = () => {
               <option value="已废弃">已废弃</option>
             </select>
             <select
-              className={`${inputClass} w-32`}
+              className={`${inputClass} !w-32`}
               value={String(filters.deployed)}
               onChange={(e) => {
                 setFilters((f) => ({ ...f, deployed: e.target.value === '' ? '' : (Number(e.target.value) as 0 | 1) }));
@@ -283,7 +297,7 @@ const ModelRegistry: React.FC = () => {
               <option value="0">未上线</option>
             </select>
             <select
-              className={`${inputClass} w-36`}
+              className={`${inputClass} !w-36`}
               value={filters.sortKey}
               onChange={(e) => {
                 setFilters((f) => ({ ...f, sortKey: e.target.value as SortKey }));
@@ -298,35 +312,41 @@ const ModelRegistry: React.FC = () => {
         }
       >
         {loading ? (
-          <div className="p-14 flex items-center justify-center text-slate-400"><Loader2 className="animate-spin mr-2" />加载模型版本...</div>
+          <div className="p-16 text-center text-slate-400">
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center border border-oil-border bg-stone-50 text-oil-red"><Loader2 size={24} className="animate-spin" /></div>
+            <p className="text-sm">加载模型版本…</p>
+          </div>
         ) : models.length === 0 ? (
-          <div className="p-16 text-center text-slate-400"><Archive className="mx-auto mb-3" /><p>训练任务完成后，候选模型会自动注册到这里。</p></div>
+          <div className="p-16 text-center text-slate-400">
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center border border-oil-border bg-stone-50 text-oil-red"><Archive size={24} /></div>
+            <p className="text-sm">训练任务完成后，候选模型会自动注册到这里。</p>
+          </div>
         ) : (
           <div className="divide-y divide-slate-100">
             {models.map((model) => {
               const settings = trainingSnapshot(model);
               return (
-                <div key={model.id} className="p-5 md:p-6">
-                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 cursor-pointer" onClick={() => openDetail(model.id)}>
+                <div key={model.id} className="p-5 md:p-6 transition-colors hover:bg-stone-50/60">
+                  <div className="group flex flex-col lg:flex-row lg:items-center justify-between gap-4 cursor-pointer" onClick={() => openDetail(model.id)}>
                     <div className="flex items-start gap-4 min-w-0">
-                      <div className="p-2.5 border border-oil-border text-oil-red"><GitBranch size={21} /></div>
+                      <div className="p-2.5 border border-oil-border bg-stone-50 text-oil-red transition-colors group-hover:border-oil-red-line group-hover:bg-oil-red-soft"><GitBranch size={21} /></div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <h3 className="font-bold text-slate-800 truncate">{model.name}</h3>
-                          <span className="font-mono text-xs border border-oil-border px-2 py-0.5 text-slate-500 inline-flex items-center gap-1"><Tag size={11} />{model.version}</span>
+                          <h3 className="font-bold text-slate-800 truncate transition-colors group-hover:text-oil-red">{model.name}</h3>
+                          <span className="oil-chip font-mono"><Tag size={11} className="text-oil-red" />{model.version}</span>
                           {model.deployed && <StatusBadge tone="success">已上线</StatusBadge>}
                           <StatusBadge tone={modelStatusTone(model.status)}>{model.status}</StatusBadge>
-                          {model.tags.map((t) => <StatusBadge key={t} tone="neutral">{t}</StatusBadge>)}
+                          {model.tags.map((t) => <span key={t} className="oil-chip">{t}</span>)}
                         </div>
                         <p className="text-xs text-slate-500 mt-2">{model.modelName} · {model.manifest?.trainingScope?.name || '历史全井'} · LOWOCV {model.metrics?.folds?.length ?? 0} 折 · {new Date(model.createdAt).toLocaleString()}</p>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-[auto_auto] items-center gap-4 shrink-0">
-                      <div className="text-right"><p className="text-[10px] text-slate-400">Mean Accuracy</p><p className="font-mono text-lg text-slate-800">{Number(model.metrics?.meanAccuracy ?? 0).toFixed(4)}</p></div>
-                      <div className="text-right"><p className="text-[10px] text-slate-400">Macro F1</p><p className="font-mono text-lg text-slate-800">{Number(model.metrics?.meanMacroF1 ?? 0).toFixed(4)}</p></div>
+                    <div className="grid grid-cols-2 divide-x divide-oil-border border border-oil-border bg-white shrink-0 self-start lg:self-center">
+                      <div className="px-4 py-2 text-right"><p className="text-[10px] uppercase tracking-wider text-slate-400">Mean Accuracy</p><p className="oil-num font-mono text-lg text-slate-800 mt-0.5">{Number(model.metrics?.meanAccuracy ?? 0).toFixed(4)}</p></div>
+                      <div className="px-4 py-2 text-right"><p className="text-[10px] uppercase tracking-wider text-slate-400">Macro F1</p><p className="oil-num font-mono text-lg text-slate-800 mt-0.5">{Number(model.metrics?.meanMacroF1 ?? 0).toFixed(4)}</p></div>
                     </div>
                   </div>
-                  <div className="mt-4 pt-4 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-x-5 gap-y-3">
+                  <div className="mt-4 bg-[#faf9f7] border border-oil-border px-4 py-3 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-x-5 gap-y-3">
                     <SnapshotField label="设备" value={settings.device} mono />
                     <SnapshotField label="训练模式" value={settings.mode} mono />
                     <SnapshotField label="混合精度" value={settings.amp} mono />
@@ -336,10 +356,10 @@ const ModelRegistry: React.FC = () => {
                   </div>
                   {/* 行操作（plan §7.4）：重命名 / 编辑 / 上下线 / 删除；点击不触发行级打开详情 */}
                   <div className="mt-3 flex flex-wrap gap-2" onClick={(e) => e.stopPropagation()}>
-                    <SecondaryButton size="sm" onClick={() => { setRenameModel(model); setRenameValue(model.name); }}>重命名</SecondaryButton>
-                    <SecondaryButton size="sm" onClick={() => { setEditModel(model); setEditTags(model.tags.join(', ')); setEditNotes(model.notes); setEditStatus(model.status); }}>编辑</SecondaryButton>
-                    <SecondaryButton size="sm" onClick={() => toggleDeploy(model)}>{model.deployed ? '下线' : '上线'}</SecondaryButton>
-                    <SecondaryButton size="sm" onClick={() => setDeleteTarget(model)}>删除</SecondaryButton>
+                    <SecondaryButton size="sm" icon={Pencil} onClick={() => { setRenameModel(model); setRenameValue(model.name); }}>重命名</SecondaryButton>
+                    <SecondaryButton size="sm" icon={Settings2} onClick={() => { setEditModel(model); setEditTags(model.tags.join(', ')); setEditNotes(model.notes); setEditStatus(model.status); }}>编辑</SecondaryButton>
+                    <SecondaryButton size="sm" icon={model.deployed ? ArrowDownToLine : ArrowUpToLine} onClick={() => toggleDeploy(model)}>{model.deployed ? '下线' : '上线'}</SecondaryButton>
+                    <SecondaryButton size="sm" icon={Trash2} className="ml-auto border-red-200 text-red-700 hover:bg-red-50" onClick={() => setDeleteTarget(model)}>删除</SecondaryButton>
                   </div>
                 </div>
               );
@@ -350,49 +370,68 @@ const ModelRegistry: React.FC = () => {
       </SurfaceCard>
 
       {/* 重命名对话框 */}
-      {renameModel && (
-        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-5" onClick={() => !busy && setRenameModel(null)}>
-          <div className="oil-surface w-full max-w-md p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h2 className="text-lg font-bold text-slate-800">重命名模型</h2>
-            <input className={`${inputClass} mt-4`} value={renameValue} onChange={(e) => setRenameValue(e.target.value)} placeholder="模型名称（1-80 字符）" />
-            <div className="mt-6 flex justify-end gap-3">
-              <SecondaryButton onClick={() => setRenameModel(null)} disabled={busy}>取消</SecondaryButton>
-              <PrimaryButton onClick={submitRename} disabled={busy}>{busy ? '处理中…' : '确认'}</PrimaryButton>
-            </div>
-          </div>
-        </div>
-      )}
+      <Modal
+        open={renameModel !== null}
+        onClose={() => setRenameModel(null)}
+        closable={!busy}
+        title="重命名模型"
+        eyebrow="Rename"
+        subtitle={renameModel ? `${renameModel.version} · ${renameModel.id}` : undefined}
+        footer={
+          <>
+            <SecondaryButton onClick={() => setRenameModel(null)} disabled={busy}>取消</SecondaryButton>
+            <PrimaryButton onClick={submitRename} disabled={busy || !renameValue.trim()}>{busy ? '处理中…' : '确认'}</PrimaryButton>
+          </>
+        }
+      >
+        <label className="block">
+          <span className="block text-xs font-medium text-slate-500 mb-1.5">模型名称（1-80 字符）</span>
+          <input
+            className={inputClass}
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !busy && renameValue.trim()) submitRename(); }}
+            placeholder="模型名称"
+            autoFocus
+          />
+        </label>
+      </Modal>
 
       {/* 编辑对话框（标签 / 备注 / 状态） */}
-      {editModel && (
-        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-5" onClick={() => !busy && setEditModel(null)}>
-          <div className="oil-surface w-full max-w-lg p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h2 className="text-lg font-bold text-slate-800">编辑模型</h2>
-            <div className="mt-4 space-y-4">
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-500 mb-1.5">标签（逗号分隔，每个 1-20 字符，至多 10 个）</span>
-                <input className={inputClass} value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="例如：部署, 实验" />
-              </label>
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-500 mb-1.5">生命周期状态</span>
-                <select className={inputClass} value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
-                  <option value="开发中">开发中</option>
-                  <option value="已验证">已验证</option>
-                  <option value="已废弃">已废弃</option>
-                </select>
-              </label>
-              <label className="block">
-                <span className="block text-xs font-medium text-slate-500 mb-1.5">备注（≤500 字符）</span>
-                <textarea className={`${inputClass} h-24 resize-none`} value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
-              </label>
-            </div>
-            <div className="mt-6 flex justify-end gap-3">
-              <SecondaryButton onClick={() => setEditModel(null)} disabled={busy}>取消</SecondaryButton>
-              <PrimaryButton onClick={submitEdit} disabled={busy}>{busy ? '处理中…' : '保存'}</PrimaryButton>
-            </div>
-          </div>
+      <Modal
+        open={editModel !== null}
+        onClose={() => setEditModel(null)}
+        closable={!busy}
+        width="lg"
+        title="编辑模型"
+        eyebrow="Edit Metadata"
+        subtitle={editModel ? `${editModel.version} · ${editModel.id}` : undefined}
+        footer={
+          <>
+            <SecondaryButton onClick={() => setEditModel(null)} disabled={busy}>取消</SecondaryButton>
+            <PrimaryButton onClick={submitEdit} disabled={busy}>{busy ? '处理中…' : '保存'}</PrimaryButton>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <label className="block">
+            <span className="block text-xs font-medium text-slate-500 mb-1.5">标签（逗号分隔，每个 1-20 字符，至多 10 个）</span>
+            <input className={inputClass} value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="例如：部署, 实验" />
+          </label>
+          <label className="block">
+            <span className="block text-xs font-medium text-slate-500 mb-1.5">生命周期状态</span>
+            <select className={inputClass} value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+              <option value="开发中">开发中</option>
+              <option value="已验证">已验证</option>
+              <option value="已废弃">已废弃</option>
+            </select>
+          </label>
+          <label className="block">
+            <span className="block text-xs font-medium text-slate-500 mb-1.5">备注（≤500 字符）</span>
+            <textarea className={`${inputClass} h-24 resize-none`} value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
+          </label>
         </div>
-      )}
+      </Modal>
 
       {/* 删除确认 */}
       <ConfirmDialog
@@ -406,110 +445,111 @@ const ModelRegistry: React.FC = () => {
       />
 
       {selected && selectedTraining && (
-        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-5" onClick={() => setSelected(null)}>
-          <div className="bg-white w-full max-w-5xl max-h-[86vh] overflow-y-auto shadow-2xl" onClick={(event) => event.stopPropagation()}>
-            <div className="p-6 border-b border-oil-border flex items-start justify-between gap-4">
-              <div><p className="text-[10px] text-oil-red">MODEL ARTIFACT</p><h2 className="text-xl font-bold text-slate-800 mt-1">{selected.name}</h2><p className="font-mono text-xs text-slate-400 mt-1">{selected.version} · {selected.id}</p></div>
-              <button type="button" aria-label="关闭" className="p-1 text-slate-400 hover:text-slate-700" onClick={() => setSelected(null)}><X size={20} /></button>
-            </div>
-            <div className="p-6 space-y-5">
-              {/* plan §7.4：详情补充 notes / tags / 来源训练任务跳转 */}
-              {(selected.notes || selected.tags.length > 0) && (
-                <div className="border-l-4 border-oil-red bg-stone-50 px-4 py-3 space-y-2">
-                  {selected.tags.length > 0 && (
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs text-slate-400">标签</span>
-                      {selected.tags.map((t) => <StatusBadge key={t} tone="neutral">{t}</StatusBadge>)}
-                    </div>
-                  )}
-                  {selected.notes && <p className="text-xs text-slate-600 whitespace-pre-wrap">{selected.notes}</p>}
-                </div>
-              )}
-              {selected.trainingJobId && (
-                <p className="text-xs">
-                  <Link to={`/training?job=${selected.trainingJobId}`} className="text-oil-red hover:underline">来源训练任务 →</Link>
-                </p>
-              )}
+        <Modal
+          open
+          onClose={() => setSelected(null)}
+          width="2xl"
+          eyebrow="Model Artifact"
+          title={selected.name}
+          subtitle={`${selected.version} · ${selected.id}`}
+        >
+          <div className="space-y-5">
+            {/* plan §7.4：详情补充 notes / tags / 来源训练任务跳转 */}
+            {(selected.notes || selected.tags.length > 0) && (
+              <div className="border border-oil-border border-l-4 border-l-oil-red bg-[#faf9f7] px-4 py-3 space-y-2">
+                {selected.tags.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs text-slate-400">标签</span>
+                    {selected.tags.map((t) => <span key={t} className="oil-chip">{t}</span>)}
+                  </div>
+                )}
+                {selected.notes && <p className="text-xs text-slate-600 whitespace-pre-wrap">{selected.notes}</p>}
+              </div>
+            )}
+            {selected.trainingJobId && (
+              <p className="text-xs">
+                <Link to={`/training?job=${selected.trainingJobId}`} className="text-oil-red hover:underline">来源训练任务 →</Link>
+              </p>
+            )}
 
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-px bg-oil-border border border-oil-border">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-px bg-oil-border border border-oil-border">
+              {[
+                ['架构', selected.modelName],
+                ['地层组', selected.manifest?.trainingScope?.name ?? '历史全井'],
+                ['生命周期', selected.status],
+                ['训练井', selected.manifest?.dataSummary?.wellCount ?? '—'],
+                ['标签数', selected.manifest?.dataSummary?.classCount ?? '—'],
+                ['最终 Epoch', selected.manifest?.finalEpochs ?? '—'],
+                ['训练模式', selectedTraining.mode],
+                ['混合精度', selectedTraining.amp],
+              ].map(([label, value]) => <div key={String(label)} className="bg-white p-3"><p className="text-[10px] uppercase tracking-wider text-slate-400">{label}</p><p className="text-sm font-medium mt-1">{String(value)}</p></div>)}
+            </div>
+
+            <div>
+              <h3 className="text-sm font-bold text-slate-700">训练设置</h3>
+              <div className="mt-2 grid grid-cols-2 md:grid-cols-4 gap-px bg-oil-border border border-oil-border">
                 {[
-                  ['架构', selected.modelName],
-                  ['地层组', selected.manifest?.trainingScope?.name ?? '历史全井'],
-                  ['生命周期', selected.status],
-                  ['训练井', selected.manifest?.dataSummary?.wellCount ?? '—'],
-                  ['标签数', selected.manifest?.dataSummary?.classCount ?? '—'],
-                  ['最终 Epoch', selected.manifest?.finalEpochs ?? '—'],
+                  ['计算设备', selectedTraining.device],
                   ['训练模式', selectedTraining.mode],
                   ['混合精度', selectedTraining.amp],
-                ].map(([label, value]) => <div key={String(label)} className="bg-white p-3"><p className="text-[10px] text-slate-400">{label}</p><p className="text-sm font-medium mt-1">{String(value)}</p></div>)}
-              </div>
-
-              <div>
-                <h3 className="text-sm font-bold text-slate-700">训练设置</h3>
-                <div className="mt-2 grid grid-cols-2 md:grid-cols-4 gap-px bg-oil-border border border-oil-border">
-                  {[
-                    ['计算设备', selectedTraining.device],
-                    ['训练模式', selectedTraining.mode],
-                    ['混合精度', selectedTraining.amp],
-                    ['数值曲线', selectedTraining.curves],
-                    ['Epoch', selectedTraining.epochs],
-                    ['Learning Rate', selectedTraining.learningRate],
-                    ['Weight Decay', selectedTraining.weightDecay],
-                    ['Batch', selectedTraining.batch],
-                    ['窗口 / 步长', selectedTraining.windowStride],
-                    ['随机种子', selectedTraining.seed],
-                    ['损失模式', selectedTraining.lossMode],
-                    ['模型架构', selected.modelName],
-                    ['Lambda Map', selectedTraining.lambdaMap],
-                    ['Lambda Cons', selectedTraining.lambdaCons],
-                    ['类别权重', selectedTraining.classWeights],
-                    ['岩性段特征', selectedTraining.lithSegments],
-                  ].map(([label, value]) => (
-                    <div key={String(label)} className="bg-white p-3 min-w-0">
-                      <p className="text-[10px] text-slate-400">{label}</p>
-                      <p className="text-sm font-mono mt-1 break-words">{String(value)}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <h3 className="text-sm font-bold text-slate-700">LOWOCV 评估结果</h3>
-                <div className="mt-2 overflow-auto border border-oil-border">
-                  <table className="w-full min-w-[520px] text-sm">
-                    <thead>
-                      <tr className="border-b border-oil-border text-left text-xs text-slate-400">
-                        <th className="px-3 py-2">指标</th><th>均值</th><th>标准差</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {metricRows.map(([label, meanKey, stdKey]) => (
-                        <tr key={label} className="border-b border-slate-100 last:border-b-0">
-                          <td className="px-3 py-2 font-medium">{label}</td>
-                          <td className="font-mono">{Number(selectedMetrics[meanKey] ?? 0).toFixed(4)}</td>
-                          <td className="font-mono">{Number(selectedMetrics[stdKey] ?? 0).toFixed(4)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div>
-                <h3 className="text-sm font-bold text-slate-700 flex items-center gap-2"><FileJson size={16} />数据快照</h3>
-                <div className="mt-2 border border-oil-border divide-y divide-slate-100">
-                  {(selected.manifest?.dataSnapshot ?? []).map((item: any) => <div key={item.datasetId} className="px-3 py-2 text-xs flex justify-between gap-4 min-w-0"><span className="shrink-0">{item.wellName} · #{item.datasetId}</span><span className="font-mono text-slate-400 truncate min-w-0">{item.fileHash}</span></div>)}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                {['manifest.json', 'metrics.json', 'fold_metrics.csv', 'model.pt'].map((file) => (
-                  <SecondaryButton key={file} size="sm" icon={Download} onClick={() => { window.location.href = `/api/models/${selected.id}/download?file=${encodeURIComponent(file)}`; }}>{file}</SecondaryButton>
+                  ['数值曲线', selectedTraining.curves],
+                  ['Epoch', selectedTraining.epochs],
+                  ['Learning Rate', selectedTraining.learningRate],
+                  ['Weight Decay', selectedTraining.weightDecay],
+                  ['Batch', selectedTraining.batch],
+                  ['窗口 / 步长', selectedTraining.windowStride],
+                  ['随机种子', selectedTraining.seed],
+                  ['损失模式', selectedTraining.lossMode],
+                  ['模型架构', selected.modelName],
+                  ['Lambda Map', selectedTraining.lambdaMap],
+                  ['Lambda Cons', selectedTraining.lambdaCons],
+                  ['类别权重', selectedTraining.classWeights],
+                  ['岩性段特征', selectedTraining.lithSegments],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="bg-white p-3 min-w-0">
+                    <p className="text-[10px] uppercase tracking-wider text-slate-400">{label}</p>
+                    <p className="text-sm font-mono mt-1 break-words">{String(value)}</p>
+                  </div>
                 ))}
               </div>
             </div>
+
+            <div>
+              <h3 className="text-sm font-bold text-slate-700">LOWOCV 评估结果</h3>
+              <div className="mt-2 overflow-auto border border-oil-border">
+                <table className="w-full min-w-[520px] text-sm">
+                  <thead>
+                    <tr className="border-b border-oil-border text-left text-xs text-slate-400">
+                      <th className="px-3 py-2">指标</th><th>均值</th><th>标准差</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {metricRows.map(([label, meanKey, stdKey]) => (
+                      <tr key={label} className="border-b border-slate-100 last:border-b-0">
+                        <td className="px-3 py-2 font-medium">{label}</td>
+                        <td className="oil-num font-mono">{Number(selectedMetrics[meanKey] ?? 0).toFixed(4)}</td>
+                        <td className="oil-num font-mono">{Number(selectedMetrics[stdKey] ?? 0).toFixed(4)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-sm font-bold text-slate-700 flex items-center gap-2"><FileJson size={16} />数据快照</h3>
+              <div className="mt-2 border border-oil-border divide-y divide-slate-100">
+                {(selected.manifest?.dataSnapshot ?? []).map((item: any) => <div key={item.datasetId} className="px-3 py-2 text-xs flex justify-between gap-4 min-w-0"><span className="shrink-0">{item.wellName} · #{item.datasetId}</span><span className="font-mono text-slate-400 truncate min-w-0">{item.fileHash}</span></div>)}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {['manifest.json', 'metrics.json', 'fold_metrics.csv', 'model.pt'].map((file) => (
+                <SecondaryButton key={file} size="sm" icon={Download} onClick={() => { window.location.href = `/api/models/${selected.id}/download?file=${encodeURIComponent(file)}`; }}>{file}</SecondaryButton>
+              ))}
+            </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

@@ -45,11 +45,51 @@ button, input, select, textarea { font: inherit; }
   color: var(--oil-ink);
   font-weight: 800;
 }
+/* 眉题：弹窗/面板顶部红色小号大写字距标签（MODEL ARTIFACT 等） */
+.oil-eyebrow {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+  color: var(--oil-red);
+}
+/* 标签 / 版本小芯片：直角、细边、纸面底 */
+.oil-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--oil-border);
+  background: #faf9f7;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #57534e;
+  border-radius: 2px;
+}
+
+/* ── 弹层 / 反馈动效 ────────────────────────────────────────────────── */
+@keyframes oil-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes oil-pop-in { from { opacity: 0; transform: translateY(10px) scale(.985); } to { opacity: 1; transform: none; } }
+@keyframes oil-toast-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+.oil-fade-in { animation: oil-fade-in .16s ease-out both; }
+.oil-pop-in { animation: oil-pop-in .22s cubic-bezier(.2, .8, .3, 1) both; }
+.oil-toast-in { animation: oil-toast-in .2s ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  .oil-fade-in, .oil-pop-in, .oil-toast-in { animation: none; }
+}
 
 /* ── 卡片表面 ───────────────────────────────────────────────────────── */
 .oil-surface {
   background: var(--oil-surface);
   border: 1px solid var(--oil-border);
+  border-radius: 2px;
+  box-shadow: 0 10px 28px rgba(40, 40, 40, .05);
+}
+/* 模态面板：oil-surface + 4px 品牌红顶边（与全局页眉的红色底边呼应）。
+   注意必须写在 .oil-surface 之后，否则 border 简写会吃掉顶边宽度/颜色。 */
+.oil-modal-panel {
+  background: var(--oil-surface);
+  border: 1px solid var(--oil-border);
+  border-top: 4px solid var(--oil-red);
   border-radius: 2px;
   box-shadow: 0 10px 28px rgba(40, 40, 40, .05);
 }

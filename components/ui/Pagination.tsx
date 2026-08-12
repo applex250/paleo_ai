@@ -1,9 +1,10 @@
 import React from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { SecondaryButton } from './OilUI';
 
 /**
- * 分页条（plan §7.2）：「上一页 / 第 x / y 页 · 共 N 条 / 下一页」；边界禁用；
- * total <= limit 时不渲染。
+ * 分页条（plan §7.2）：左侧「第 x–y 条 · 共 N 条」，右侧「上一页 / 页码 / 下一页」；
+ * 边界禁用；total <= limit 时不渲染。置于 SurfaceCard(padded=false) 底部，自带顶部分隔线。
  */
 export interface PaginationProps {
   total: number;
@@ -18,23 +19,25 @@ export const Pagination: React.FC<PaginationProps> = ({ total, limit, offset, on
   const pages = Math.ceil(total / limit);
   const prevOffset = Math.max(0, offset - limit);
   const nextOffset = offset + limit >= total ? null : offset + limit;
+  const rangeStart = offset + 1;
+  const rangeEnd = Math.min(offset + limit, total);
   return (
-    <div className="flex items-center justify-center gap-3 py-4 text-xs text-slate-500">
-      <SecondaryButton size="sm" disabled={offset === 0} onClick={() => onChange(prevOffset)}>
-        上一页
-      </SecondaryButton>
-      <span>
-        第 {page} / {pages} 页 · 共 {total} 条
+    <div className="flex items-center justify-between gap-3 border-t border-oil-border px-5 py-3.5 text-xs text-slate-500">
+      <span className="oil-num">
+        第 {rangeStart}–{rangeEnd} 条 · 共 {total} 条
       </span>
-      {nextOffset === null ? (
-        <SecondaryButton size="sm" disabled>
-          下一页
+      <div className="flex items-center gap-2">
+        <SecondaryButton size="sm" icon={ChevronLeft} disabled={offset === 0} onClick={() => onChange(prevOffset)}>
+          上一页
         </SecondaryButton>
-      ) : (
-        <SecondaryButton size="sm" onClick={() => onChange(nextOffset)}>
+        <span className="oil-chip oil-num">
+          {page} / {pages}
+        </span>
+        <SecondaryButton size="sm" disabled={nextOffset === null} onClick={() => nextOffset !== null && onChange(nextOffset)}>
           下一页
+          <ChevronRight size={16} />
         </SecondaryButton>
-      )}
+      </div>
     </div>
   );
 };

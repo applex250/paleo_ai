@@ -55,8 +55,8 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
         />
         {collapsed ? null : (
           <div className="min-w-0">
-            <span className="block font-bold text-base tracking-tight">油气智能作业平台</span>
-            <span className="text-[10px] text-red-100 tracking-[.14em]">WELL LOG INTELLIGENCE</span>
+            <span className="block font-bold text-base tracking-tight">岩相古地理AI智能服务</span>
+            <span className="text-[10px] text-red-100 tracking-[.14em]">AI Intelligent Service</span>
           </div>
         )}
       </Link>
