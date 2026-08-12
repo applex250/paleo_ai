@@ -6,6 +6,7 @@ export interface FileMeta {
   name: string;
   ext: string;
   sizeText: string;
+  sizeBytes?: number; // 原始字节数（用于汇总统计；单井/地震/切片均有）
   date: string;
   status: number; // 0原始 1未完成 2工作中 3已完成
   statusLabel?: string; // 中文标签（后端统一映射）

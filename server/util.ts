@@ -38,6 +38,7 @@ export const listFiles = (key: FolderKey): FileMeta[] => {
       name: f.replace(/\.[^.]+$/, ''),
       ext,
       sizeText: formatBytes(st.size),
+      sizeBytes: st.size,
       date: st.mtime.toISOString().slice(0, 10),
       status: 0,
       statusLabel: '原始',

@@ -198,8 +198,12 @@ export const createTrainingJob = async (input: {
     }),
   );
 
-export const fetchTrainingJobs = async (): Promise<TrainingJob[]> => {
-  const data = await json<{ jobs: TrainingJob[] }>(await apiFetch('/api/training/jobs'));
+export const fetchTrainingJobs = async (params?: { limit?: number }): Promise<TrainingJob[]> => {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  const data = await json<{ jobs: TrainingJob[] }>(
+    await apiFetch(`/api/training/jobs?${qs.toString()}`),
+  );
   return data.jobs ?? [];
 };
 
