@@ -238,6 +238,9 @@ const ModelRegistry: React.FC = () => {
       await loadModels();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : '删除失败');
+    } finally {
+      // 成功路径也必须复位 busy：否则第一次删除后 busy 永久为 true，
+      // 下一次打开删除确认框会直接卡在「处理中…」（确认/取消/Esc 全部禁用）。
       setBusy(false);
     }
   };
