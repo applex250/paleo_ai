@@ -438,7 +438,7 @@ const ModelRegistry: React.FC = () => {
         open={deleteTarget !== null}
         danger
         title="删除模型"
-        description="将同时删除磁盘上的模型产物文件，训练任务与指标保留。被推理结果引用或已上线的模型无法删除。"
+        description="将同时删除磁盘上的模型产物文件，以及对应的训练任务记录（含训练指标与任务工作区）。被推理结果引用或已上线的模型无法删除。"
         busy={busy}
         onCancel={() => !busy && setDeleteTarget(null)}
         onConfirm={submitDelete}

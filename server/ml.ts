@@ -1,7 +1,7 @@
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { db } from './db';
 import { DATA_DIR } from './util';
 import {
@@ -358,13 +358,13 @@ export const trainingRouter = (): Router => {
     return res.json({ datasets: rows });
   });
 
-  router.post('/formation-groups', (req, res) => {
+  router.post('/formation-groups', async (req, res) => {
     try {
       const project = String(req.body?.project ?? '').trim();
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
-      const result = listFormationGroups(project, datasetIds);
+      const result = await listFormationGroups(project, datasetIds);
       return res.status(result.errors.length ? 400 : 200).json(result);
     } catch (error) {
       return res.status(400).json({ groups: [], errors: [String(error)] });
@@ -756,12 +756,22 @@ export const modelRouter = (): Router => {
   });
 
   // plan §5.4：保护式 DELETE——已上线/被推理引用 → 409；先磁盘后 DB；artifact_dir 须在 TRAINING_ROOT 下。
+  // 级联：模型删除时同步删除其来源训练任务（训练队列记录）及指标/事件/数据集引用/任务工作区。
+  // 模型由训练任务注册且 training_job_id UNIQUE（1:1），不存在多模型共享一个任务的情形。
   router.delete('/:id', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
     const row = db
-      .prepare('SELECT id, artifact_dir AS artifactDir, deployed, created_by AS createdBy FROM model_versions WHERE id = ?')
+      .prepare(
+        'SELECT id, artifact_dir AS artifactDir, deployed, created_by AS createdBy, training_job_id AS trainingJobId FROM model_versions WHERE id = ?',
+      )
       .get(req.params.id) as
-      | { id: string; artifactDir: string; deployed: number; createdBy?: unknown }
+      | {
+          id: string;
+          artifactDir: string;
+          deployed: number;
+          createdBy?: unknown;
+          trainingJobId?: string;
+        }
       | undefined;
     if (!row || !jobRowAccessible({ createdBy: row.createdBy }, scope)) {
       return res.status(404).json({ error: '模型不存在' });
@@ -793,8 +803,49 @@ export const modelRouter = (): Router => {
     } catch (e) {
       return res.status(500).json({ error: `删除模型产物失败：${String(e)}` });
     }
-    db.prepare('DELETE FROM model_versions WHERE id = ?').run(req.params.id);
-    return res.json({ ok: true });
+    // 级联删除来源训练任务：训练队列记录 + 指标 + 事件 + 数据集引用（事务）。
+    const trainingJobId = row.trainingJobId ?? null;
+    let jobWorkspace: string | null = null;
+    if (trainingJobId) {
+      const job = db
+        .prepare('SELECT workspace AS w FROM training_jobs WHERE id = ?')
+        .get(trainingJobId) as { w?: string } | undefined;
+      jobWorkspace = job?.w ?? null;
+    }
+    begin();
+    try {
+      if (trainingJobId) {
+        db.prepare('DELETE FROM training_metrics WHERE job_id = ?').run(trainingJobId);
+        db.prepare('DELETE FROM training_job_datasets WHERE job_id = ?').run(trainingJobId);
+        db.prepare('DELETE FROM ml_job_events WHERE job_id = ?').run(trainingJobId);
+        // 子重试任务的 retry_of 指向被删任务 → 置空，避免悬挂引用。
+        db.prepare('UPDATE training_jobs SET retry_of = NULL WHERE retry_of = ?').run(trainingJobId);
+        db.prepare('DELETE FROM training_jobs WHERE id = ?').run(trainingJobId);
+      }
+      db.prepare('DELETE FROM model_versions WHERE id = ?').run(req.params.id);
+      commit();
+    } catch (error) {
+      rollback();
+      return res.status(500).json({ error: `删除模型记录失败：${String(error)}` });
+    }
+    // 任务工作区清理：仅当位于 TRAINING_ROOT 之下时执行（plan §13.5）；
+    // 失败不回滚已提交的 DB 删除（与推理任务删除一致）。
+    if (
+      jobWorkspace &&
+      path.resolve(jobWorkspace).startsWith(path.resolve(TRAINING_ROOT) + path.sep)
+    ) {
+      try {
+        fs.rmSync(jobWorkspace, { recursive: true, force: true });
+      } catch {
+        /* workspace 缺失/占用则忽略 */
+      }
+    }
+    try {
+      cleanOrphanSnapshots(); // 回收删除数据集引用后产生的孤儿 canonical 快照（plan §12.2.5）
+    } catch {
+      /* 快照清理失败不影响删除结果 */
+    }
+    return res.json({ ok: true, deletedTrainingJobId: trainingJobId });
   });
   return router;
 };
@@ -949,13 +1000,29 @@ export const predictionRouter = (): Router => {
     }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const { limit, offset } = parsePagination(req);
+    // 单查询取全列并在内存做序列化（与 predictionJobRow 输出完全一致），
+    // 替代旧的「先查 id 再逐行 predictionJobRow」N+1 模式（limit=500 时多达 501 次查询）。
     const rows = db
-      .prepare(`SELECT id FROM prediction_jobs ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...params, limit, offset) as Array<{ id: string }>;
+      .prepare(
+        `SELECT id, name, model_version_id AS modelVersionId, status, stage, progress,
+                latest_message AS latestMessage, created_by AS createdBy,
+                created_at AS createdAt, updated_at AS updatedAt, started_at AS startedAt,
+                finished_at AS finishedAt, cancel_requested AS cancelRequested,
+                error, workspace, result_json AS resultJson
+         FROM prediction_jobs ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
     const total = (
       db.prepare(`SELECT COUNT(*) AS n FROM prediction_jobs ${where}`).get(...params) as { n: number }
     ).n;
-    return res.json({ jobs: rows.map((row) => predictionJobRow(row.id)), total, limit, offset });
+    const jobs = rows.map((row) => ({
+      ...row,
+      statusLabel: statusLabel[String(row.status)] ?? row.status,
+      cancelRequested: Boolean(row.cancelRequested),
+      result: parseJson(String(row.resultJson ?? ''), null),
+      resultJson: undefined,
+    }));
+    return res.json({ jobs, total, limit, offset });
   });
   // plan §6.4：批量删除——ids 须为 1-100 个字符串数组；逐项独立成败，始终 200。
   router.post('/jobs/batch-delete', (req, res) => {
@@ -1074,6 +1141,14 @@ const validInternalTokens = (): Set<string> => {
 };
 const DEFAULT_INTERNAL_TOKEN = 'dev-ml-token';
 
+// 常时（timing-safe）比较：对固定长度 sha256 摘要做 timingSafeEqual，避免逐字节提前返回泄露前缀。
+const tokenEquals = (a: string, b: string): boolean => {
+  if (a.length === 0 || b.length === 0) return false;
+  const da = createHash('sha256').update(a).digest();
+  const dbb = createHash('sha256').update(b).digest();
+  return timingSafeEqual(da, dbb);
+};
+
 const internalAuth = (req: Request, res: Response, next: NextFunction): void => {
   const tokens = validInternalTokens();
   const usingDefault =
@@ -1083,7 +1158,8 @@ const internalAuth = (req: Request, res: Response, next: NextFunction): void => 
     return;
   }
   const set = tokens.size > 0 ? tokens : new Set([DEFAULT_INTERNAL_TOKEN]);
-  if (!req.header('X-ML-Token') || !set.has(req.header('X-ML-Token') as string)) {
+  const presented = req.header('X-ML-Token') ?? '';
+  if (!presented || ![...set].some((t) => tokenEquals(t, presented))) {
     res.status(401).json({ error: 'invalid ML token' });
     return;
   }

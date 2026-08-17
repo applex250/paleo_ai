@@ -62,10 +62,13 @@ SELECT model WHERE id
  ├─ COUNT(prediction_jobs WHERE model_version_id=id) > 0 → 409 MODEL_REFERENCED
  ├─ artifact_dir 不在 TRAINING_ROOT 下 → 500 中止
  ├─ fs.rmSync(artifact_dir) 失败 → 500 中止（DB 不动）
- └─ DELETE model_versions WHERE id → 200 { ok: true }
+ ├─ 事务级联删来源训练任务（training_job_id，1:1）：training_metrics /
+ │  training_job_datasets / ml_job_events / 子任务 retry_of 置空 / training_jobs / model_versions
+ ├─ 提交后删任务 workspace（须在 TRAINING_ROOT 下）+ 回收孤儿 canonical 快照
+ └─ 200 { ok: true, deletedTrainingJobId }
 ```
 
-- 训练任务行（`training_jobs`）与 `training_metrics` **保留**；模型删除后既有 retention 保护（`server/index.ts` retentionCandidates 的 `model_versions` 引用检查）自动解除，训练任务可由运维清理回收。
+- **级联删除**：删除模型会同步删除其来源训练任务（训练队列记录）、训练指标、任务事件与任务工作区（模型仅在训练完成后注册，任务恒为终态，`ml:worker` 无需感知）。既有 retention（`server/index.ts` retentionCandidates）仍独立按保留期回收其余任务。
 
 ### 3.2 推理任务 DELETE（事务删行 → 提交 → 删 workspace → 回收孤儿快照）
 

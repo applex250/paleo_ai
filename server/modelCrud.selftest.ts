@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 
 const repo = process.cwd();
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-labeling-model-crud-'));
@@ -62,7 +63,10 @@ insJob('job-referenced', aliceId, '项目A');
 insJob('job-delete', aliceId, '项目A');
 insJob('job-bob', bobId, '项目B');
 
-// 训练指标：DELETE 模型后须保留（验证 job-delete 的 metrics 仍在）
+// 训练指标 + 任务事件：DELETE 模型后须随训练任务级联删除
+db.prepare(
+  `INSERT INTO ml_job_events (job_id, kind, event_json, created_at) VALUES ('job-delete', 'training', '{}', ?)`,
+).run(nowIso());
 const insMetric = (jobId: string) =>
   db
     .prepare(
@@ -252,20 +256,36 @@ try {
   assert.equal(dRefBody.code, 'MODEL_REFERENCED');
   assert.equal(dRefBody.references, 1);
 
-  // ---- 6. DELETE 成功路径 ----
+  // ---- 6. DELETE 成功路径（级联删除对应训练任务/训练队列记录）----
   const deltaDir = path.join(jobsRoot, 'art-model-delete');
   assert.equal(fs.existsSync(deltaDir), true, '删除前 artifact 目录应存在');
   const dOk = await del('model-delete', alice);
   assert.equal(dOk.status, 200, `DELETE 成功应 200（got ${dOk.status}）`);
-  assert.deepEqual(await dOk.json(), { ok: true });
-  assert.equal((await get('/api/models/model-delete', alice)).status, 404, 'DB 行应消失');
+  const dOkBody = (await dOk.json()) as { ok: boolean; deletedTrainingJobId: string | null };
+  assert.equal(dOkBody.ok, true);
+  assert.equal(dOkBody.deletedTrainingJobId, 'job-delete', '响应应带回被级联删除的训练任务 id');
+  assert.equal((await get('/api/models/model-delete', alice)).status, 404, '模型 DB 行应消失');
   assert.equal(fs.existsSync(deltaDir), false, 'artifact 目录应被删除');
-  // training_jobs 行 + training_metrics 保留
-  const jobDetail = (await (await get('/api/training/jobs/job-delete', alice)).json()) as {
-    job: { id: string }; metricsTotal: number;
+  // 训练队列同步删除：任务详情 → 404；列表不再包含该任务
+  assert.equal(
+    (await get('/api/training/jobs/job-delete', alice)).status,
+    404,
+    '对应训练任务行应级联删除',
+  );
+  const jobsList = (await (await get('/api/training/jobs?limit=500', alice)).json()) as {
+    jobs: Array<{ id: string }>;
   };
-  assert.equal(jobDetail.job.id, 'job-delete', '对应训练任务行保留');
-  assert.ok(jobDetail.metricsTotal >= 1, '对应训练指标保留');
+  assert.ok(
+    !jobsList.jobs.some((j) => j.id === 'job-delete'),
+    '训练队列列表不再包含 job-delete',
+  );
+  // 卫星数据级联清零：metrics / events（只读连接直查库）
+  const ro = new DatabaseSync(path.join(dataDir, 'metadata.db'), { readOnly: true });
+  const cnt = (sql: string, p: string) => (ro.prepare(sql).get(p) as { n: number }).n;
+  assert.equal(cnt('SELECT COUNT(*) AS n FROM training_metrics WHERE job_id = ?', 'job-delete'), 0, '训练指标应级联删除');
+  assert.equal(cnt('SELECT COUNT(*) AS n FROM ml_job_events WHERE job_id = ?', 'job-delete'), 0, '任务事件应级联删除');
+  assert.equal(cnt('SELECT COUNT(*) AS n FROM training_job_datasets WHERE job_id = ?', 'job-delete'), 0, '任务数据集引用应级联删除');
+  ro.close();
 
   // ---- 7. alice DELETE bob 的模型 → 404 ----
   const crossDel = await del('model-bob', alice);
