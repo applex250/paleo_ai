@@ -15,9 +15,10 @@ dist-ssr
 # 运行时数据：SQLite 库（含密码 hash / 会话）+ 上传的数据文件，勿提交
 data01/
 
-# 调试产物：Playwright 快照 / 截图，勿提交
+# 调试产物：Playwright 快照 / 截图 / 临时脚本，勿提交
 .playwright-cli/
 output/
+tmp/
 
 # Python / 单井训练运行时
 __pycache__/
