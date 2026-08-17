@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { DATA_DIR, formatBytes } from './util';
 import type { FileMeta } from './types';
 import type { DanjingAccessScope } from './authz';
@@ -17,6 +17,19 @@ db.exec(`
   PRAGMA cache_size = -64000;
   PRAGMA temp_store = MEMORY;
 `);
+
+// 预编译语句缓存：node:sqlite 的 prepare 每次调用都会重新编译 SQL。
+// 每请求热路径（会话校验、RBAC scope、数据集列表）复用同一语句对象，
+// 避免高并发下重复编译的 CPU 开销。语句绑定到本进程唯一的 db 连接，随进程存活。
+const stmtCache = new Map<string, StatementSync>();
+export const cachedPrepare = (sql: string): StatementSync => {
+  let stmt = stmtCache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    stmtCache.set(sql, stmt);
+  }
+  return stmt;
+};
 
 // 标注状态：0原始 1未完成 2工作中 3已完成
 export const STATUS_LABEL: Record<number, string> = {
@@ -456,8 +469,7 @@ export const addProjectMember = (projectId: number, userId: number, role = 'memb
   ).run(projectId, userId, role);
 };
 export const listProjectsForUser = (userId: number): string[] =>
-  (db
-    .prepare(
+  (cachedPrepare(
       `SELECT p.name AS name
        FROM projects p JOIN project_members m ON m.project_id = p.id
        WHERE m.user_id = ? ORDER BY p.id`,
@@ -497,9 +509,9 @@ export const listDanjing = (): FileMeta[] => {
 
 // 按 id 查 stored_file（<id>.xlsx）
 export const getDanjingFile = (id: number): string | null => {
-  const row = db
-    .prepare('SELECT stored_file AS f FROM danjing_dataset WHERE id = ?')
-    .get(id) as { f?: string } | undefined;
+  const row = cachedPrepare('SELECT stored_file AS f FROM danjing_dataset WHERE id = ?').get(
+    id,
+  ) as { f?: string } | undefined;
   return row?.f ?? null;
 };
 
@@ -532,7 +544,7 @@ export const importDanjing = (
 export const deleteDanjing = (id: number): string | null => {
   const file = getDanjingFile(id);
   if (!file) return null;
-  db.prepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
+  cachedPrepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
   try {
     fs.unlinkSync(path.join(DATA_DIR, 'danjing', path.basename(file)));
   } catch {
@@ -554,8 +566,7 @@ const danjingScopeSql = (
 
 export const listDanjingScoped = (s: DanjingAccessScope): FileMeta[] => {
   const { sql, params } = danjingScopeSql(s);
-  const rows = db
-    .prepare(
+  const rows = cachedPrepare(
       `SELECT id, name, size_bytes AS sizeBytes, created_at AS createdAt,
               status, stored_file AS storedFile, project
        FROM danjing_dataset WHERE 1=1${sql} ORDER BY id DESC`,
@@ -585,16 +596,17 @@ export const listDanjingScoped = (s: DanjingAccessScope): FileMeta[] => {
 
 export const getDanjingFileScoped = (id: number, s: DanjingAccessScope): string | null => {
   const { sql, params } = danjingScopeSql(s);
-  const row = db
-    .prepare(`SELECT stored_file AS f FROM danjing_dataset WHERE id = ?${sql}`)
-    .get(id, ...params) as { f?: string } | undefined;
+  const row = cachedPrepare(`SELECT stored_file AS f FROM danjing_dataset WHERE id = ?${sql}`).get(
+    id,
+    ...params,
+  ) as { f?: string } | undefined;
   return row?.f ?? null;
 };
 
 export const deleteDanjingScoped = (id: number, s: DanjingAccessScope): string | null => {
   const file = getDanjingFileScoped(id, s);
   if (!file) return null; // 不存在或无权 → 调用方返回 404
-  db.prepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
+  cachedPrepare('DELETE FROM danjing_dataset WHERE id = ?').run(id);
   try {
     fs.unlinkSync(path.join(DATA_DIR, 'danjing', path.basename(file)));
   } catch {
@@ -622,8 +634,7 @@ export interface FileDatasetMeta {
 
 export const listFileDatasets = (category: string, s: DanjingAccessScope): FileDatasetMeta[] => {
   const { sql, params } = fileScopeSql(s);
-  const rows = db
-    .prepare(
+  const rows = cachedPrepare(
       `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt
        FROM file_dataset WHERE category = ?${sql} ORDER BY id DESC`,
     )
@@ -652,9 +663,9 @@ export const findFileDatasetScoped = (
   s: DanjingAccessScope,
 ): string | null => {
   const { sql, params } = fileScopeSql(s);
-  const row = db
-    .prepare(`SELECT filename FROM file_dataset WHERE category = ? AND filename = ?${sql}`)
-    .get(category, filename, ...params) as { filename?: string } | undefined;
+  const row = cachedPrepare(
+    `SELECT filename FROM file_dataset WHERE category = ? AND filename = ?${sql}`,
+  ).get(category, filename, ...params) as { filename?: string } | undefined;
   return row?.filename ?? null;
 };
 
@@ -679,7 +690,7 @@ export const deleteFileDatasetScoped = (
 ): string | null => {
   const file = findFileDatasetScoped(category, filename, s);
   if (!file) return null;
-  db.prepare(`DELETE FROM file_dataset WHERE category = ? AND filename = ?`).run(category, file);
+  cachedPrepare(`DELETE FROM file_dataset WHERE category = ? AND filename = ?`).run(category, file);
   try {
     fs.unlinkSync(path.join(DATA_DIR, category, path.basename(file)));
   } catch {
@@ -849,7 +860,7 @@ export function generateFaciesHexFromSeq(seq: number, attempt = 0): string {
 }
 
 const selectFaciesByName = () =>
-  db.prepare(`SELECT name, hex, seq FROM facies_color_registry WHERE name = ?`);
+  cachedPrepare(`SELECT name, hex, seq FROM facies_color_registry WHERE name = ?`);
 const selectFaciesHexExists = () =>
   db.prepare(`SELECT 1 AS ok FROM facies_color_registry WHERE hex = ? LIMIT 1`);
 const selectMaxFaciesSeq = () =>

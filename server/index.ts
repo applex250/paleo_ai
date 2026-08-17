@@ -18,7 +18,7 @@ import { runConvert } from './convert';
 import { isValidationFailure } from './convertCore';
 import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
-import { authRouter, requireAuth, bootstrapAuth } from './auth';
+import { authRouter, requireAuth, bootstrapAuth, purgeExpiredSessions } from './auth';
 import { resolveProjectScope, canAccessProject, toDanjingAccessScope } from './authz';
 import { makeUploadLimiter } from './uploadLimiter';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
@@ -90,7 +90,9 @@ app.get('/api/datasets/danjing/:id/summary', async (req, res) => {
   if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) return send(res, 404, { error: '文件不存在' });
   try {
     const XLSX = await import('xlsx');
-    const wb = XLSX.read(fs.readFileSync(fp), { type: 'buffer', cellDates: false });
+    // 异步读文件：几十 MB 的 xlsx 同步 readFileSync 会阻塞事件循环，拖慢所有并发请求。
+    // （XLSX.read 解析本身仍为同步 CPU 工作，受预检/体积上限约束。）
+    const wb = XLSX.read(await fs.promises.readFile(fp), { type: 'buffer', cellDates: false });
     const sheetName = (wb.SheetNames as string[]).find((s) => String(s).includes('测井曲线')) ?? wb.SheetNames[0];
     const ws = sheetName ? wb.Sheets[sheetName] : null;
     if (!ws) return send(res, 200, { wellName: null, columns: [], depthMin: null, depthMax: null, rowCount: 0 });
@@ -459,6 +461,17 @@ const mlSweepTimer = setInterval(() => {
   }
 }, 30_000);
 
+// 过期会话清扫（每 10 分钟）：sessions 表的过期 token 只有被再次携带时才逐条删除，
+// 不主动清理会随登录次数无限增长。
+const sessionPurgeTimer = setInterval(() => {
+  try {
+    const n = purgeExpiredSessions();
+    if (n > 0) console.log(`[auth] 已清理 ${n} 个过期会话`);
+  } catch (error) {
+    console.error('[auth] 会话清扫失败:', error);
+  }
+}, 10 * 60_000);
+
 // 生产：可选静态托管前端产物（默认关，由 Nginx 托管；开发/单进程直连时设 SERVE_STATIC=true）
 if (process.env.SERVE_STATIC === 'true') {
   const dist = path.resolve(process.cwd(), 'dist');
@@ -486,6 +499,7 @@ const shutdown = async (sig: string) => {
   console.log(`[api] 收到 ${sig}，开始优雅关闭...`);
   clearInterval(sweepTimer);
   clearInterval(mlSweepTimer);
+  clearInterval(sessionPurgeTimer);
   server.close(() => console.log('[api] HTTP 已关闭'));
   try {
     await flush();

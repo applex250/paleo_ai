@@ -1,7 +1,7 @@
 // 授权辅助（plan §7 RBAC）：角色判定 + 项目访问范围 + SQL 过滤片段。
 // 设计：admin 可见全部；member 仅可见其所属项目（project_members）内的资源，
 // 以及本人创建（created_by）的资源。资源无权访问时由调用方返回 404（§7.3，不暴露存在性）。
-import { db, listProjectsForUser } from './db';
+import { cachedPrepare, listProjectsForUser } from './db';
 
 export type ProjectScope =
   | { admin: true }
@@ -19,10 +19,10 @@ export const toDanjingAccessScope = (scope: ProjectScope): DanjingAccessScope =>
     ? { admin: true, userId: 0, projects: [] }
     : { admin: false, userId: scope.userId, projects: scope.projects };
 
-/** 查用户角色（session 不载 role，按 id 查库；主键查询，廉价）。 */
+/** 查用户角色（session 不载 role，按 id 查库；主键查询 + cachedPrepare，每请求都会调用）。 */
 export const getUserRole = (userId: number): string =>
   (
-    db.prepare('SELECT role FROM users WHERE id = ?').get(userId) as
+    cachedPrepare('SELECT role FROM users WHERE id = ?').get(userId) as
       | { role?: string }
       | undefined
   )?.role ?? 'member';

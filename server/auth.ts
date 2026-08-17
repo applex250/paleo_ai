@@ -3,7 +3,7 @@
 import express, { Router, type Request, Response, NextFunction } from 'express';
 import { randomBytes, scrypt, timingSafeEqual, type BinaryLike } from 'node:crypto';
 import { promisify } from 'node:util';
-import { db } from './db';
+import { cachedPrepare, db } from './db';
 
 // 扩展 Express 的 Request，注入当前登录用户
 declare module 'express-serve-static-core' {
@@ -248,8 +248,39 @@ export class LoginThrottle {
     return c;
   }
 
+  /**
+   * 惰性清理已完全失效的计数器：ip/user Map 的键（IP/用户名）只增不减，
+   * 登录风暴或大量一次性客户端会让 Map 无限增长（内存泄漏）。
+   * 仅删除「窗口内无失败记录 且 指数退避也不可能再生效」的条目——
+   * 退避最长 maxBackoffSec（默认 300s），超过该时长未再失败的计数器不可能再阻断任何请求。
+   * 低频执行（每分钟至多一次），不影响限流语义。
+   */
+  private lastPruneMs = 0;
+  private pruneStale(now: number): void {
+    const inert = (c: FailCounter, windowMs: number): boolean => {
+      const hasRecentFail = c.fails.some((ts) => ts > now - windowMs);
+      if (hasRecentFail) return false;
+      if (c.consecutive >= this.backoffThreshold) {
+        const sinceLastSec = (now - c.lastFail) / 1000;
+        if (sinceLastSec < this.maxBackoffSec) return false; // 退避仍可能阻断
+      }
+      return true;
+    };
+    for (const [key, c] of this.ip) {
+      if (inert(c, this.ipWindowMs)) this.ip.delete(key);
+    }
+    for (const [key, c] of this.user) {
+      if (inert(c, this.userWindowMs)) this.user.delete(key);
+    }
+  }
+
   /** 返回是否放行；不放行时给出 Retry-After 秒。 */
   check(ip: string, username: string | undefined): { allowed: boolean; retryAfterSec: number } {
+    const t = this.now;
+    if (t - this.lastPruneMs > 60_000) {
+      this.lastPruneMs = t;
+      this.pruneStale(t);
+    }
     const ipRetry = this.blockedFor(this.getCounter(this.ip, ip), this.ipWindowMs, this.ipMax);
     const u = username ? normalizeUsername(username) : '';
     const uRetry = u
@@ -301,12 +332,14 @@ const logAuthEvent = (type: AuthEventType, details: Record<string, unknown>): vo
 };
 
 // ---------- 用户表访问 ----------
+// 用户名按大小写不敏感查找（COLLATE NOCASE）：normalizeUsername 已将登录名规范化为小写，
+// SEED_USER/ADMIN_USERNAME 配置的大小写混合用户名也必须能用任意大小写登录，否则账户“存在却登不进”。
+// users 表行数级为百级，登录频率低（scrypt 占主导），NOCASE 全表比较无性能问题。
 const findUserByName = (
   username: string,
 ): { id: number; username: string; passwordHash: string; displayName?: string } | null => {
-  const row = db
-    .prepare(
-      'SELECT id, username, password_hash AS passwordHash, display_name AS displayName FROM users WHERE username = ?',
+  const row = cachedPrepare(
+      'SELECT id, username, password_hash AS passwordHash, display_name AS displayName FROM users WHERE username = ? COLLATE NOCASE',
     )
     .get(username) as
     | { id: number; username: string; passwordHash: string; displayName?: string }
@@ -317,15 +350,15 @@ const findUserByName = (
 // ---------- 会话表访问 ----------
 export const createSession = (userId: number): string => {
   const token = randomBytes(32).toString('hex');
-  db.prepare(
+  cachedPrepare(
     'INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
   ).run(token, userId, isoNow(), isoPlus(SESSION_TTL_MS));
   return token;
 };
 
 export const getSession = (token: string): AuthUser | null => {
-  const row = db
-    .prepare(
+  // 每个认证请求都会走到这里：使用 cachedPrepare 复用预编译语句。
+  const row = cachedPrepare(
       `SELECT s.user_id AS uid, s.expires_at AS exp,
               u.username AS uname, u.display_name AS dname
        FROM sessions s JOIN users u ON u.id = s.user_id
@@ -334,15 +367,27 @@ export const getSession = (token: string): AuthUser | null => {
     .get(token) as { uid: number; exp: string; uname: string; dname?: string } | undefined;
   if (!row) return null;
   if (new Date(row.exp).getTime() < Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    cachedPrepare('DELETE FROM sessions WHERE token = ?').run(token);
     return null;
   }
   return { id: row.uid, username: row.uname, displayName: row.dname };
 };
 
 export const deleteSession = (token: string): void => {
-  db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  cachedPrepare('DELETE FROM sessions WHERE token = ?').run(token);
 };
+
+/**
+ * 批量清理过期会话。过期 token 只有在持有者恰好再次携带时才被单条删除，
+ * 否则 sessions 表会随登录次数无限增长（7 天 TTL 内累积的所有废弃会话）。
+ * 由 index.ts 定时调用（低频全表删除，sessions 行数千级，代价可忽略）。
+ */
+export const purgeExpiredSessions = (): number =>
+  (
+    cachedPrepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString()) as {
+      changes: number;
+    }
+  ).changes;
 
 // ---------- cookie ----------
 const parseCookies = (h?: string): Record<string, string> => {

@@ -725,20 +725,20 @@ function atomicReplace(targetPath: string, data: Buffer): void {
 }
 
 /** 同批次 xlsx 行删除按 sheet/行倒序，避免行号前移。create 保持原序且在 delete 之后。 */
-function orderOperations(operations: IntervalOpIn[]): IntervalOpIn[] {
-  const deletes: IntervalOpIn[] = [];
-  const creates: IntervalOpIn[] = [];
-  for (const op of operations) {
-    const action = op.action === 'delete' ? 'delete' : 'create';
-    if (action === 'delete') deletes.push(op);
-    else creates.push(op);
+function orderOperations<T extends { op: IntervalOpIn }>(operations: T[]): T[] {
+  const deletes: T[] = [];
+  const creates: T[] = [];
+  for (const item of operations) {
+    const action = item.op.action === 'delete' ? 'delete' : 'create';
+    if (action === 'delete') deletes.push(item);
+    else creates.push(item);
   }
   deletes.sort((a, b) => {
-    const as = a.target?.sheet ?? '';
-    const bs = b.target?.sheet ?? '';
+    const as = a.op.target?.sheet ?? '';
+    const bs = b.op.target?.sheet ?? '';
     if (as !== bs) return as < bs ? 1 : as > bs ? -1 : 0; // sheet 名字典序倒序亦可，主要靠 row
-    const ar = a.target?.row;
-    const br = b.target?.row;
+    const ar = a.op.target?.row;
+    const br = b.op.target?.row;
     if (ar != null && br != null && Number.isFinite(ar) && Number.isFinite(br)) {
       return br - ar; // 行号倒序
     }
@@ -749,11 +749,11 @@ function orderOperations(operations: IntervalOpIn[]): IntervalOpIn[] {
   });
   // 二次：同一 sheet 内仅有 row 的再保证倒序
   deletes.sort((a, b) => {
-    const as = (a.target?.sheet ?? '').trim();
-    const bs = (b.target?.sheet ?? '').trim();
+    const as = (a.op.target?.sheet ?? '').trim();
+    const bs = (b.op.target?.sheet ?? '').trim();
     if (as !== bs) return as.localeCompare(bs);
-    const ar = Number(a.target?.row);
-    const br = Number(b.target?.row);
+    const ar = Number(a.op.target?.row);
+    const br = Number(b.op.target?.row);
     if (Number.isFinite(ar) && Number.isFinite(br)) return br - ar;
     return 0;
   });
@@ -780,15 +780,17 @@ export function applyOps(input: IntervalSaveWorkerIn): IntervalSaveWorkerOut {
   const results: OpResult[] = [];
   let dirty = false;
 
-  // 结果顺序与输入 operations 对齐；执行顺序为 delete(倒序)+create
-  const resultById = new Map<string, OpResult>();
-  const ordered = orderOperations(operations);
+  // 结果顺序与输入 operations 对齐；执行顺序为 delete(倒序)+create。
+  // 结果按输入下标存放（而非 operationId）：同一批次出现重复 operationId 时，
+  // 首个 applied 与后续 duplicate 各自对应正确位置，不会被 Map 覆盖成同一结果。
+  const resultsByIndex = new Map<number, OpResult>();
+  const ordered = orderOperations(operations.map((op, index) => ({ op, index })));
 
   // 先标记 duplicate / 基础校验，再执行
-  for (const op of ordered) {
+  for (const { op, index } of ordered) {
     const id = (op.operationId || '').trim();
     if (!id) {
-      resultById.set(op.operationId || `empty-${resultById.size}`, {
+      resultsByIndex.set(index, {
         operationId: op.operationId || '',
         status: 'error',
         error: '缺少 operationId',
@@ -796,21 +798,21 @@ export function applyOps(input: IntervalSaveWorkerIn): IntervalSaveWorkerOut {
       continue;
     }
     if (applied.has(id)) {
-      resultById.set(id, { operationId: id, status: 'duplicate' });
+      resultsByIndex.set(index, { operationId: id, status: 'duplicate' });
       continue;
     }
     if (!KINDS.has(op.kind)) {
-      resultById.set(id, { operationId: id, status: 'error', error: '非法 kind' });
+      resultsByIndex.set(index, { operationId: id, status: 'error', error: '非法 kind' });
       continue;
     }
     const action: IntervalOpAction = op.action === 'delete' ? 'delete' : 'create';
     if (!(Number.isFinite(op.top) && Number.isFinite(op.bottom)) || op.top >= op.bottom) {
-      resultById.set(id, { operationId: id, status: 'error', error: '顶深必须小于底深' });
+      resultsByIndex.set(index, { operationId: id, status: 'error', error: '顶深必须小于底深' });
       continue;
     }
     const name = (op.name || '').trim();
     if (!name) {
-      resultById.set(id, { operationId: id, status: 'error', error: '名称不能为空' });
+      resultsByIndex.set(index, { operationId: id, status: 'error', error: '名称不能为空' });
       continue;
     }
     try {
@@ -821,9 +823,9 @@ export function applyOps(input: IntervalSaveWorkerIn): IntervalSaveWorkerOut {
       }
       applied.add(id);
       dirty = true;
-      resultById.set(id, { operationId: id, status: 'applied' });
+      resultsByIndex.set(index, { operationId: id, status: 'applied' });
     } catch (e) {
-      resultById.set(id, {
+      resultsByIndex.set(index, {
         operationId: id,
         status: 'error',
         error: e instanceof Error ? e.message : String(e),
@@ -832,11 +834,15 @@ export function applyOps(input: IntervalSaveWorkerIn): IntervalSaveWorkerOut {
   }
 
   // 按输入顺序输出 results
-  for (const op of operations) {
-    const id = (op.operationId || '').trim();
-    const r = resultById.get(id) ?? resultById.get(op.operationId || '');
-    if (r) results.push(r);
-    else results.push({ operationId: op.operationId || '', status: 'error', error: '内部未处理' });
+  for (let index = 0; index < operations.length; index++) {
+    const r = resultsByIndex.get(index);
+    results.push(
+      r ?? {
+        operationId: operations[index]?.operationId || '',
+        status: 'error',
+        error: '内部未处理',
+      },
+    );
   }
 
   if (dirty) {

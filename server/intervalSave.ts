@@ -59,6 +59,11 @@ export async function runIntervalSave(
       clearTimeout(t);
       finish({ ok: false, error: `messageerror: ${e?.message ?? e}` }, w);
     });
+    // worker 未捕获崩溃直接退出（无 'error' 事件）时，若不监听 exit 会挂到 60s 超时才失败。
+    w.once('exit', (code) => {
+      clearTimeout(t);
+      finish({ ok: false, error: `worker 异常退出 (code=${code})` }, null);
+    });
     w.postMessage(payload);
   });
 }
