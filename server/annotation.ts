@@ -23,6 +23,7 @@ import { DATA_DIR } from './util';
 import { enqueue } from './queue';
 import { resolveProjectScope, toDanjingAccessScope } from './authz';
 import { runIntervalSave, type IntervalOpIn, type OpResult } from './intervalSave';
+import { warmFormationCache } from './mlCore';
 
 const LOCK_TTL_MS = 10 * 60 * 1000; // 锁有效期 10 分钟
 const isoPlus = (ms: number): string => new Date(Date.now() + ms).toISOString();
@@ -428,7 +429,12 @@ export const annotationRouter = (): Router => {
       return { ok: true };
     })
       .then((result) => {
-        if (result.ok) return res.json({ ok: true, status: 3, statusLabel: STATUS_LABEL[3] });
+        if (result.ok) {
+          // 空间换时间：标注完成（status→3）后后台预热地层组缓存，
+          // 让 Training 页下拉框首次打开即命中（不阻塞 finish 响应；失败静默）。
+          warmFormationCache(id).catch(() => {});
+          return res.json({ ok: true, status: 3, statusLabel: STATUS_LABEL[3] });
+        }
         return res.status(result.code).json({ error: result.error });
       })
       .catch((e) => res.status(500).json({ error: String(e) }));

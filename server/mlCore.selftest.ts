@@ -97,12 +97,12 @@ try {
     preflightTraining('T', [validA, validB], { ...config, formationGroup: '' }).errors.join('\n'),
     /必须选择一个地层组/,
   );
-  const groups = listFormationGroups('T', [validA, validB]);
+  const groups = await listFormationGroups('T', [validA, validB]);
   assert.equal(groups.errors.length, 0);
   assert.equal(groups.groups.find((group) => group.name === '测试组')?.available, true);
 
   const missingGroup = add('W-B2', { groupName: '其他组' });
-  const partialGroups = listFormationGroups('T', [validA, missingGroup]);
+  const partialGroups = await listFormationGroups('T', [validA, missingGroup]);
   assert.equal(partialGroups.groups.find((group) => group.name === '测试组')?.available, false);
   assert.match(preflightTraining('T', [validA, missingGroup], config).errors.join('\n'), /不存在地层组/);
 

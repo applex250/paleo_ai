@@ -464,15 +464,27 @@ function countWindows(depths: number[], window: number, stride: number): number 
 function workbookSheets(
   row: MlDatasetRow,
   errors: string[],
+  // 可选：调用方已读入的文件字节。传入时跳过磁盘读取（哈希与解析共用同一次 read，
+  // 消除大文件的重复全量读）；不传时行为与原先完全一致。
+  buf?: Buffer,
 ): { workbook: XLSX.WorkBook; actualSheets: Map<RequiredSheetCategory, string>; wellName: string } | null {
-  const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
-  if (!fs.existsSync(filePath)) {
-    errors.push(`${row.name}：源文件不存在`);
-    return null;
+  let bytes: Buffer | null = buf ?? null;
+  if (!bytes) {
+    const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+    if (!fs.existsSync(filePath)) {
+      errors.push(`${row.name}：源文件不存在`);
+      return null;
+    }
+    try {
+      bytes = fs.readFileSync(filePath);
+    } catch (error) {
+      errors.push(`${row.name}：无法读取 XLSX（${String(error)}）`);
+      return null;
+    }
   }
   let workbook: XLSX.WorkBook;
   try {
-    workbook = XLSX.read(fs.readFileSync(filePath), { type: 'buffer', cellDates: false });
+    workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false });
   } catch (error) {
     errors.push(`${row.name}：无法读取 XLSX（${String(error)}）`);
     return null;
@@ -507,8 +519,9 @@ function inspectWorkbook(
   config: MlTrainConfig,
   errors: string[],
   warnings: string[],
+  buf?: Buffer,
 ): WellPreflightSummary | null {
-  const context = workbookSheets(row, errors);
+  const context = workbookSheets(row, errors, buf);
   if (!context) return null;
   const { workbook, actualSheets, wellName } = context;
 
@@ -602,26 +615,173 @@ function inspectWorkbook(
   };
 }
 
-export function listFormationGroups(project: string, datasetIds: number[]): FormationGroupsResult {
+// ---------- 地层组缓存（空间换时间） ----------
+// 背景：Training 页每次勾选井都调 formation-groups；旧实现对每个选中数据集同步整本解析
+// XLSX（实测单文件 0.8–1.9s，阻塞事件循环），只为提取「地层单位道」里几十行区间。
+// 方案：按「文件内容 sha256」为键把每口井的地层提取结果缓存到磁盘 JSON + 进程内 LRU。
+// 源 xlsx 永远只读；标注保存/区间写入改变文件内容 → 哈希变 → 旧条目自然失效。
+const FORMATION_CACHE_DIR = path.join(ML_ROOT, 'formation-cache');
+const FORMATION_CACHE_SCHEMA_VERSION = 1;
+const FORMATION_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const FORMATION_CACHE_EVICT_EVERY = 32;
+const FORMATION_LRU_MAX = 64;
+let formationCacheWrites = 0;
+
+interface FormationCacheEntry {
+  schemaVersion: number;
+  wellName: string;
+  /** 有序「组」区间（top 升序，保序去重前已由 parseNamedIntervals 排序）。 */
+  intervals: Array<{ name: string; top: number; bottom: number }>;
+  /**
+   * 去掉「数据集名」前缀后的完整错误片段（保留原分隔符「：」/「/」），
+   * 组装时以当前 row.name 重新拼接 → 与旧实现逐字一致，且同内容不同名可复用缓存。
+   */
+  errors: string[];
+}
+
+const formationLru = new Map<string, FormationCacheEntry>(); // hash → entry（插入序即 LRU 序）
+const formationInFlight = new Map<string, Promise<FormationCacheEntry | null>>();
+
+const lruGet = (hash: string): FormationCacheEntry | undefined => {
+  const hit = formationLru.get(hash);
+  if (hit) {
+    formationLru.delete(hash);
+    formationLru.set(hash, hit); // 触碰移到队尾
+  }
+  return hit;
+};
+const lruPut = (hash: string, entry: FormationCacheEntry): void => {
+  formationLru.delete(hash);
+  formationLru.set(hash, entry);
+  while (formationLru.size > FORMATION_LRU_MAX) {
+    const oldest = formationLru.keys().next().value as string | undefined;
+    if (oldest == null) break;
+    formationLru.delete(oldest);
+  }
+};
+
+// 结构提取（miss 时执行一次）：语义与旧 listFormationGroups 内联逻辑完全一致——
+// workbookSheets 的全部错误（结构/表头/多井）与「组」区间都保留；错误仅去掉数据集名前缀入缓存。
+function computeFormationEntry(row: MlDatasetRow, buf: Buffer): FormationCacheEntry {
+  const scratchErrors: string[] = [];
+  const context = workbookSheets(row, scratchErrors, buf);
+  const strip = (msg: string): string => (
+    row.name && msg.startsWith(row.name) ? msg.slice(row.name.length) : msg
+  );
+  const errors = scratchErrors.map(strip);
+  if (!context) {
+    return {
+      schemaVersion: FORMATION_CACHE_SCHEMA_VERSION,
+      wellName: row.name,
+      intervals: [],
+      errors,
+    };
+  }
+  const formationSheet = context.actualSheets.get('formation') as string;
+  const intervals = parseNamedIntervals(sheetMatrix(context.workbook, formationSheet), '组', '层号');
+  if (intervals.length === 0) errors.push('：地层单位道没有有效的“组”区间');
+  return {
+    schemaVersion: FORMATION_CACHE_SCHEMA_VERSION,
+    wellName: context.wellName,
+    intervals: intervals.map(({ name, top, bottom }) => ({ name, top, bottom })),
+    errors,
+  };
+}
+
+async function readFormationCacheEntry(
+  row: MlDatasetRow,
+): Promise<FormationCacheEntry | null> {
+  // 读一次文件：哈希与（miss 时的）解析共用同一份字节。
+  const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+  let buf: Buffer;
+  try {
+    buf = await fs.promises.readFile(filePath);
+  } catch {
+    // 与旧 workbookSheets 的「源文件不存在」文案一致（组装时拼前缀）。
+    return {
+      schemaVersion: FORMATION_CACHE_SCHEMA_VERSION,
+      wellName: row.name,
+      intervals: [],
+      errors: ['：源文件不存在'],
+    };
+  }
+  const hash = createHash('sha256').update(buf).digest('hex');
+  const lruHit = lruGet(hash);
+  if (lruHit) return lruHit;
+
+  // 并发去重：同一文件的并行请求共享一次解析。
+  let inflight = formationInFlight.get(hash);
+  if (!inflight) {
+    inflight = (async () => {
+      const cacheFile = path.join(FORMATION_CACHE_DIR, `${hash}.json`);
+      // 磁盘命中（需 schema 版本匹配；损坏/版本不符视同 miss）。
+      try {
+        const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as FormationCacheEntry;
+        if (raw && raw.schemaVersion === FORMATION_CACHE_SCHEMA_VERSION) {
+          return raw;
+        }
+      } catch {
+        /* 损坏条目 → 重算 */
+      }
+      const entry = computeFormationEntry(row, buf);
+      if (entry) {
+        try {
+          fs.mkdirSync(FORMATION_CACHE_DIR, { recursive: true });
+          fs.writeFileSync(cacheFile, JSON.stringify(entry));
+          formationCacheWrites += 1;
+          if (formationCacheWrites % FORMATION_CACHE_EVICT_EVERY === 0) {
+            evictStaleCacheDir(FORMATION_CACHE_DIR, FORMATION_CACHE_TTL_MS);
+          }
+        } catch {
+          /* 缓存写入失败不影响结果 */
+        }
+      }
+      return entry;
+    })();
+    formationInFlight.set(hash, inflight);
+    inflight.finally(() => formationInFlight.delete(hash)).catch(() => {});
+  }
+  const entry = await inflight;
+  if (entry) lruPut(hash, entry);
+  return entry;
+}
+
+/** 标注完成（status→3）后预热某数据集的地层缓存；失败静默（下次请求 miss 兜底）。 */
+export async function warmFormationCache(datasetId: number): Promise<void> {
+  const rows = selectDatasetRows([datasetId]);
+  if (rows.length === 0) return;
+  await readFormationCacheEntry(rows[0]!).catch(() => {});
+}
+
+export async function listFormationGroups(
+  project: string,
+  datasetIds: number[],
+): Promise<FormationGroupsResult> {
   const errors: string[] = [];
   const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
   const rows = selectDatasetRows(ids, { project, completedOnly: true });
   if (!project.trim()) errors.push('项目不能为空');
   if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
-  const perWell = rows.map((row) => {
-    const context = workbookSheets(row, errors);
-    if (!context) return null;
-    const formationSheet = context.actualSheets.get('formation') as string;
-    const intervals = parseNamedIntervals(sheetMatrix(context.workbook, formationSheet), '组', '层号');
-    if (intervals.length === 0) errors.push(`${row.name}：地层单位道没有有效的“组”区间`);
-    const groups = new Map<string, Array<{ top: number; bottom: number }>>();
-    for (const interval of intervals) {
-      const list = groups.get(interval.name) ?? [];
-      list.push({ top: interval.top, bottom: interval.bottom });
-      groups.set(interval.name, list);
-    }
-    return { row, wellName: context.wellName, groups };
-  }).filter((item): item is NonNullable<typeof item> => Boolean(item));
+  // 并行提取（异步 readFile + 缓存命中路径不再阻塞事件循环；miss 解析仍同步 CPU，但每内容至多一次）。
+  const perWell = (
+    await Promise.all(
+      rows.map(async (row) => {
+        const entry = await readFormationCacheEntry(row);
+        if (!entry) return null;
+        for (const fragment of entry.errors) {
+          errors.push(`${row.name}${fragment}`); // 重新拼前缀 → 与旧文案逐字一致
+        }
+        // 与旧行为一致：结构失败/无区间的井不产出分组（空 groups 在后续 filter 中天然不可见）。
+        const groups = new Map<string, Array<{ top: number; bottom: number }>>();
+        for (const interval of entry.intervals) {
+          const list = groups.get(interval.name) ?? [];
+          list.push({ top: interval.top, bottom: interval.bottom });
+          groups.set(interval.name, list);
+        }
+        return { row, wellName: entry.wellName, groups };
+      }),
+    )
+  ).filter((item): item is NonNullable<typeof item> => Boolean(item));
   const names = [...new Set(perWell.flatMap((item) => [...item.groups.keys()]))]
     .sort((a, b) => a.localeCompare(b, 'zh-CN'));
   return {
@@ -703,6 +863,30 @@ export function validatePredictionFormationScope(
 // 文件修改/标注保存（改 <id>.xlsx）/Schema 升级 → 文件哈希或版本变化 → 自动失效（不命中）。
 const PREFLIGHT_CACHE_DIR = path.join(ML_ROOT, 'preflight-cache');
 const PRECHECK_SCHEMA_VERSION = 2;
+// 缓存条目没有引用关系，只能靠时间淘汰：默认保留 14 天，每 32 次写入顺带清扫一次过期文件，
+// 避免 preflight-cache / formation-cache 目录随组合数无限增长。
+const PREFLIGHT_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const PREFLIGHT_CACHE_EVICT_EVERY = 32;
+let preflightCacheWrites = 0;
+const evictStaleCacheDir = (dir: string, ttlMs: number): void => {
+  try {
+    if (!fs.existsSync(dir)) return;
+    const cutoff = Date.now() - ttlMs;
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.json')) continue;
+      const p = path.join(dir, f);
+      try {
+        if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
+      } catch {
+        /* 单个条目清理失败忽略 */
+      }
+    }
+  } catch {
+    /* 清理失败不影响主流程 */
+  }
+};
+const evictStalePreflightCache = (): void =>
+  evictStaleCacheDir(PREFLIGHT_CACHE_DIR, PREFLIGHT_CACHE_TTL_MS);
 
 export function preflightTraining(
   project: string,
@@ -720,10 +904,15 @@ export function preflightTraining(
   if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
 
   // 缓存键：文件内容哈希 + 配置摘要 + Schema 版本 + 项目。
+  // 读一次文件：哈希与（缓存未命中时的）整本解析共用同一份字节（原先各读一次）。
+  const rowBuffers = new Map<number, Buffer>();
   const fileHashes = rows
     .map((r) => {
       try {
-        return sha256File(path.join(DATA_DIR, 'danjing', path.basename(r.storedFile)));
+        const fp = path.join(DATA_DIR, 'danjing', path.basename(r.storedFile));
+        const buf = fs.readFileSync(fp);
+        rowBuffers.set(r.id, buf);
+        return createHash('sha256').update(buf).digest('hex');
       } catch {
         return `missing-${r.id}`;
       }
@@ -745,7 +934,7 @@ export function preflightTraining(
 
   const wells = config.formationGroup
     ? rows
-      .map((row) => inspectWorkbook(row, config, errors, warnings))
+      .map((row) => inspectWorkbook(row, config, errors, warnings, rowBuffers.get(row.id)))
       .filter((x): x is WellPreflightSummary => Boolean(x))
     : [];
   const duplicateWellNames = wells
@@ -769,6 +958,8 @@ export function preflightTraining(
   try {
     fs.mkdirSync(PREFLIGHT_CACHE_DIR, { recursive: true });
     fs.writeFileSync(cacheFile, JSON.stringify(result));
+    preflightCacheWrites += 1;
+    if (preflightCacheWrites % PREFLIGHT_CACHE_EVICT_EVERY === 0) evictStalePreflightCache();
   } catch {
     /* 缓存写入失败不影响预检结果 */
   }
