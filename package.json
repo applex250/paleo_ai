@@ -39,6 +39,7 @@
     "test:retention": "tsx server/retentionCandidates.selftest.ts",
     "test:model-crud": "tsx server/modelCrud.selftest.ts",
     "test:prediction-crud": "tsx server/predictionCrud.selftest.ts",
+    "test:api-gateway": "tsx server/apiGateway.selftest.ts",
     "preview": "vite preview"
   },
   "dependencies": {

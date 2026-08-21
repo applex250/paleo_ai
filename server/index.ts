@@ -13,6 +13,7 @@ import {
   addFileDataset,
   deleteFileDatasetScoped,
   closeDb,
+  db,
 } from './db';
 import { runConvert } from './convert';
 import { isValidationFailure } from './convertCore';
@@ -29,9 +30,15 @@ import {
   sweepMlLeases,
   trainingRouter,
 } from './ml';
+import {
+  apiKeyMgmtRouter,
+  buildMonitoringOverview,
+  externalV1Router,
+} from './apiGateway';
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 2999);
+const serverStartedAt = Date.now();
 const HOST = process.env.HOST ?? (process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0');
 
 // 安全响应头（plan §14.5）：零依赖手动设置。Cookie 安全(HttpOnly/SameSite/Secure)由 auth.ts 控制。
@@ -303,6 +310,41 @@ app.get('/api/ops/metrics', requireAuth, async (req, res) => {
   return send(res, 200, metrics);
 });
 
+// ---- 监控聚合（监控与日志页单请求取全量数据；密钥明细仅管理员）----
+const avgDurationMs = (table: string): number | null => {
+  const rows = db
+    .prepare(
+      `SELECT started_at AS s, finished_at AS f FROM ${table}
+       WHERE status='completed' AND started_at IS NOT NULL AND finished_at IS NOT NULL`,
+    )
+    .all() as Array<{ s: string; f: string }>;
+  if (rows.length === 0) return null;
+  const sum = rows.reduce((acc, r) => acc + (new Date(r.f).getTime() - new Date(r.s).getTime()), 0);
+  return Math.round(sum / rows.length);
+};
+app.get('/api/ops/monitoring', requireAuth, async (req, res) => {
+  const scope = resolveProjectScope(req.user!.id);
+  const mlDir = path.join(DATA_DIR, 'ml');
+  const overview = buildMonitoringOverview(
+    {
+      diskBytes: {
+        data: dirSizeBytes(DATA_DIR),
+        mlSnapshots: dirSizeBytes(path.join(mlDir, 'snapshots')),
+        preflightCache: dirSizeBytes(path.join(mlDir, 'preflight-cache')),
+      },
+      uploadConcurrency: uploadLimiter.active,
+      taskDurationMs: {
+        trainingAvg: avgDurationMs('training_jobs'),
+        predictionAvg: avgDurationMs('prediction_jobs'),
+      },
+      eventLoopLagMs: await eventLoopLagMs(),
+      uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
+    },
+    { admin: scope.admin },
+  );
+  return send(res, 200, overview);
+});
+
 // ---- 保留策略与清理（plan §14.2/§14.3，仅管理员；默认 dryRun）----
 const RETENTION_DAYS = {
   failed: Math.max(0, Number(process.env.ML_RETENTION_FAILED_DAYS ?? 30)),
@@ -440,6 +482,10 @@ app.use('/api/models', requireAuth, modelRouter());
 app.use('/api/prediction', requireAuth, predictionRouter());
 // Worker 内部接口仅使用独立令牌，不使用浏览器会话。
 app.use('/api/internal/ml', mlInternalRouter());
+// 对外推理 API：API 密钥或浏览器会话双通道鉴权（内部自带鉴权/用量记录，勿加 requireAuth）。
+app.use('/api/v1', externalV1Router());
+// API 密钥管理（浏览器会话）。
+app.use('/api/api-keys', requireAuth, apiKeyMgmtRouter());
 
 // 过期锁巡检：每 60s 扫一次，status=2→1 并清锁
 const sweepTimer = setInterval(() => {

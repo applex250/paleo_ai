@@ -19,6 +19,7 @@ data01/
 .playwright-cli/
 output/
 tmp/
+.zcode/
 
 # Python / 单井训练运行时
 __pycache__/

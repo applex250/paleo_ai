@@ -235,6 +235,37 @@ db.exec(`
     ON ml_job_events(job_id, id);
 `);
 
+// 对外推理 API（/api/v1）：密钥与调用用量。密钥仅存 sha256 哈希，明文只在创建时返回一次；
+// usage_log 记录每个 /api/v1 请求（含 401/403 失败），供监控页聚合。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS api_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    key_prefix   TEXT NOT NULL,
+    key_hash     TEXT NOT NULL UNIQUE,
+    created_by   INTEGER NOT NULL,
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at   TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS api_usage_log (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    api_key_id       INTEGER,
+    auth_type        TEXT NOT NULL,
+    method           TEXT NOT NULL,
+    path             TEXT NOT NULL,
+    status_code      INTEGER NOT NULL,
+    duration_ms      INTEGER NOT NULL DEFAULT 0,
+    model_version_id TEXT,
+    job_id           TEXT,
+    error            TEXT,
+    created_at       TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_api_usage_created ON api_usage_log(created_at);
+  CREATE INDEX IF NOT EXISTS idx_api_usage_key ON api_usage_log(api_key_id);
+`);
+
 const migrateMlTrainingColumns = (): void => {
   const cols = db.prepare('PRAGMA table_info(training_jobs)').all() as Array<{ name: string }>;
   if (!cols.some((column) => column.name === 'label_map_json')) {

@@ -92,7 +92,8 @@ const statusLabel: Record<string, string> = {
   canceled: '已取消',
 };
 
-function insertEvent(jobId: string, kind: 'training' | 'prediction', event: unknown): void {
+/** 记录任务事件并唤醒 SSE 订阅者；apiGateway 创建 API 推理任务时复用。 */
+export function insertEvent(jobId: string, kind: 'training' | 'prediction', event: unknown): void {
   db.prepare(
     'INSERT INTO ml_job_events (job_id, kind, event_json, created_at) VALUES (?, ?, ?, ?)',
   ).run(jobId, kind, JSON.stringify(event), now());
