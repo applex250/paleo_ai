@@ -57,6 +57,54 @@ const ParamTable: React.FC<{ rows: Array<[string, string, string, string]> }> = 
   </div>
 );
 
+/** 状态码总览表：一张表覆盖全部 HTTP 状态码（成功 + 错误） */
+const StatusTable: React.FC = () => (
+  <div className="overflow-x-auto border border-oil-border">
+    <table className="w-full text-xs">
+      <thead>
+        <tr className="text-left text-slate-400 border-b border-oil-border bg-stone-50">
+          <th className="px-3 py-2 font-medium">状态码</th>
+          <th className="px-3 py-2 font-medium">含义</th>
+          <th className="px-3 py-2 font-medium">触发场景与处理建议</th>
+        </tr>
+      </thead>
+      <tbody>
+        {([
+          ['200 OK', '成功', [
+            'POST /predict：推理在 waitTimeoutSeconds 内完成，响应含 model / summary / predictions；',
+            'GET /predictions/{jobId}：任务已达终态，completed 返回完整结果（failed / canceled 时附带 error）。',
+          ]],
+          ['202 Accepted', '已受理，处理中', [
+            '任务已创建并进入推理队列，但未在等待期内完成；响应含 jobId / status / progress / pollUrl / pollAfterMs。',
+            '这不是错误：任务会在服务端继续执行，请按 pollAfterMs 间隔轮询 pollUrl 直到 completed / failed / canceled，勿重复提交相同数据（避免占用队列配额）。',
+          ]],
+          ['400 INVALID_INPUT', '请求校验失败', 'wells / rows 数据不合法：缺少模型要求的曲线列、深度或曲线非数值、连续递增深度点不足窗口、井数或行数超上限等；error 字段给出具体井名与行号'],
+          ['401 UNAUTHENTICATED / INVALID_API_KEY', '未认证', '未携带 API 密钥或登录会话，或密钥格式无效；检查请求头 X-API-Key'],
+          ['403 REVOKED_API_KEY / MODEL_FORBIDDEN', '无权访问', '密钥已被吊销；或无权调用目标模型（非本人创建且非管理员）'],
+          ['404 MODEL_NOT_FOUND / JOB_NOT_FOUND', '资源不存在', '模型不存在或未上线（modelVersionId 传 latest 且无任何已上线模型时同样 404）；或轮询的任务不存在 / 无权查看'],
+          ['429 QUEUE_FULL', '队列已满', '推理队列达到容量上限（与平台训练 / 批量推理共享：每用户 4、全局 16 个活跃任务）；稍后重试，或等待已有任务结束'],
+          ['500 INTERNAL', '服务端内部异常', '非调用方数据问题：请稍后重试；若持续出现请联系平台管理员（后端日志记录了具体原因）'],
+        ] as Array<[string, string, string | string[]]>).map(([code, name, desc]) => {
+          const isError = !code.startsWith('2');
+          return (
+            <tr key={code} className="border-b border-slate-100 last:border-b-0 align-top">
+              <td className={`px-3 py-2 font-mono whitespace-nowrap font-medium ${isError ? 'text-red-700' : 'text-emerald-700'}`}>{code}</td>
+              <td className="px-3 py-2 whitespace-nowrap">{name}</td>
+              <td className="px-3 py-2 text-slate-600">
+                {Array.isArray(desc) ? (
+                  <ul className="list-disc pl-4 space-y-1">
+                    {desc.map((d, i) => <li key={i}>{d}</li>)}
+                  </ul>
+                ) : desc}
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  </div>
+);
+
 /** 接口文档页：指导外部调用方正确使用 /api/v1 对外推理服务。 */
 const ApiDocs: React.FC = () => {
   const [models, setModels] = useState<RegisteredModel[]>([]);
@@ -233,21 +281,17 @@ const ApiDocs: React.FC = () => {
   "pollUrl": "/api/v1/predictions/9c1d…",
   "message": "推理仍在进行，请稍后轮询 pollUrl 获取结果"
 }`} />
-          </div>
-          <div>
-            <h4 className="text-sm font-bold text-slate-700 mb-2">错误码</h4>
-            <ParamTable
-              rows={[
-                ['400 INVALID_INPUT', '—', '—', '数据校验失败：缺少曲线列、深度/曲线非数值、连续深度点不足窗口等，error 中给出具体行号'],
-                ['401 INVALID_API_KEY / UNAUTHENTICATED', '—', '—', '密钥无效，或未携带密钥/登录会话'],
-                ['403 REVOKED_API_KEY / MODEL_FORBIDDEN', '—', '—', '密钥已吊销，或无权调用该模型（非本人创建且非管理员）'],
-                ['404 MODEL_NOT_FOUND', '—', '—', '模型不存在或未上线（含 latest 时无任何已上线模型）'],
-                ['429 QUEUE_FULL', '—', '—', '推理队列已满（与平台训练/推理共享配额），请稍后重试'],
-                ['500 INTERNAL', '—', '—', '服务端内部异常（非调用方数据问题）：请稍后重试；若持续出现请联系平台管理员（后端日志有具体原因）'],
-              ]}
-            />
+            <p className="text-xs text-slate-500 mt-2">202 表示任务已受理、仍在推理队列 / 执行中——不是错误，轮询 pollUrl 即可获取最终结果。全部状态码说明见下方「状态码说明」。</p>
           </div>
         </div>
+      </SurfaceCard>
+
+      {/* 状态码总览 */}
+      <SurfaceCard
+        title="状态码说明"
+        description="全部 HTTP 状态码（成功与错误）的触发场景与处理建议，一张表速查。"
+      >
+        <StatusTable />
       </SurfaceCard>
 
       {/* GET /predictions/:id */}
