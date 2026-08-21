@@ -356,13 +356,14 @@ const createApiPredictionJob = (
         created_by, created_at, updated_at, workspace)
        VALUES (?, ?, ?, 'queued', 'queued', 0, '等待 GPU Worker', ?, ?, ?, ?)`,
     ).run(id, jobName, model.id, auth.userId, createdAt, createdAt, workspace);
-    // dataset_id=0 标记 API 合成数据（不指向 danjing_dataset）；project 固定 'api'。
+    // dataset_id 用负数序号（-1、-2…）：prediction_job_datasets 主键为 (job_id, dataset_id)，
+    // 多井若共用 0 会违反唯一约束（曾致多井 500）；负数亦永不与 danjing_dataset 的正整数 ID 冲突。
     const stmt = db.prepare(
       `INSERT INTO prediction_job_datasets
        (job_id, dataset_id, well_name, project, file_hash, snapshot_file)
-       VALUES (?, 0, ?, 'api', ?, ?)`,
+       VALUES (?, ?, ?, 'api', ?, ?)`,
     );
-    for (const e of entries) stmt.run(id, e.well.name, e.fileHash, e.fileName);
+    entries.forEach((e, idx) => stmt.run(id, -(idx + 1), e.well.name, e.fileHash, e.fileName));
     insertEvent(id, 'prediction', { stage: 'queued', progress: 0, message: 'API 推理任务已创建' });
     db.exec('COMMIT');
   } catch (error) {
@@ -552,6 +553,8 @@ export const externalV1Router = (): Router => {
         message: '推理仍在进行，请稍后轮询 pollUrl 获取结果',
       });
     } catch (error) {
+      // 500 兜底：响应不泄露内部细节，但真实异常必须落服务端日志便于排查
+      console.error('[api-gateway] /predict 处理失败:', error);
       res.locals.apiMeta = { error: 'INTERNAL' };
       return res.status(500).json({ code: 'INTERNAL', error: '服务内部错误' });
     }

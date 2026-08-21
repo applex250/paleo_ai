@@ -255,6 +255,21 @@ try {
   assert.equal(accepted.status, 'queued');
   assert.equal(accepted.pollUrl, `/api/v1/predictions/${accepted.jobId}`);
 
+  // 多井（≥2 口）曾因 prediction_job_datasets 主键冲突触发 500，此处回归覆盖
+  r = await predict(
+    {
+      modelVersionId: 'model-alice-dep', waitTimeoutSeconds: 1,
+      wells: [
+        { wellName: 'MW-1', rows: goodRows },
+        { wellName: 'MW-2', rows: goodRows.slice().reverse().map((row) => ({ ...row, 深度: Number(row.深度) + 500 })) },
+      ],
+    },
+    withKey(aliceKey),
+  );
+  assert.equal(r.status, 202, '多井合法输入不应 500');
+  const multi = await json<{ jobId: string }>(r);
+  assert.ok(multi.jobId, '多井 202 应带 jobId');
+
   // 任务对创建者可见（API 任务进入常规推理列表，name 带 API- 前缀）
   const aliceJobs = await json<{ jobs: Array<{ id: string; name: string }> }>(
     await fetch(`${base}/api/prediction/jobs?limit=10`, { headers: { Cookie: alice } }),
@@ -317,7 +332,7 @@ try {
     '401 未认证请求也应留痕',
   );
   assert.ok(monAdmin.events.some((e) => e.kind === 'prediction'), '事件流应包含 API 推理任务事件');
-  assert.equal(monAdmin.queues.prediction.queued, 2, '无 Worker 时两个 API 推理任务应排队中');
+  assert.equal(monAdmin.queues.prediction.queued, 3, '无 Worker 时三个 API 推理任务（单井/多井/会话）应排队中');
 
   const monAlice = await json<{ api: { perKey: unknown[]; admin: boolean } }>(
     await fetch(`${base}/api/ops/monitoring`, { headers: { Cookie: alice } }),
