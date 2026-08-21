@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Database, Download, GitBranch, Info, Loader2, Play, RefreshCw, Square, Terminal, Trash2, Waves } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { AlertTriangle, BookOpen, Check, CheckCircle2, Copy, Database, Download, FlaskConical, GitBranch, Info, KeyRound, Loader2, Play, RefreshCw, Square, Terminal, Trash2, Waves } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, oilInputClass, type BadgeTone } from '../components/ui/OilUI';
 import { Modal } from '../components/ui/Modal';
@@ -19,6 +20,15 @@ import {
   type PredictionJob,
   type RegisteredModel,
 } from '../services/ml';
+import {
+  apiPredict,
+  createApiKey,
+  fetchApiKeys,
+  revokeApiKey,
+  type ApiKeyCreated,
+  type ApiKeySummary,
+  type ApiPredictResponse,
+} from '../services/ops';
 import type { DatasetFile } from '../types';
 
 const tone = (status: string): BadgeTone => {
@@ -94,6 +104,108 @@ const Serving: React.FC = () => {
   const [deleteTarget, setDeleteTarget] = useState<PredictionJob | null>(null);
   const [batchOpen, setBatchOpen] = useState(false);
 
+  // 对外推理 API（API 调用服务）
+  const [apiKeys, setApiKeys] = useState<ApiKeySummary[]>([]);
+  const [keyModalOpen, setKeyModalOpen] = useState(false);
+  const [keyName, setKeyName] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [newKey, setNewKey] = useState<ApiKeyCreated | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<ApiKeySummary | null>(null);
+  const [copied, setCopied] = useState('');
+  const [testOpen, setTestOpen] = useState(false);
+  const [testModelId, setTestModelId] = useState('');
+  const [testCsv, setTestCsv] = useState('');
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<ApiPredictResponse | null>(null);
+  const [testError, setTestError] = useState('');
+
+  const loadApiKeys = useCallback(async () => {
+    try {
+      setApiKeys(await fetchApiKeys());
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const copyText = async (text: string, tag: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(tag);
+      window.setTimeout(() => setCopied(''), 1500);
+    } catch {
+      toast.error('复制失败，请手动选择复制');
+    }
+  };
+
+  const runCreateKey = async (): Promise<void> => {
+    setKeyBusy(true);
+    try {
+      setNewKey(await createApiKey(keyName));
+      setKeyName('');
+      await loadApiKeys();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '生成密钥失败');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const runRevokeKey = async (): Promise<void> => {
+    if (!revokeTarget) return;
+    setKeyBusy(true);
+    try {
+      await revokeApiKey(revokeTarget.id);
+      toast.success('密钥已吊销');
+      setRevokeTarget(null);
+      await loadApiKeys();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '吊销失败');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  /** 快速测试输入：首行为列头（深度,GR,RT…），后续每行一个深度点。 */
+  const parseTestCsv = (text: string): Array<Record<string, number>> => {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) throw new Error('至少需要表头 + 1 行数据');
+    const headers = lines[0]!.split(',').map((h) => h.trim()).filter(Boolean);
+    const rows: Array<Record<string, number>> = [];
+    for (let i = 1; i < lines.length; i++) {
+      const cells = lines[i]!.split(',').map((c) => c.trim());
+      const rec: Record<string, number> = {};
+      headers.forEach((h, idx) => {
+        const v = Number(cells[idx]);
+        if (cells[idx] !== '' && Number.isFinite(v)) rec[h] = v;
+      });
+      rows.push(rec);
+    }
+    return rows;
+  };
+
+  const runApiTest = async (): Promise<void> => {
+    if (!testModelId || !testCsv.trim()) return;
+    setTestBusy(true);
+    setTestError('');
+    setTestResult(null);
+    try {
+      const rows = parseTestCsv(testCsv);
+      const res = await apiPredict({
+        modelVersionId: testModelId,
+        wells: [{ wellName: 'API测试井', rows }],
+        waitTimeoutSeconds: 15,
+      });
+      setTestResult(res);
+    } catch (e) {
+      setTestError(e instanceof Error ? e.message : '调用失败');
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
+  const testModel = deployedModels.find((m) => m.id === testModelId);
+  const testPreview = (testResult?.predictions ?? []).slice(0, 10);
+
   const loadModels = useCallback(async () => {
     try {
       const dep = await fetchModels({ deployed: 1, limit: 500 });
@@ -135,7 +247,13 @@ const Serving: React.FC = () => {
   useEffect(() => {
     loadModels();
     loadDatasets();
-  }, [loadModels, loadDatasets]);
+    loadApiKeys();
+  }, [loadModels, loadDatasets, loadApiKeys]);
+
+  // 打开快速测试时默认选中首个已上线模型
+  useEffect(() => {
+    if (testOpen) setTestModelId((cur) => cur || deployedModels[0]?.id || '');
+  }, [testOpen, deployedModels]);
 
   // 搜索框 300ms 防抖
   useEffect(() => {
@@ -271,7 +389,7 @@ const Serving: React.FC = () => {
       <PageHeader
         title="单井批量推理"
         subtitle="使用已注册模型对平台单井工作簿执行离线推理，生成 CSV 和带 AI 预测道的工作簿副本。"
-        actions={<SecondaryButton icon={RefreshCw} onClick={() => { loadModels(); loadJobs(); }}>刷新</SecondaryButton>}
+        actions={<SecondaryButton icon={RefreshCw} onClick={() => { loadModels(); loadJobs(); loadApiKeys(); }}>刷新</SecondaryButton>}
       />
       {createError && <div className="border-l-4 border-red-600 bg-red-50 px-4 py-3 text-sm text-red-700">{createError}</div>}
 
@@ -313,6 +431,113 @@ const Serving: React.FC = () => {
               ))}
             </div>
             <div className="flex justify-end mt-4"><PrimaryButton icon={Play} disabled={busy || !modelId || datasetIds.length === 0} onClick={create}>{busy ? '创建中…' : '开始批量推理'}</PrimaryButton></div>
+          </div>
+        </div>
+      </SurfaceCard>
+
+      <SurfaceCard
+        title="对外推理 API"
+        description="为外部系统提供已上线模型的 HTTP 推理服务：模型在「模型注册与版本」页上线后立即可被调用，与平台批量推理共用同一 GPU 队列。"
+        headerExtra={
+          <div className="flex flex-wrap items-center gap-2">
+            <Link to="/api-docs"><SecondaryButton size="sm" icon={BookOpen}>接口文档</SecondaryButton></Link>
+            <SecondaryButton size="sm" icon={FlaskConical} onClick={() => { setTestResult(null); setTestError(''); setTestOpen(true); }}>快速测试</SecondaryButton>
+            <PrimaryButton size="sm" icon={KeyRound} onClick={() => { setNewKey(null); setKeyName(''); setKeyModalOpen(true); }}>生成 API 密钥</PrimaryButton>
+          </div>
+        }
+      >
+        <div className="space-y-6">
+          {/* 端点信息 */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-oil-border border border-oil-border">
+            {[
+              ['推理端点', 'POST /api/v1/predict'],
+              ['模型列表', 'GET /api/v1/models'],
+              ['鉴权方式', 'X-API-Key: ak_…'],
+            ].map(([label, value]) => (
+              <div key={label} className="bg-white p-3">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">{label}</p>
+                <p className="font-mono text-xs font-medium mt-1 text-oil-ink break-all">{value}</p>
+              </div>
+            ))}
+          </div>
+
+          {/* 可调用模型 */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-sm font-bold text-slate-700">可调用模型（仅已上线）</h3>
+              <span className="oil-chip oil-num">共 {deployedModels.length} 个</span>
+            </div>
+            <div className="overflow-x-auto border border-oil-border">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-400 border-b border-oil-border bg-stone-50">
+                    <th className="px-3 py-2 font-medium">模型版本 ID（调用时使用）</th>
+                    <th className="px-3 py-2 font-medium">名称</th>
+                    <th className="px-3 py-2 font-medium">算法</th>
+                    <th className="px-3 py-2 font-medium">输入曲线</th>
+                    <th className="px-3 py-2 font-medium">推理范围</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {deployedModels.length === 0 ? (
+                    <tr><td colSpan={5} className="px-3 py-6 text-center text-slate-400">暂无已上线模型；训练完成并在模型注册页上线后即可在此调用。</td></tr>
+                  ) : deployedModels.map((m) => (
+                    <tr key={m.id} className="border-b border-slate-100 last:border-b-0">
+                      <td className="px-3 py-2 font-mono whitespace-nowrap">
+                        {m.id}
+                        <button type="button" onClick={() => copyText(m.id, m.id)} className="ml-2 text-slate-400 hover:text-oil-red align-middle" aria-label="复制模型 ID" title="复制模型 ID">
+                          {copied === m.id ? <Check size={12} className="inline text-emerald-600" /> : <Copy size={12} className="inline" />}
+                        </button>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">{m.name} · {m.version}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">{m.modelName}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">{Array.isArray(m.manifest?.config?.num_feats) ? m.manifest.config.num_feats.join('、') : '—'}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">{m.manifest?.trainingScope?.name || '历史全井'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* API 密钥管理 */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-sm font-bold text-slate-700">API 密钥</h3>
+              <span className="text-xs text-slate-400">密钥仅创建时完整展示一次；吊销后立即失效</span>
+            </div>
+            <div className="overflow-x-auto border border-oil-border">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-400 border-b border-oil-border bg-stone-50">
+                    <th className="px-3 py-2 font-medium">名称</th>
+                    <th className="px-3 py-2 font-medium">密钥前缀</th>
+                    <th className="px-3 py-2 font-medium">创建时间</th>
+                    <th className="px-3 py-2 font-medium">最近使用</th>
+                    <th className="px-3 py-2 font-medium">调用量（24h / 累计）</th>
+                    <th className="px-3 py-2 font-medium">状态</th>
+                    <th className="px-3 py-2 font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {apiKeys.length === 0 ? (
+                    <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-400">尚无 API 密钥；点击右上角「生成 API 密钥」创建。</td></tr>
+                  ) : apiKeys.map((k) => (
+                    <tr key={k.id} className="border-b border-slate-100 last:border-b-0">
+                      <td className="px-3 py-2 font-medium whitespace-nowrap">{k.name}{k.createdByUsername ? <span className="text-slate-400 ml-1">（{k.createdByUsername}）</span> : null}</td>
+                      <td className="px-3 py-2 font-mono">{k.keyPrefix}…</td>
+                      <td className="px-3 py-2 whitespace-nowrap">{new Date(k.createdAt).toLocaleString()}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</td>
+                      <td className="px-3 py-2 oil-num whitespace-nowrap">{k.callCount24h} / {k.callCount}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">{k.revoked ? <StatusBadge tone="danger">已吊销</StatusBadge> : <StatusBadge tone="success">有效</StatusBadge>}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {!k.revoked && <SecondaryButton size="sm" className="border-red-200 text-red-700 hover:bg-red-50" onClick={() => setRevokeTarget(k)}>吊销</SecondaryButton>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </SurfaceCard>
@@ -480,6 +705,130 @@ const Serving: React.FC = () => {
           </div>
         </Modal>
       )}
+      {/* 生成 API 密钥弹窗：创建后完整密钥仅展示一次 */}
+      <Modal
+        open={keyModalOpen}
+        onClose={() => !keyBusy && setKeyModalOpen(false)}
+        eyebrow="API ACCESS"
+        title={newKey ? '密钥已生成' : '生成 API 密钥'}
+        subtitle={newKey ? newKey.keyPrefix : '为外部调用方签发推理服务凭据'}
+        closable={!keyBusy}
+      >
+        {newKey ? (
+          <div className="space-y-4">
+            <div className="border-l-4 border-l-oil-gold bg-yellow-50 px-4 py-3 text-xs text-yellow-800">
+              完整密钥仅此一次展示，请立即复制并妥善保存；平台只保存其哈希，丢失后只能吊销重建。
+            </div>
+            <div className="flex items-center gap-2 border border-oil-border bg-stone-50 px-3 py-2.5">
+              <code className="flex-1 font-mono text-xs break-all">{newKey.key}</code>
+              <SecondaryButton size="sm" icon={copied === 'newkey' ? Check : Copy} onClick={() => copyText(newKey.key, 'newkey')}>{copied === 'newkey' ? '已复制' : '复制'}</SecondaryButton>
+            </div>
+            <p className="text-xs text-slate-500">调用示例：<code className="font-mono">X-API-Key: {newKey.keyPrefix}…</code>（详见<Link to="/api-docs" className="text-oil-red underline underline-offset-2 ml-1">接口文档</Link>）</p>
+            <div className="flex justify-end"><PrimaryButton onClick={() => setKeyModalOpen(false)}>我已保存，关闭</PrimaryButton></div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-500 block mb-1.5">密钥名称（便于识别调用方）</span>
+              <input value={keyName} onChange={(e) => setKeyName(e.target.value)} placeholder="例如：生产系统对接" className={inputClass} maxLength={64} />
+            </label>
+            <div className="flex justify-end gap-2">
+              <SecondaryButton onClick={() => setKeyModalOpen(false)}>取消</SecondaryButton>
+              <PrimaryButton icon={KeyRound} disabled={keyBusy || !keyName.trim()} onClick={runCreateKey}>{keyBusy ? '生成中…' : '生成密钥'}</PrimaryButton>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* 吊销密钥确认 */}
+      <ConfirmDialog
+        open={revokeTarget !== null}
+        danger
+        title={`吊销密钥「${revokeTarget?.name ?? ''}」`}
+        description="吊销后使用该密钥的调用将立即被拒绝（403），不可恢复。"
+        busy={keyBusy}
+        onCancel={() => !keyBusy && setRevokeTarget(null)}
+        onConfirm={runRevokeKey}
+      />
+
+      {/* 对外推理 API 快速测试（走浏览器会话调真实对外端点） */}
+      <Modal
+        open={testOpen}
+        onClose={() => !testBusy && setTestOpen(false)}
+        width="xl"
+        eyebrow="API QUICK TEST"
+        title="对外推理 API 快速测试"
+        subtitle="POST /api/v1/predict"
+        closable={!testBusy}
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <label className="block">
+              <span className="text-xs font-medium text-slate-500 block mb-1.5">模型（仅已上线）</span>
+              <select value={testModelId} onChange={(e) => setTestModelId(e.target.value)} disabled={deployedModels.length === 0} className={inputClass}>
+                {deployedModels.length === 0 ? <option value="">暂无已上线模型</option> : deployedModels.map((m) => <option value={m.id} key={m.id}>{m.name} · {m.version}</option>)}
+              </select>
+            </label>
+            <div className="text-xs text-slate-500 self-end pb-2">
+              需要的输入列：
+              <span className="font-mono text-slate-700 ml-1">
+                {['深度', ...(Array.isArray(testModel?.manifest?.config?.num_feats) ? testModel.manifest.config.num_feats as string[] : [])].join('、') || '深度'}
+              </span>
+              （连续深度点 ≥ 窗口 {Number(testModel?.manifest?.config?.window ?? 0) || '—'}）
+            </div>
+          </div>
+          <label className="block">
+            <span className="text-xs font-medium text-slate-500 block mb-1.5">测井数据（CSV：首行列头，其后每行一个深度点）</span>
+            <textarea
+              value={testCsv}
+              onChange={(e) => setTestCsv(e.target.value)}
+              disabled={testBusy}
+              placeholder={'深度,GR,RT\n2310.0,85.2,12.3\n2310.125,86.1,12.5\n…'}
+              className={`${inputClass} font-mono text-xs h-40 resize-y`}
+            />
+          </label>
+          {testError && <div className="border-l-4 border-red-600 bg-red-50 px-4 py-3 text-sm text-red-700">{testError}</div>}
+          {testResult && (
+            <div className="border border-oil-border divide-y divide-slate-100">
+              <div className="flex flex-wrap gap-x-6 gap-y-1 px-4 py-3 text-xs">
+                <span>状态：<StatusBadge tone={testResult.status === 'completed' ? 'success' : 'info'}>{testResult.status}</StatusBadge></span>
+                {testResult.summary && <>
+                  <span className="oil-num">井数 {testResult.summary.wellCount ?? '—'}</span>
+                  <span className="oil-num">深度点 {testResult.summary.rowCount ?? '—'}</span>
+                  <span className="oil-num">平均置信度 {testResult.summary.meanConfidence != null ? Number(testResult.summary.meanConfidence).toFixed(4) : '—'}</span>
+                </>}
+                <span className="font-mono text-slate-400">jobId: {testResult.jobId}</span>
+              </div>
+              {testResult.status === 'completed' ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead><tr className="text-left text-slate-400 bg-stone-50"><th className="px-3 py-2 font-medium">井号</th><th>深度</th><th>预测微相</th><th>置信度</th></tr></thead>
+                    <tbody>
+                      {testPreview.map((p, i) => (
+                        <tr key={i} className="border-t border-slate-100">
+                          <td className="px-3 py-1.5">{p.wellName ?? '—'}</td>
+                          <td className="oil-num">{p.depth ?? '—'}</td>
+                          <td>{p.label ?? '—'}</td>
+                          <td className="oil-num">{p.confidence != null ? Number(p.confidence).toFixed(4) : '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {(testResult.predictions?.length ?? 0) > testPreview.length && (
+                    <p className="px-3 py-2 text-[11px] text-slate-400">仅预览前 {testPreview.length} 行，共 {testResult.predictions?.length ?? 0} 行。</p>
+                  )}
+                </div>
+              ) : (
+                <p className="px-4 py-3 text-xs text-slate-500">{testResult.message ?? testResult.latestMessage ?? '推理仍在排队/进行中，稍后可在上方任务列表或通过轮询接口获取结果。'}</p>
+              )}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <SecondaryButton onClick={() => { setTestCsv(''); setTestResult(null); setTestError(''); }} disabled={testBusy}>清空</SecondaryButton>
+            <PrimaryButton icon={Play} disabled={testBusy || !testModelId || !testCsv.trim()} onClick={runApiTest}>{testBusy ? '调用中…（最长等待 15s）' : '发送测试请求'}</PrimaryButton>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

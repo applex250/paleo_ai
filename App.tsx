@@ -17,6 +17,7 @@ const ModelRegistry = lazy(() => import('./pages/ModelRegistry'));
 const Evaluation = lazy(() => import('./pages/Evaluation'));
 const Serving = lazy(() => import('./pages/Serving'));
 const Monitoring = lazy(() => import('./pages/Monitoring'));
+const ApiDocs = lazy(() => import('./pages/ApiDocs'));
 
 const PageFallback: React.FC = () => (
   <div className="flex items-center justify-center h-96 text-slate-400 text-sm">加载中…</div>
@@ -93,6 +94,7 @@ const App: React.FC = () => {
           <Route path="models" element={lazyRoute(ModelRegistry)} />
           <Route path="serving" element={lazyRoute(Serving)} />
           <Route path="monitoring" element={lazyRoute(Monitoring)} />
+          <Route path="api-docs" element={lazyRoute(ApiDocs)} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

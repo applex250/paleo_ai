@@ -1,0 +1,348 @@
+
+import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AlertTriangle, BookOpen, Check, Copy, KeyRound, Server, ShieldCheck } from 'lucide-react';
+import { PageHeader, SecondaryButton, StatusBadge, SurfaceCard } from '../components/ui/OilUI';
+import { fetchModels, type RegisteredModel } from '../services/ml';
+
+/** 代码块 + 复制按钮 */
+const CodeBlock: React.FC<{ code: string; language?: string }> = ({ code, language }) => {
+  const [copied, setCopied] = useState(false);
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* 剪贴板不可用时手动选择 */
+    }
+  };
+  return (
+    <div className="relative border border-[#35332f] bg-[#1d1c1a]">
+      <div className="flex items-center justify-between px-4 py-2 border-b border-[#35332f]">
+        <span className="text-[10px] tracking-[.14em] text-stone-500 uppercase">{language ?? 'text'}</span>
+        <button type="button" onClick={copy} className="flex items-center gap-1 text-xs text-stone-400 hover:text-oil-gold" aria-label="复制代码">
+          {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+          {copied ? '已复制' : '复制'}
+        </button>
+      </div>
+      <pre className="p-4 overflow-x-auto text-xs leading-5 text-stone-200 font-mono whitespace-pre">{code}</pre>
+    </div>
+  );
+};
+
+/** 参数表 */
+const ParamTable: React.FC<{ rows: Array<[string, string, string, string]> }> = ({ rows }) => (
+  <div className="overflow-x-auto border border-oil-border">
+    <table className="w-full text-xs">
+      <thead>
+        <tr className="text-left text-slate-400 border-b border-oil-border bg-stone-50">
+          <th className="px-3 py-2 font-medium">参数</th>
+          <th className="px-3 py-2 font-medium">类型</th>
+          <th className="px-3 py-2 font-medium">必填</th>
+          <th className="px-3 py-2 font-medium">说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([name, type, required, desc]) => (
+          <tr key={name} className="border-b border-slate-100 last:border-b-0">
+            <td className="px-3 py-2 font-mono whitespace-nowrap">{name}</td>
+            <td className="px-3 py-2 text-slate-500 whitespace-nowrap">{type}</td>
+            <td className="px-3 py-2 whitespace-nowrap">{required}</td>
+            <td className="px-3 py-2 text-slate-600">{desc}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+);
+
+/** 接口文档页：指导外部调用方正确使用 /api/v1 对外推理服务。 */
+const ApiDocs: React.FC = () => {
+  const [models, setModels] = useState<RegisteredModel[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const baseUrl = `${window.location.origin}/api/v1`;
+
+  useEffect(() => {
+    fetchModels({ deployed: 1, limit: 100 })
+      .then((res) => setModels(res.models ?? []))
+      .catch(() => setModels([]))
+      .finally(() => setLoaded(true));
+  }, []);
+
+  const sampleModel = models[0];
+  const sampleCurves = sampleModel && Array.isArray(sampleModel.manifest?.config?.num_feats)
+    ? (sampleModel.manifest.config.num_feats as string[])
+    : ['GR', 'RT'];
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="接口文档"
+        subtitle="对外推理 API 使用说明：认证方式、请求格式、响应结构与错误码。"
+      />
+
+      {/* 概览 */}
+      <SurfaceCard title="快速开始" description="三步完成一次推理调用：获取密钥 → 查模型 ID → 提交数据。">
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-oil-border border border-oil-border">
+            {[
+              ['Base URL', baseUrl],
+              ['认证方式', 'X-API-Key: ak_…（或 Authorization: Bearer ak_…）'],
+              ['可调用范围', '仅「已上线」模型；新模型上线后立即可调'],
+            ].map(([label, value]) => (
+              <div key={label} className="bg-white p-3">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">{label}</p>
+                <p className="font-mono text-xs font-medium mt-1 text-oil-ink break-all">{value}</p>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-sm">
+            <span className="flex items-center gap-2 text-slate-600">
+              <KeyRound size={15} className="text-oil-red" />
+              密钥在 <Link to="/serving" className="text-oil-red underline underline-offset-2">推理服务 → 对外推理 API</Link> 页生成（完整密钥仅展示一次）
+            </span>
+            <span className="flex items-center gap-2 text-slate-600">
+              <ShieldCheck size={15} className="text-oil-gold" />
+              普通成员的密钥只能调用本人训练的模型；管理员密钥可调用全部已上线模型
+            </span>
+          </div>
+        </div>
+      </SurfaceCard>
+
+      {/* 当前可调用模型 */}
+      <SurfaceCard
+        title="当前已上线模型"
+        description="以下模型的 ID 可直接用于 predict 请求的 modelVersionId 字段。"
+        headerExtra={<StatusBadge tone="success">{models.length} 个可调用</StatusBadge>}
+      >
+        <div className="overflow-x-auto border border-oil-border">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-left text-slate-400 border-b border-oil-border bg-stone-50">
+                <th className="px-3 py-2 font-medium">模型版本 ID（modelVersionId）</th>
+                <th className="px-3 py-2 font-medium">名称</th>
+                <th className="px-3 py-2 font-medium">算法</th>
+                <th className="px-3 py-2 font-medium">需要提交的曲线列</th>
+                <th className="px-3 py-2 font-medium">推理范围</th>
+                <th className="px-3 py-2 font-medium">窗口</th>
+              </tr>
+            </thead>
+            <tbody>
+              {!loaded ? (
+                <tr><td colSpan={6} className="px-3 py-5 text-center text-slate-400">加载中…</td></tr>
+              ) : models.length === 0 ? (
+                <tr><td colSpan={6} className="px-3 py-5 text-center text-slate-400">暂无已上线模型；训练完成后在「模型注册与版本」页上线即可。</td></tr>
+              ) : models.map((m) => (
+                <tr key={m.id} className="border-b border-slate-100 last:border-b-0">
+                  <td className="px-3 py-2 font-mono break-all">{m.id}</td>
+                  <td className="px-3 py-2 whitespace-nowrap">{m.name} · {m.version}</td>
+                  <td className="px-3 py-2 whitespace-nowrap">{m.modelName}</td>
+                  <td className="px-3 py-2 font-mono whitespace-nowrap">深度、{Array.isArray(m.manifest?.config?.num_feats) ? (m.manifest.config.num_feats as string[]).join('、') : '—'}</td>
+                  <td className="px-3 py-2 whitespace-nowrap">{m.manifest?.trainingScope?.name || '历史全井'}</td>
+                  <td className="px-3 py-2 oil-num">{Number(m.manifest?.config?.window ?? 0) || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </SurfaceCard>
+
+      {/* GET /models */}
+      <SurfaceCard title="获取可调用模型列表" description="GET /models — 返回当前账号可调用的全部已上线模型及其输入要求。">
+        <div className="space-y-3">
+          <CodeBlock language="bash" code={`curl -H "X-API-Key: ak_你的密钥" ${baseUrl}/models`} />
+          <CodeBlock language="json" code={`{
+  "total": 1,
+  "models": [
+    {
+      "id": "3f2a…（模型版本 ID，调用 predict 时使用）",
+      "name": "沙一组微相识别",
+      "version": "v20260821103000",
+      "algorithm": "cnnlstm",
+      "inputSchema": {
+        "formationGroup": "沙一组",
+        "curves": ["GR", "RT"],
+        "window": 17,
+        "labels": ["浊流砂岩", "分流河道", …]
+      },
+      "metrics": { "meanAccuracy": 0.912, "meanMacroF1": 0.884 },
+      "createdAt": "2026-08-20T10:30:00.000Z"
+    }
+  ]
+}`} />
+        </div>
+      </SurfaceCard>
+
+      {/* POST /predict */}
+      <SurfaceCard title="执行推理" description="POST /predict — 提交单井测井数据，同步等待结果；超时返回 202 与轮询地址。">
+        <div className="space-y-4">
+          <ParamTable
+            rows={[
+              ['modelVersionId', 'string', '否', '目标模型版本 ID；缺省或传 "latest" 表示最新上线的模型'],
+              ['waitTimeoutSeconds', 'number', '否', '同步等待秒数，1–120，默认 30；超时未完成返回 202'],
+              ['wells', 'array', '是', '单井数组，最多 50 口；每口一个工作簿'],
+              ['wells[].wellName', 'string', '否', '井名（用于结果区分），缺省为 well-1、well-2…'],
+              ['wells[].rows', 'array', '是', '深度点数组，每行一个对象：{ "深度": 2310.0, "GR": 85.2, "RT": 12.3 }，键名须与模型 inputSchema.curves 一致'],
+            ]}
+          />
+          <CodeBlock language="bash" code={`curl -X POST ${baseUrl}/predict \\
+  -H "X-API-Key: ak_你的密钥" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "modelVersionId": "3f2a…（可省略，默认最新上线模型）",
+    "waitTimeoutSeconds": 30,
+    "wells": [
+      {
+        "wellName": "W-101",
+        "rows": [
+          { "深度": 2310.000, "${sampleCurves[0]}": 85.2, "${sampleCurves[1] ?? 'RT'}": 12.3 },
+          { "深度": 2310.125, "${sampleCurves[0]}": 86.1, "${sampleCurves[1] ?? 'RT'}": 12.5 }
+        ]
+      }
+    ]
+  }'`} />
+          <p className="text-xs text-slate-500">
+            示例中仅展示 2 个深度点；实际调用请提交连续完整井段，且每口井的连续递增深度点数须不小于模型窗口（inputSchema.window）。
+          </p>
+          <div>
+            <h4 className="text-sm font-bold text-slate-700 mb-2">200 响应（等待期内完成）</h4>
+            <CodeBlock language="json" code={`{
+  "jobId": "9c1d…",
+  "status": "completed",
+  "model": { "id": "3f2a…", "name": "沙一组微相识别", "version": "v…", "algorithm": "cnnlstm" },
+  "summary": {
+    "wellCount": 1, "rowCount": 4800, "meanConfidence": 0.8741,
+    "formationGroup": "沙一组",
+    "classCounts": { "浊流砂岩": 2100, "分流河道": 1700 },
+    "perWell": [{ "wellName": "W-101", "rowCount": 4800, "meanConfidence": 0.8741 }]
+  },
+  "predictions": [
+    { "wellName": "W-101", "depth": 2310.0, "label": "浊流砂岩", "confidence": 0.9312 },
+    { "wellName": "W-101", "depth": 2310.125, "label": "浊流砂岩", "confidence": 0.9287 }
+  ]
+}`} />
+          </div>
+          <div>
+            <h4 className="text-sm font-bold text-slate-700 mb-2">202 响应（超时未完成，转为轮询）</h4>
+            <CodeBlock language="json" code={`{
+  "jobId": "9c1d…",
+  "status": "predicting",
+  "progress": 45,
+  "pollAfterMs": 2000,
+  "pollUrl": "/api/v1/predictions/9c1d…",
+  "message": "推理仍在进行，请稍后轮询 pollUrl 获取结果"
+}`} />
+          </div>
+          <div>
+            <h4 className="text-sm font-bold text-slate-700 mb-2">错误码</h4>
+            <ParamTable
+              rows={[
+                ['400 INVALID_INPUT', '—', '—', '数据校验失败：缺少曲线列、深度/曲线非数值、连续深度点不足窗口等，error 中给出具体行号'],
+                ['401 INVALID_API_KEY / UNAUTHENTICATED', '—', '—', '密钥无效，或未携带密钥/登录会话'],
+                ['403 REVOKED_API_KEY / MODEL_FORBIDDEN', '—', '—', '密钥已吊销，或无权调用该模型（非本人创建且非管理员）'],
+                ['404 MODEL_NOT_FOUND', '—', '—', '模型不存在或未上线（含 latest 时无任何已上线模型）'],
+                ['429 QUEUE_FULL', '—', '—', '推理队列已满（与平台训练/推理共享配额），请稍后重试'],
+              ]}
+            />
+          </div>
+        </div>
+      </SurfaceCard>
+
+      {/* GET /predictions/:id */}
+      <SurfaceCard title="查询推理结果" description="GET /predictions/{jobId} — 202 场景下轮询任务状态；完成后返回与 200 相同的结果结构。">
+        <div className="space-y-3">
+          <CodeBlock language="bash" code={`curl -H "X-API-Key: ak_你的密钥" ${baseUrl}/predictions/9c1d…`} />
+          <CodeBlock language="json" code={`{
+  "jobId": "9c1d…",
+  "status": "predicting",     // queued / preprocessing / predicting / completed / failed / canceled
+  "progress": 45,
+  "latestMessage": "使用 cnnlstm 执行批量推理"
+}
+
+// status=completed 后返回与 POST /predict 的 200 相同结构（含 summary 与 predictions）
+// status=failed 时附带 error 字段说明失败原因`} />
+        </div>
+      </SurfaceCard>
+
+      {/* 调用示例 */}
+      <SurfaceCard title="完整调用示例" description="以 Python 为例：读取 CSV 测井数据 → 调用推理 → 导出预测结果。">
+        <div className="space-y-4">
+          <CodeBlock language="python" code={`import csv, json, time, urllib.request
+
+BASE = "${baseUrl}"                      # 平台地址 + /api/v1
+KEY = "ak_你的密钥"                        # 推理服务页生成
+MODEL_ID = None                            # None = 最新上线模型；也可填模型版本 ID
+
+def load_wells(path):
+    rows = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            rows.append({k: float(v) for k, v in r.items()})
+    return rows
+
+def predict(well_name, rows):
+    body = json.dumps({
+        "modelVersionId": MODEL_ID or "latest",
+        "waitTimeoutSeconds": 30,
+        "wells": [{"wellName": well_name, "rows": rows}],
+    }).encode()
+    req = urllib.request.Request(
+        f"{BASE}/predict", data=body,
+        headers={"X-API-Key": KEY, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req) as resp:
+        result = json.loads(resp.read())
+    # 202：任务仍在进行，按 pollUrl 轮询
+    while result.get("status") not in ("completed", "failed", "canceled"):
+        time.sleep(result.get("pollAfterMs", 2000) / 1000)
+        with urllib.request.urlopen(urllib.request.Request(
+            f"{BASE}{result['pollUrl']}", headers={"X-API-Key": KEY},
+        )) as resp:
+            result = json.loads(resp.read())
+    if result["status"] != "completed":
+        raise RuntimeError(result.get("error", "推理失败"))
+    return result
+
+if __name__ == "__main__":
+    result = predict("W-101", load_wells("input_curves.csv"))
+    print("平均置信度:", result["summary"]["meanConfidence"])
+    with open("predictions.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=["wellName", "depth", "label", "confidence"])
+        w.writeheader()
+        w.writerows(result["predictions"])`} />
+          <CodeBlock language="javascript" code={`// Node.js 18+
+const BASE = "${baseUrl}";
+const res = await fetch(\`\${BASE}/predict\`, {
+  method: "POST",
+  headers: { "X-API-Key": "ak_你的密钥", "Content-Type": "application/json" },
+  body: JSON.stringify({
+    modelVersionId: "latest",
+    wells: [{ wellName: "W-101", rows: [
+      { 深度: 2310.0, GR: 85.2, RT: 12.3 },
+      { 深度: 2310.125, GR: 86.1, RT: 12.5 },
+      // …完整井段
+    ]}],
+  }),
+});
+const result = await res.json();
+console.log(result.predictions?.slice(0, 5) ?? result);`} />
+        </div>
+      </SurfaceCard>
+
+      {/* 注意事项 */}
+      <SurfaceCard title="调用注意事项">
+        <ul className="space-y-2.5 text-sm text-slate-600 list-disc pl-5">
+          <li>数据要求：每口井的行须包含 <code className="font-mono text-xs">深度</code>（或 <code className="font-mono text-xs">depth</code>）列与模型 <code className="font-mono text-xs">inputSchema.curves</code> 列出的全部曲线，值为数值；深度应按井段连续采样，连续递增深度点数不小于 <code className="font-mono text-xs">window</code>，否则返回 400。</li>
+          <li>范围语义：模型绑定训练地层组（inputSchema.formationGroup）时，提交的数据将被视作该地层组井段处理——请只提交目标层段的深度行。</li>
+          <li>超时语义：<code className="font-mono text-xs">waitTimeoutSeconds</code> 只控制本次 HTTP 请求的等待时长；超时后任务仍会在服务端继续执行，凭返回的 <code className="font-mono text-xs">jobId</code> 轮询即可，请勿重复提交相同数据。</li>
+          <li>并发限制：对外推理与平台训练/批量推理共享 GPU 队列（每用户 4 个活跃任务、全局 16 个），队列满时返回 429。</li>
+          <li>模型生命周期：仅在「模型注册与版本」页处于<b>已上线</b>状态的模型可被调用；模型下线或删除后调用将返回 404。新训练模型上线后立即可调，无需重启服务。</li>
+          <li>调用留痕：每次调用（含失败请求）都会记录在「监控与日志」页的 API 使用情况中，用于用量审计。</li>
+        </ul>
+      </SurfaceCard>
+    </div>
+  );
+};
+
+export default ApiDocs;
