@@ -12,6 +12,7 @@ const Home = lazy(() => import('./pages/Home'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const DataManager = lazy(() => import('./pages/DataManager'));
 const Annotation = lazy(() => import('./pages/Annotation'));
+const SeismicFacies = lazy(() => import('./pages/SeismicFacies'));
 const Training = lazy(() => import('./pages/Training'));
 const ModelRegistry = lazy(() => import('./pages/ModelRegistry'));
 const Evaluation = lazy(() => import('./pages/Evaluation'));
@@ -89,6 +90,7 @@ const App: React.FC = () => {
           <Route path="overview" element={lazyRoute(Dashboard)} />
           <Route path="data" element={lazyRoute(DataManager)} />
           <Route path="annotation" element={lazyRoute(Annotation)} />
+          <Route path="seismic" element={lazyRoute(SeismicFacies)} />
           <Route path="training" element={lazyRoute(Training)} />
           <Route path="evaluation" element={lazyRoute(Evaluation)} />
           <Route path="models" element={lazyRoute(ModelRegistry)} />

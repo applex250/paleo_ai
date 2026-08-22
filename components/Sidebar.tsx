@@ -2,13 +2,14 @@ import React from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import {
   LayoutDashboard, Database, PenTool, BrainCircuit, BarChart2,
-  Box, Server, Activity, BookOpen, Settings, PanelLeftClose, PanelLeftOpen,
+  Box, Server, Activity, BookOpen, Settings, PanelLeftClose, PanelLeftOpen, Waves,
 } from 'lucide-react';
 
 const navItems = [
   { name: '作业总览', path: '/overview', icon: LayoutDashboard },
   { name: '数据与样本管理', path: '/data', icon: Database },
   { name: '数据标注', path: '/annotation', icon: PenTool },
+  { name: '地震相标注', path: '/seismic', icon: Waves },
   { name: '模型训练', path: '/training', icon: BrainCircuit },
   { name: '模型评估', path: '/evaluation', icon: BarChart2 },
   { name: '模型注册与版本', path: '/models', icon: Box },

@@ -1,0 +1,174 @@
+# 地震相可视化与标注功能——移植计划与实现说明
+
+> 移植自 `F:\paleo_work\hpAI\PaleolithoSystem`（岩相古地理多模态数据智能标注系统，FastAPI + NumPy + React）。
+> 本文档即实现依据（代码注释以 §N 引用本文），记录架构决策、线协议契约与验证结论。
+
+## 0. 范围
+
+移植内容（用户确认三维体视图为最高优先级，允许引入 three.js）：
+
+| 功能 | 来源 | 状态 |
+|---|---|---|
+| SEG-Y 解析（IBM/IEEE/int16/int8、几何自动探测、散布回退） | `registration/segy.py` + `cube.py` | ✅ §2 |
+| 多属性通道（瞬时振幅/频率/相位/相干/带宽/能量/甜度/ln频率） | `attributes.py`（Hilbert） | ✅ §3 |
+| 剖面 K-means 无监督分类 + 观察属性建议词（圈相预填） | `cluster.py` | ✅ §4 |
+| 受控词表（振幅/连续性/反射结构必填 + 频率/外形可选） | `SEISMIC_FACETS` | ✅ §5 shared |
+| 2D 剖面（inline/xline/任意测线，texel-center 契约） | `SectionView.tsx` | ✅ §12 |
+| **三维体视图**（三正交可拖动切片 + LUT 换色 + 帷幕剖面） | `Volume3D.tsx` | ✅ §11 |
+| 平面图（il/xl 域，剖面重定 + 任意测线绘制） | `MapView.tsx` | ✅ §12（去井位） |
+| 矢量标注（点/线/多边形/完备区 + 双置信度 + draft/confirmed） | `SectionAnnotate.tsx` + `annotations_api.py` | ✅ §6/§12 |
+
+未移植（源项目有、本平台无对应数据模型，留作扩展）：
+
+- 层位叠合（SMI .dat）、井轨迹/井震走廊、时深表——平台未定义井位坐标与 TD 数据上传。
+- 沉积环境概念级联解释——平台无本体库（ontology）。
+- 训练导出（masks.zip/patches.zip）——依赖完备区语义，可在完备区标注积累后按 `training_export.py` 契约补齐。
+- 比例锁定（源 G2d）、井标注 interval 逻辑——与剖面标注无关。
+
+## 1. 总体架构
+
+```
+浏览器 ── /api/seismic/* ── Express(seismic.ts) ── CubeReader(segyCore.ts) ── data01/seismic-cache/<sha1>/cube.f32
+              ↑ 流式上传(.sgy 走 /api/datasets/dizhen 专用分支)
+              解析与 K-means 在 worker_threads（seismicCube.worker.ts），剖面读取/属性计算在主线程（单剖面几十 ms）
+```
+
+- SEG-Y 解析为一次性任务：`seismic_cubes` 表记录状态（parsing 进度 / ready / error），前端轮询。
+- 缓存键 = 文件内容 sha1（`data01/seismic-cache/<sha1>/`），重传同名不同内容不会复用旧体；
+  删除地震数据文件时级联删除 cube 行、标注与缓存目录（`deleteFileDatasetScoped`）。
+- RBAC：一切查询先 `findFileDatasetScoped('dizhen', name, scope)`，不可见 → 404 隐藏存在性。
+
+## 2. SEG-Y 解析核心（server/segyCore.ts）
+
+- 字节级语义与源项目一致：卷头字段（3217 dt / 3221 ns / 3225 格式码 / 3505 扩展头）、
+  道头 115/117/109/215 兜底、dt 推断规则与 segyio 1.9 对齐（矛盾回退 4000μs）。
+- `ibmToF32`：尾数（24 位整数）× 2^(4E-280)，位运算精确；尾数全 0 → 0（IBM 硬件语义，不复刻 segyio bug）。
+- (il,xl) 字节位候选 [189/193 标准, 9/21, 17/21]：第一个构成规整体的入选；全不规整 → 有效道最多的
+  散布回退（缺道补零，`meta.scatter=true`）。
+- 两遍按道界对齐分块扫描（A 遍道头探测 / B 遍解码写 cube），不整卷载入内存；`cube.f32`
+  形状 [n_il, n_xl, n_samp] 小端 float32，tmp→rename 原子落盘。
+- `CubeReader`：inlineSection/xlineSection/timeSlice/pathSection（双线性，逐段等距铺列仅末段含终点）/
+  globalClip（中部 slab ~2M 样点分位裁剪，按 pct 缓存）。
+- 自测：`npm run test:segy`（58 项：IBM 往返、ns 回退、候选探测、散布、双线性、钳边、幂等）。
+
+## 3. 属性计算（server/seismicAttr.ts）
+
+- 手写 radix-2 FFT + Hilbert 解析信号（DC/Nyquist 权 1、正频率权 2，与 scipy.signal.hilbert 一致）。
+- 9 通道与源 `ATTRS` 一致；`signed` 标志决定前端灰阶映射（raw/phase 对称，其余 0..p99）。
+- 相似系数相干（5×5 钳边窗）、9 样点滑窗能量（前缀和）。
+- 自测：`npm run test:seismic-attr`（16 项：解析信号幅相、瞬时频率≈理论值、相干/能量、有限性）。
+
+## 4. 无监督分类（server/seismicKmeans.ts）
+
+- 特征 = raw/amp/freq/cont 标准化向量；kmeans++ 初始化（mulberry32 确定性种子）+
+  子采样 6 万点拟合 + 全图分块预测。
+- 逐类统计（amp/freq/cont 均值）+ `_suggest_facets` 建议词（高/中/低振幅、高/中/低频、连续/较连续/断续）。
+- 结果缓存 `<cache>/kmeans/<key>.bin|.json`（key = sha1(spec,k,seed)）。
+
+## 5. 受控词表（shared/seismicFacets.ts，前后端共享）
+
+- `SEISMIC_FACETS` 五 facet 与源一致；`SF_REQUIRED = (amplitude, continuity, config)`。
+- `checkSeismicFacets(sf, requireAll)`：未知键拒绝、值必须在词表、必填非空——服务端校验与
+  前端面板共用同一实现。
+
+## 6. API（server/seismic.ts，挂载 `/api/seismic`，requireAuth）
+
+| 端点 | 说明 |
+|---|---|
+| `POST /cubes {name}` | 触发解析（幂等：parsing 返回进度、ready 且缓存完好直接复用） |
+| `GET /cubes?name=` | 状态轮询：{status: none/parsing/ready/error, progress, meta, error} |
+| `GET /info?name=` | il/xl/时间范围、采样、格式（三维视图初始化） |
+| `GET /section.bin?name=&il=\|xl=&attr=&fixed=1` | 剖面 int16（§7 线协议） |
+| `GET /timeslice.bin?name=&tMs=` | 时间切片 [nIl, nXl] |
+| `GET /path_section.bin?name=&points=il,xl;…&attr=` | 任意测线（双线性 + X-Cols-Il/X-Cols-Xl） |
+| `GET /kmeans.bin?name=&il=\|xl=\|points=&k=&seed=` | uint8 标签 + X-Meta 统计（\u 转义中文） |
+| `GET/POST /annotations`、`PATCH/DELETE /annotations/:id` | 标注 CRUD（§6.1） |
+
+DB（db.ts）：`seismic_cubes`（filename, sha1, status, progress, meta, error, …）、
+`seismic_annotations`（filename, kind, section JSON, geometry JSON, sf JSON, confidence,
+certainty, status, …）+ 索引；写操作走 `enqueue()` 单写者队列。
+
+### 6.1 标注校验（服务端兜底，自测 `npm run test:seismic-anno` 35 项）
+
+- kind ∈ point/line/polygon/roi；点数 point=1、line≥2、polygon≥3、roi=2（对角两点）。
+- 非 roi 必填三项词表；certainty ∈ 确定/较确定/存疑，**系统不代填**；status=confirmed 前必填且 PATCH 不得清空。
+- 同剖面（sectionKey 相等）完备区矩形不得相交（边贴边允许）。
+
+## 7. 二进制线协议（与源项目逐字段一致）
+
+- 小端 int16、C 序 rows×cols；真实值 = raw × X-Scale（`clip=p99|globalClip, scale=clip/32000`；
+  signed=0 时值域 0..32000；NaN→0；全零剖面 clip=1 守护）。
+- 响应头：`X-Rows/X-Cols/X-Scale/X-Signed/X-Attr/X-Kind/X-Pos/X-Trace-Axis/X-Time-Axis/X-Cols-Il/X-Cols-Xl/X-Sampling`
+  + `Access-Control-Expose-Headers: *`。X-Meta（kmeans 统计）中中文 \u 转义（HTTP 头 latin-1 限制）。
+
+## 8. 上传（server/index.ts §7）
+
+- `.sgy/.segy/.seg` 按扩展名在 `/api/datasets/dizhen` 拦截为**流式写盘 + 字节计数**
+  （默认上限 `SEGY_MAX_MB=2048`，超限 413 并清理 .part 临时文件）；非 SEG-Y `next()` 走通用 express.raw 路径。
+- 仍登记 `file_dataset(dizhen)`，数据管理页地震数据标签无需改动即可见。
+
+## 9. 前端结构（seismic/ 模块，仿 welllog/ 自包含布局）
+
+```
+seismic/
+├── types.ts        # SeismicPanelData / SectionSel / SeismicAnnotation / KmeansResult / SeismicInfo
+├── colormaps.ts    # 色标插值表 + 256 级 LUT + renderToCanvas 离屏烘焙 + toIndexR8 + KM_PALETTE（§9 移植）
+├── geo.ts          # texel-center 坐标契约（makePanelGeom）+ sectionKey + niceTicks
+└── components/
+    ├── Volume3D.tsx         # §11 三维体视图
+    ├── SectionCanvas.tsx    # 2D 剖面画布 + SVG overlay + 标注绘制/编辑 + HUD
+    ├── SectionAttrPanel.tsx # 观察属性面板（词表下拉 + 双置信度 + 保存/确认/删除）
+    ├── MapPanel.tsx         # il/xl 平面图（剖面重定 + 任意测线绘制 + 十字线投影）
+    └── SectionWorkbench.tsx # 状态枢纽（工具栏 + 2D/3D 切换 + K-means 图例/圈相）
+```
+
+- `services/seismic.ts`：`fetchSeismicBin`（X-* 头解析）、状态轮询、kmeans、标注 CRUD（safe 模式）。
+- 页面 `pages/SeismicFacies.tsx`（路由 `/seismic`，侧栏「地震相标注」）：数据集列表
+  （解析状态徽章 + 进度 + 打开）→ 工作台。
+- three.js 为显式引入的第三方依赖（`three-vendor` 独立 chunk 按需加载）；其余仍零 npm 依赖
+  （Canvas 2D / SVG 为浏览器原生 API）。
+- 注意：`tailwind.config.cjs` 的 content 已加入 `seismic/` 目录（新增前端目录须同步，否则样式类不生成）。
+
+## 10. 坐标契约（显示 ↔ 存储 ↔ 校验三方一致）
+
+- 存储坐标：`pts = [[traceX, twtMs], …]`，traceX = xline 号（il 剖面）/ inline 号（xl 剖面）/ 道序号（path），
+  twt 保留 1 位小数。
+- texel-center：列 c 中心 ↔ traceAxis[0] + (c-0.5)·step；行 r 中心 ↔ yAxis[0] + (r-0.5)·step
+  （`seismic/geo.ts makePanelGeom`，HUD 读值/绘制落点/形状回放共用）。
+- 剖面绑定：`sectionKey = il:pos | xl:pos | path:[[il,xl]…]`（前后端各一份同语义实现）。
+
+## 11. 三维体视图（seismic/components/Volume3D.tsx）
+
+- three.js + OrbitControls；`/info` 初始化几何盒（nx=xline 数, nz=inline 数, TY=ns×0.45）+ 测网线框 + 轴标注。
+- 切片纹理 = 单通道 R8 归一索引（toIndexR8 行序翻转适配 flipY）+ 片元着色器查 256×1 LUT——
+  **换色标只 updateLutTexture（零网络零重传）**；数据 250ms 去抖拉取。
+- 按住切片面直接拖动（Raycaster + 面向相机的 dragPlane，松手恢复轨道旋转）；滑杆精确定位。
+- 帷幕剖面：store 有 path 时沿折线逐段 PlaneGeometry，UV 重映射到 path_section 纹理列区间
+  （半像素居中，列心对齐），顶部洋红指引线；开关只切 visible。
+
+## 12. 2D 剖面与标注交互
+
+- 位图：整幅离屏烘焙（renderToCanvas）→ `drawImage` 视窗裁剪缩放；K-means 类别图
+  `globalAlpha=0.38 + imageSmoothing=false` 叠加（硬边界）；DPR 感知。
+- 交互：滚轮光标锚定缩放、查看模式拖拽平移、Fit；工具 查看/点/线(双击完成≥2)/面(≥3)/完备区(两点直落库)。
+- HUD：`XL/I n · TWT n ms · <属性> <真实值> · 类 n`；十字线经 crosshair 投影到平面图。
+- 属性面板：词表下拉（必填*标注）+ 置信度滑块 + 把握度三档（无默认，确认按钮未选时 disabled）+
+  备注；K-means「圈相」按类建议预填（反射结构留人工）。
+- 已存形状：点=圆、线/面=路径（面填充 0.22），颜色按 id 8 色循环，标签 = sfLabel；点击重开面板编辑。
+
+## 13. 验证结论（2026-08-23）
+
+- 自测：segyCore 58 / seismicAttr 16 / seismicAnno 35 全通过；`typecheck:server`、`tsc && vite build` 全绿。
+- 端到端（独立 DATA_DIR + 真实数据）：
+  - 合成小体：上传→解析→剖面对值全对；词表/必填/把握度/ROI 相交/RBAC 404/级联删除全部符合预期。
+  - 真实 966MB 体（200P_seismic，411×641×901 @2ms，标准 189/193 规整体）：
+    流式上传 3.6s、worker 解析 ~40s、剖面 0.27s、属性通道 0.33s、时间切片 0.48s、
+    K-means 首次 0.56s / 缓存 0.24s。
+  - 浏览器 UI：登录→列表→工作台→HUD 读值→点标注全流程（入库 + 形状回放）→三维切片渲染
+    （像素统计验证灰阶/红白蓝换色）→滑杆拖动→任意测线绘制→3D 帷幕（洋红指引线像素验证）。
+
+## 14. 后续扩展方向
+
+- 层位叠合与井轨迹：需先定义井位坐标/时深数据上传格式（可复用 file_dataset 加类别）。
+- 训练导出：按源 `training_export.py` 契约（完备区 → mask/npy + manifest，行列换算与本 §10 契约一致）。
+- 比例锁定、多剖面并排、导出图片等 UX 增强。
