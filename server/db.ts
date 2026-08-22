@@ -71,6 +71,48 @@ db.exec(`
     ON file_dataset(category, project, created_by);
 `);
 
+// 地震体解析记录（地震相功能 §6）：SEG-Y 上传后的一次性解析任务，
+// sha1 为体缓存目录键（data01/seismic-cache/<sha1>/），文件删除时级联清理。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS seismic_cubes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename    TEXT NOT NULL,
+    sha1        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'parsing',  -- parsing | ready | error
+    progress    REAL NOT NULL DEFAULT 0,
+    meta        TEXT,                              -- CubeMeta JSON（ready 后）
+    error       TEXT,
+    project     TEXT,
+    created_by  INTEGER,
+    created_at  TEXT NOT NULL,
+    finished_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_seismic_cubes_filename ON seismic_cubes(filename);
+`);
+
+// 地震相剖面标注（地震相功能 §6）：点/线/多边形/完备区矢量形状。
+// section = {kind:'il'|'xl',pos} | {kind:'path',points:[[il,xl],…]}；
+// geometry = [[traceX, twtMs], …]（traceX：il 剖面存 xline 号 / xl 剖面存 inline 号 / path 存道序号）。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS seismic_annotations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename    TEXT NOT NULL,
+    kind        TEXT NOT NULL,                     -- point | line | polygon | roi
+    section     TEXT NOT NULL,
+    geometry    TEXT NOT NULL,
+    sf          TEXT,                              -- 观察属性 JSON（roi 为空）
+    confidence  REAL,
+    certainty   TEXT,                              -- 确定 | 较确定 | 存疑（确认前必填）
+    status      TEXT NOT NULL DEFAULT 'draft',     -- draft | confirmed
+    description TEXT,
+    project     TEXT,
+    created_by  INTEGER,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_seismic_annotations_filename ON seismic_annotations(filename);
+`);
+
 // 用户表（最小登录系统）
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -713,7 +755,8 @@ export const addFileDataset = (
   ).run(category, filename, project, createdBy, sizeBytes, new Date().toISOString());
 };
 
-/** 删除文件型数据集（范围内）；返回文件名或 null（不存在/无权 →404）。 */
+/** 删除文件型数据集（范围内）；返回文件名或 null（不存在/无权 →404）。
+ *  地震数据删除时级联清理解析记录、剖面标注与体缓存目录（地震相功能 §6）。 */
 export const deleteFileDatasetScoped = (
   category: string,
   filename: string,
@@ -722,6 +765,23 @@ export const deleteFileDatasetScoped = (
   const file = findFileDatasetScoped(category, filename, s);
   if (!file) return null;
   cachedPrepare(`DELETE FROM file_dataset WHERE category = ? AND filename = ?`).run(category, file);
+  if (category === 'dizhen') {
+    const cubes = cachedPrepare(
+      `SELECT id, sha1 FROM seismic_cubes WHERE filename = ?`,
+    ).all(file) as Array<{ id: number; sha1: string }>;
+    cachedPrepare(`DELETE FROM seismic_cubes WHERE filename = ?`).run(file);
+    cachedPrepare(`DELETE FROM seismic_annotations WHERE filename = ?`).run(file);
+    for (const c of cubes) {
+      if (c.sha1) {
+        try {
+          fs.rmSync(path.join(DATA_DIR, 'seismic-cache', path.basename(c.sha1)), {
+            recursive: true,
+            force: true,
+          });
+        } catch { /* 缓存目录缺失则忽略 */ }
+      }
+    }
+  }
   try {
     fs.unlinkSync(path.join(DATA_DIR, category, path.basename(file)));
   } catch {
@@ -729,6 +789,93 @@ export const deleteFileDatasetScoped = (
   }
   return path.basename(file);
 };
+
+// ---------- 地震体解析记录（地震相功能 §6）----------
+
+export interface SeismicCubeRow {
+  id: number;
+  filename: string;
+  sha1: string;
+  status: string;
+  progress: number;
+  meta: string | null;
+  error: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export const getSeismicCube = (filename: string): SeismicCubeRow | null =>
+  (cachedPrepare(
+    `SELECT id, filename, sha1, status, progress, meta, error, created_at, finished_at
+     FROM seismic_cubes WHERE filename = ? ORDER BY id DESC LIMIT 1`,
+  ).get(filename) as SeismicCubeRow | undefined) ?? null;
+
+export const insertSeismicCube = (
+  filename: string,
+  project: string,
+  createdBy: number,
+): number =>
+  Number(
+    cachedPrepare(
+      `INSERT INTO seismic_cubes (filename, status, project, created_by, created_at)
+       VALUES (?, 'parsing', ?, ?, ?)`,
+    ).run(filename, project, createdBy, new Date().toISOString()).lastInsertRowid,
+  );
+
+export const updateSeismicCubeProgress = (filename: string, progress: number): void => {
+  cachedPrepare(`UPDATE seismic_cubes SET progress = ? WHERE filename = ? AND status = 'parsing'`)
+    .run(Math.min(1, Math.max(0, progress)), filename);
+};
+
+export const finishSeismicCube = (
+  filename: string,
+  sha1: string,
+  meta: unknown,
+): void => {
+  cachedPrepare(
+    `UPDATE seismic_cubes SET status = 'ready', progress = 1, sha1 = ?, meta = ?, error = NULL,
+     finished_at = ? WHERE filename = ? AND status = 'parsing'`,
+  ).run(sha1, JSON.stringify(meta), new Date().toISOString(), filename);
+};
+
+export const failSeismicCube = (filename: string, error: string): void => {
+  cachedPrepare(
+    `UPDATE seismic_cubes SET status = 'error', error = ?, finished_at = ?
+     WHERE filename = ? AND status = 'parsing'`,
+  ).run(error, new Date().toISOString(), filename);
+};
+
+// ---------- 地震相剖面标注（地震相功能 §6）----------
+
+export interface SeismicAnnotationRow {
+  id: number;
+  filename: string;
+  kind: string;
+  section: string;
+  geometry: string;
+  sf: string | null;
+  confidence: number | null;
+  certainty: string | null;
+  status: string;
+  description: string | null;
+  created_by: number;
+  created_at: string;
+  updated_at: string | null;
+}
+
+export const listSeismicAnnotations = (filename: string): SeismicAnnotationRow[] =>
+  cachedPrepare(
+    `SELECT id, filename, kind, section, geometry, sf, confidence, certainty, status,
+            description, created_by, created_at, updated_at
+     FROM seismic_annotations WHERE filename = ? ORDER BY id`,
+  ).all(filename) as unknown as SeismicAnnotationRow[];
+
+export const getSeismicAnnotation = (id: number): SeismicAnnotationRow | null =>
+  (cachedPrepare(
+    `SELECT id, filename, kind, section, geometry, sf, confidence, certainty, status,
+            description, created_by, created_at, updated_at
+     FROM seismic_annotations WHERE id = ?`,
+  ).get(id) as unknown as SeismicAnnotationRow | undefined) ?? null;
 
 // 一次性迁移：库为空时把 danjing 现有 xlsx 登记并改名为 <id>.xlsx
 const migrateDanjingIfNeeded = (): number => {

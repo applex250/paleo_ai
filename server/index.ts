@@ -23,6 +23,7 @@ import { authRouter, requireAuth, bootstrapAuth, purgeExpiredSessions } from './
 import { resolveProjectScope, canAccessProject, toDanjingAccessScope } from './authz';
 import { makeUploadLimiter } from './uploadLimiter';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
+import { seismicRouter } from './seismic';
 import {
   mlInternalRouter,
   modelRouter,
@@ -61,6 +62,73 @@ const uploadLimiter = makeUploadLimiter(MAX_CONCURRENT_UPLOADS);
 // 所有 /api/datasets 需登录，且鉴权必须在任何 body 解析之前（plan §6.4.1/§6.4.4）：
 // 未认证请求在读取主体前返回 401，避免大请求体撑大进程 RSS。
 app.use('/api/datasets', requireAuth);
+
+// SEG-Y 流式上传（地震相功能 §7）：体数据可达数 GB，express.raw 的内存缓冲不适用——
+// 按扩展名拦截流式写盘 + 字节计数；非 SEG-Y 扩展名 next() 走下方通用 raw 上传。
+// 必须注册在通用 /api/datasets/:key POST 之前（本路由未消费流的分支才能正确下传）。
+const SEGY_MAX_MB = Number(process.env.SEGY_MAX_MB ?? 2048);
+const SEGY_EXTS = new Set(['sgy', 'segy', 'seg']);
+app.post('/api/datasets/dizhen', uploadLimiter, (req, res, next) => {
+  const filename = (req.query.filename as string | undefined) ?? '';
+  const ext = filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : '';
+  if (!SEGY_EXTS.has(ext)) return next(); // 非 SEG-Y → 通用上传路径
+  const scope = resolveProjectScope(req.user!.id);
+  const project = String((req.query.project as string | undefined) ?? '').trim();
+  if (!project) return res.status(400).json({ error: '项目名称不能为空' });
+  if (!canAccessProject(scope, project)) {
+    return res.status(403).json({ error: '无权在指定项目下上传数据' });
+  }
+  const outName = sanitize(filename);
+  if (outName !== filename || outName.includes('..')) {
+    return res.status(400).json({ error: '非法文件名' });
+  }
+  const dir = path.join(DATA_DIR, 'dizhen');
+  fs.mkdirSync(dir, { recursive: true });
+  const finalPath = path.join(dir, outName);
+  const tmpPath = path.join(dir, `.${outName}.${Date.now()}.part`);
+  const stream = fs.createWriteStream(tmpPath);
+  const limitBytes = SEGY_MAX_MB * 1024 * 1024;
+  let bytes = 0;
+  let settled = false;
+  const cleanup = (): void => {
+    stream.destroy();
+    fs.unlink(tmpPath, () => {});
+  };
+  req.on('data', (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes > limitBytes && !settled) {
+      settled = true;
+      res.status(413).json({ error: `文件超过上限 ${SEGY_MAX_MB} MB` });
+      cleanup();
+      req.destroy();
+    }
+  });
+  req.on('aborted', () => {
+    if (!settled) {
+      settled = true;
+      cleanup();
+    }
+  });
+  stream.on('error', (e) => {
+    if (!settled) {
+      settled = true;
+      res.status(500).json({ error: `写入失败: ${e.message}` });
+    }
+    cleanup();
+  });
+  stream.on('finish', () => {
+    if (settled) return;
+    settled = true;
+    fs.rename(tmpPath, finalPath, async (renErr) => {
+      if (renErr) return res.status(500).json({ error: `落盘失败: ${renErr.message}` });
+      await enqueue(() => {
+        addFileDataset('dizhen', outName, project, req.user!.id, bytes);
+      });
+      res.status(200).json({ ok: true, key: 'dizhen', savedAs: outName, toXlsx: false, project, sizeBytes: bytes });
+    });
+  });
+  req.pipe(stream);
+});
 
 const send = (res: express.Response, code: number, data: unknown) =>
   res.status(code).json(data);
@@ -475,6 +543,9 @@ app.post('/api/ops/snapshots/migrate', requireAuth, async (req, res) => {
 
 // ---- 数据编辑（锁 + 状态机）---- 需登录
 app.use('/api/annotation', requireAuth, annotationRouter());
+
+// ---- 地震相可视化与标注（SEG-Y 解析/剖面/切片/无监督/标注 CRUD）----
+app.use('/api/seismic', requireAuth, seismicRouter());
 
 // ---- 单井训练 / 模型注册 / 批量推理 ----
 app.use('/api/training', requireAuth, trainingRouter());
