@@ -40,15 +40,20 @@
     "test:model-crud": "tsx server/modelCrud.selftest.ts",
     "test:prediction-crud": "tsx server/predictionCrud.selftest.ts",
     "test:api-gateway": "tsx server/apiGateway.selftest.ts",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:segy": "tsx server/segyCore.selftest.ts",
+    "test:seismic-attr": "tsx server/seismicAttr.selftest.ts",
+    "test:seismic-anno": "tsx server/seismicAnno.selftest.ts"
   },
   "dependencies": {
+    "@types/three": "^0.185.4",
     "express": "^4.22.2",
     "lucide-react": "^0.292.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-router-dom": "^7.18.2",
     "recharts": "^2.10.3",
+    "three": "^0.185.1",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

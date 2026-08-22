@@ -5,7 +5,7 @@ module.exports = {
     './App.tsx',
     './index.tsx',
     './types.ts',
-    './{components,pages,hooks,welllog,shared}/**/*.{ts,tsx}',
+    './{components,pages,hooks,welllog,seismic,shared}/**/*.{ts,tsx}',
   ],
   theme: {
     extend: {
