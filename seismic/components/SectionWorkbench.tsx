@@ -27,9 +27,11 @@ import Volume3D from './Volume3D';
 interface WorkbenchProps {
   filename: string;
   info: SeismicInfo;
+  /** edit=完整标注（默认）；view=只读预览（隐藏绘制工具，仅查看剖面/属性/无监督/3D）。 */
+  mode?: 'edit' | 'view';
 }
 
-export default function SectionWorkbench({ filename, info }: WorkbenchProps) {
+export default function SectionWorkbench({ filename, info, mode = 'edit' }: WorkbenchProps) {
   const [section, setSection] = useState<SectionSel>({
     kind: 'il',
     pos: Math.round((info.ilines[0] + info.ilines[1]) / 2),
@@ -227,13 +229,15 @@ export default function SectionWorkbench({ filename, info }: WorkbenchProps) {
             任意测线 · {section.points.length} 路径点{panel ? ` · ${panel.cols} 道` : ''}（在左侧地图重画）
           </span>
         )}
-        <div className="flex rounded overflow-hidden border border-stone-300">
-          {(['view', 'point', 'line', 'polygon', 'roi'] as const).map((k) => (
-            <button key={k} type="button" className={segBtn(tool === k)} onClick={() => setTool(k)}>
-              {{ view: '查看', point: '点', line: '线', polygon: '面', roi: '完备区' }[k]}
-            </button>
-          ))}
-        </div>
+        {mode === 'edit' && (
+          <div className="flex rounded overflow-hidden border border-stone-300">
+            {(['view', 'point', 'line', 'polygon', 'roi'] as const).map((k) => (
+              <button key={k} type="button" className={segBtn(tool === k)} onClick={() => setTool(k)}>
+                {{ view: '查看', point: '点', line: '线', polygon: '面', roi: '完备区' }[k]}
+              </button>
+            ))}
+          </div>
+        )}
         <label className="flex items-center gap-1 text-stone-600">
           显示
           <select className="rounded border border-stone-300 px-1.5 py-1" value={attrCh}
@@ -289,12 +293,14 @@ export default function SectionWorkbench({ filename, info }: WorkbenchProps) {
               <span key={s.cls} className="inline-flex items-center gap-1">
                 <i className="inline-block w-3 h-3 rounded-sm" style={{ background: `rgb(${r},${g},${b})` }} />
                 类 {s.cls + 1} {pct}% · {s.suggest.amplitude}·{s.suggest.continuity}·{s.suggest.frequency}
-                <button type="button"
-                  className="text-oil-red hover:underline font-medium"
-                  onClick={() => {
-                    setPrefillSf({ ...s.suggest });
-                    setTool('polygon');
-                  }}>圈相</button>
+                {mode === 'edit' && (
+                  <button type="button"
+                    className="text-oil-red hover:underline font-medium"
+                    onClick={() => {
+                      setPrefillSf({ ...s.suggest });
+                      setTool('polygon');
+                    }}>圈相</button>
+                )}
               </span>
             );
           })}
@@ -325,7 +331,7 @@ export default function SectionWorkbench({ filename, info }: WorkbenchProps) {
               panel={panel}
               sel={section}
               cols={cols}
-              tool={tool}
+              tool={mode === 'view' ? 'view' : tool}
               km={km}
               cmap={cmap}
               size={size}
@@ -333,11 +339,12 @@ export default function SectionWorkbench({ filename, info }: WorkbenchProps) {
               setWin={setWin}
               annotations={annotations}
               onAnnotationsChanged={reloadAnnotations}
-              prefillSf={prefillSf}
+              prefillSf={mode === 'view' ? undefined : prefillSf}
               onToolDone={() => {
                 setTool('view');
                 setPrefillSf(undefined);
               }}
+              readOnly={mode === 'view'}
               onCrosshair={(ch) => setCrosshair(ch ? { il: ch.il, xl: ch.xl } : null)}
             />
           )}

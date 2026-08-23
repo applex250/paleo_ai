@@ -157,3 +157,39 @@ export const patchSeismicAnnotation = (
 
 export const deleteSeismicAnnotation = (id: number): Promise<ApiResult> =>
   safe(apiFetch(`/api/seismic/annotations/${id}`, { method: 'DELETE' }).then((r) => r.json()));
+
+// ---- 数据标注页·地震数据页签 ----
+
+export interface SeismicOverviewFile {
+  filename: string;
+  name: string;
+  ext: string;
+  sizeText: string;
+  date: string;
+  project?: string;
+  annoStatus: number; // 0原始/1未完成/2工作中/3已完成（对齐单井状态机）
+  cube: { status: 'none' | 'parsing' | 'ready' | 'error'; progress: number; error: string | null };
+  annoCounts: { total: number; confirmed: number; draft: number };
+}
+
+export const getSeismicOverview = (): Promise<ApiResult & { files?: SeismicOverviewFile[] }> =>
+  safe(
+    apiFetch('/api/seismic/overview')
+      .then(async (r) => {
+        const d = (await r.json()) as { files?: SeismicOverviewFile[]; error?: string };
+        if (Array.isArray(d.files)) return { ok: true, files: d.files };
+        return { ok: false, error: d.error ?? `加载失败 (${r.status})` };
+      }),
+  );
+
+export const patchSeismicAnnoStatus = (
+  name: string,
+  status: 1 | 2 | 3,
+): Promise<ApiResult> =>
+  safe(
+    apiFetch('/api/seismic/anno-status', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, status }),
+    }).then((r) => r.json()),
+  );

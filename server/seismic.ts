@@ -6,7 +6,7 @@ import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { enqueue } from './queue';
-import { DATA_DIR } from './util';
+import { DATA_DIR, formatBytes } from './util';
 import { resolveProjectScope, toDanjingAccessScope, type DanjingAccessScope } from './authz';
 import {
   cachedPrepare,
@@ -16,7 +16,9 @@ import {
   failSeismicCube,
   finishSeismicCube,
   insertSeismicCube,
+  listDizhenOverview,
   listSeismicAnnotations,
+  updateDizhenAnnoStatus,
   updateSeismicCubeProgress,
 } from './db';
 import { CubeReader, SegyError, cubeMetaReady } from './segyCore';
@@ -240,6 +242,49 @@ export const checkRoiNoOverlap = (filename: string, sel: SectionSel, pts: Pt[], 
 export const seismicRouter = (): express.Router => {
   const router = express.Router();
   router.use(express.json({ limit: '2mb' }));
+
+  // GET /overview —— 数据标注页·地震数据页签单请求载荷：
+  // 文件元数据 + anno_status（0/1/2/3 对齐单井状态机）+ cube 解析状态 + 标注统计。
+  router.get('/overview', (req, res) => {
+    const scope = toDanjingAccessScope(resolveProjectScope(req.user!.id));
+    const rows = listDizhenOverview(scope);
+    const out = rows.map((r) => {
+      const cubeRow = getSeismicCube(r.filename);
+      const annos = listSeismicAnnotations(r.filename);
+      const confirmed = annos.filter((a) => a.status === 'confirmed').length;
+      return {
+        filename: r.filename,
+        name: r.filename.replace(/\.[^.]+$/, ''),
+        ext: r.filename.includes('.') ? (r.filename.split('.').pop() as string).toLowerCase() : '',
+        sizeText: formatBytes(r.sizeBytes || 0),
+        date: r.createdAt,
+        project: r.project ?? undefined,
+        annoStatus: r.annoStatus ?? 0,
+        cube: !cubeRow
+          ? { status: 'none' as const, progress: 0, error: null }
+          : {
+              status: cubeRow.status,
+              progress: cubeRow.status === 'parsing' ? cubeRow.progress : cubeRow.status === 'ready' ? 1 : 0,
+              error: cubeRow.error,
+            },
+        annoCounts: { total: annos.length, confirmed, draft: annos.length - confirmed },
+      };
+    });
+    return res.json({ files: out });
+  });
+
+  // PATCH /anno-status {name, status} —— 标注状态流转：进入标注→2，退出→1，完成→3。
+  router.patch('/anno-status', async (req, res) => {
+    const name = String((req.body as Record<string, unknown>)?.name ?? '');
+    const status = Number((req.body as Record<string, unknown>)?.status);
+    if (![1, 2, 3].includes(status)) {
+      return res.status(400).json({ error: 'status 必须是 1|2|3' });
+    }
+    const file = scopedDizhenFile(name, req.user!.id);
+    if (!file) return res.status(404).json({ error: '文件不存在' });
+    await enqueue(() => updateDizhenAnnoStatus(file.fileName, status));
+    return res.json({ ok: true });
+  });
 
   // GET /cubes?name= —— 解析状态轮询（parsing 进度 / ready 元数据 / error 原因）
   router.get('/cubes', (req, res) => {

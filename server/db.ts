@@ -489,6 +489,17 @@ const migrateRbac = (): void => {
 };
 migrateRbac();
 
+// 地震数据标注状态迁移（地震相并入数据标注页）：file_dataset 加 anno_status 列。
+// 仅 dizhen 行使用（0原始/1未完成/2工作中/3已完成，语义对齐 danjing_dataset.status）；qiepian 恒 NULL。
+const migrateFileDatasetAnnoStatus = (): void => {
+  const cols = db.prepare('PRAGMA table_info(file_dataset)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'anno_status')) {
+    console.log('[db] 迁移 file_dataset：添加 anno_status 字段');
+    db.exec('ALTER TABLE file_dataset ADD COLUMN anno_status INTEGER');
+  }
+};
+migrateFileDatasetAnnoStatus();
+
 // 历史地震/切片文件元数据迁移（plan §7.2）：把磁盘上既有文件登记进 file_dataset（owner=首位 admin，
 // project=默认项目），幂等（UNIQUE(category,filename) + INSERT OR IGNORE）。
 const migrateFileDatasets = (): void => {
@@ -795,6 +806,30 @@ export const deleteFileDatasetScoped = (
 };
 
 // ---------- 地震体解析记录（地震相功能 §6）----------
+
+/** 地震数据标注状态流转（进入标注→2，退出→1，完成→3；scope 校验由路由负责）。 */
+export const updateDizhenAnnoStatus = (filename: string, status: number): void => {
+  cachedPrepare(
+    `UPDATE file_dataset SET anno_status = ? WHERE category = 'dizhen' AND filename = ?`,
+  ).run(status, filename);
+};
+
+/** 地震数据标注页列表（含 anno_status；cube 状态与标注统计由路由层聚合）。 */
+export interface DizhenOverviewRow {
+  filename: string;
+  project: string | null;
+  annoStatus: number | null;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export const listDizhenOverview = (s: DanjingAccessScope): DizhenOverviewRow[] => {
+  const { sql, params } = fileScopeSql(s);
+  return cachedPrepare(
+    `SELECT filename, project, anno_status AS annoStatus, size_bytes AS sizeBytes, created_at AS createdAt
+     FROM file_dataset WHERE category = 'dizhen'${sql} ORDER BY id DESC`,
+  ).all(...params) as unknown as DizhenOverviewRow[];
+};
 
 export interface SeismicCubeRow {
   id: number;

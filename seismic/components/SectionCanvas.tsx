@@ -45,6 +45,8 @@ interface SectionCanvasProps {
   onAnnotationsChanged: () => void;
   prefillSf?: Record<string, string>;
   onToolDone: () => void;
+  /** 只读预览：已存形状不可点击编辑、不弹标注面板。 */
+  readOnly?: boolean;
   /** 十字线投影到平面图（il/xl/twt）；null = 移出。 */
   onCrosshair?: (ch: { il: number; xl: number; twt: number } | null) => void;
 }
@@ -52,7 +54,7 @@ interface SectionCanvasProps {
 export default function SectionCanvas(props: SectionCanvasProps) {
   const {
     filename, panel, sel, cols, tool, km, cmap, size, win, setWin,
-    annotations, onAnnotationsChanged, prefillSf, onToolDone, onCrosshair,
+    annotations, onAnnotationsChanged, prefillSf, onToolDone, onCrosshair, readOnly,
   } = props;
   const [cursor, setCursor] = useState<{ col: number; row: number } | null>(null);
   const [draft, setDraft] = useState<Array<[number, number]>>([]);
@@ -316,8 +318,9 @@ export default function SectionCanvas(props: SectionCanvasProps) {
               const x = Math.min(p1[0], p2[0]);
               const y = Math.min(p1[1], p2[1]);
               return (
-                <g key={`roi${a.id}`} style={{ pointerEvents: 'auto', cursor: 'pointer' }}
-                  onClick={() => {
+                <g key={`roi${a.id}`}
+                  style={readOnly ? { pointerEvents: 'none' as const } : { pointerEvents: 'auto' as const, cursor: 'pointer' }}
+                  onClick={readOnly ? undefined : () => {
                     if (window.confirm(`删除完备区 #${a.id}?`)) {
                       void deleteSeismicAnnotation(a.id).then(() => onAnnotationsChanged());
                     }
@@ -334,10 +337,12 @@ export default function SectionCanvas(props: SectionCanvasProps) {
               if (!pts.length) return null;
               const color = SHAPE_PALETTE[a.id % SHAPE_PALETTE.length];
               const label = sfLabel(a.sf ?? undefined);
-              const common = {
-                style: { cursor: 'pointer', pointerEvents: 'auto' as const },
-                onClick: () => setAttr({ pts: a.pts, tool: a.kind as ShapeTool, editing: a }),
-              };
+              const common = readOnly
+                ? { style: { pointerEvents: 'none' as const } }
+                : {
+                    style: { cursor: 'pointer', pointerEvents: 'auto' as const },
+                    onClick: () => setAttr({ pts: a.pts, tool: a.kind as ShapeTool, editing: a }),
+                  };
               if (a.kind === 'point') {
                 return (
                   <g key={a.id} {...common}>
