@@ -702,15 +702,17 @@ export interface FileDatasetMeta {
   ext: string;
   sizeText: string;
   date: string;
+  status: number; // 文件型数据集无标注状态机，统一为 0（原始）
+  statusLabel?: string;
   project?: string;
 }
 
 export const listFileDatasets = (category: string, s: DanjingAccessScope): FileDatasetMeta[] => {
   const { sql, params } = fileScopeSql(s);
   const rows = cachedPrepare(
-      `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt
-       FROM file_dataset WHERE category = ?${sql} ORDER BY id DESC`,
-    )
+    `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt
+     FROM file_dataset WHERE category = ?${sql} ORDER BY id DESC`,
+  )
     .all(category, ...params) as Array<{
     id: number;
     filename: string;
@@ -725,6 +727,8 @@ export const listFileDatasets = (category: string, s: DanjingAccessScope): FileD
     ext: r.filename.includes('.') ? (r.filename.split('.').pop() as string).toLowerCase() : '',
     sizeText: formatBytes(r.sizeBytes || 0),
     date: r.createdAt,
+    status: 0,
+    statusLabel: '原始',
     project: r.project ?? undefined,
   }));
 };

@@ -72,15 +72,22 @@ app.post('/api/datasets/dizhen', uploadLimiter, (req, res, next) => {
   const filename = (req.query.filename as string | undefined) ?? '';
   const ext = filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : '';
   if (!SEGY_EXTS.has(ext)) return next(); // 非 SEG-Y → 通用上传路径
+  const outName = sanitize(filename);
+  // 早期拒绝（缺项目/无权限/非法文件名）必须排空请求体再响应：否则 GB 级上传还在进行时
+  // 连接被拆，浏览器 fetch 报「Failed to fetch」而拿不到真实错误信息
+  const reject = (code: number, error: string): express.Response => {
+    req.on('data', () => {}); // 丢弃剩余上传字节
+    req.resume();
+    return res.status(code).json({ error });
+  };
   const scope = resolveProjectScope(req.user!.id);
   const project = String((req.query.project as string | undefined) ?? '').trim();
-  if (!project) return res.status(400).json({ error: '项目名称不能为空' });
+  if (!project) return reject(400, '项目名称不能为空');
   if (!canAccessProject(scope, project)) {
-    return res.status(403).json({ error: '无权在指定项目下上传数据' });
+    return reject(403, '无权在指定项目下上传数据');
   }
-  const outName = sanitize(filename);
   if (outName !== filename || outName.includes('..')) {
-    return res.status(400).json({ error: '非法文件名' });
+    return reject(400, '非法文件名');
   }
   const dir = path.join(DATA_DIR, 'dizhen');
   fs.mkdirSync(dir, { recursive: true });
@@ -109,6 +116,16 @@ app.post('/api/datasets/dizhen', uploadLimiter, (req, res, next) => {
       cleanup();
     }
   });
+  // 请求流异常（连接层错误）不带监听会让进程崩溃
+  req.on('error', () => {
+    if (!settled) {
+      settled = true;
+      cleanup();
+      try {
+        res.status(500).json({ error: '上传连接中断' });
+      } catch { /* 响应已不可写则忽略 */ }
+    }
+  });
   stream.on('error', (e) => {
     if (!settled) {
       settled = true;
@@ -119,12 +136,21 @@ app.post('/api/datasets/dizhen', uploadLimiter, (req, res, next) => {
   stream.on('finish', () => {
     if (settled) return;
     settled = true;
-    fs.rename(tmpPath, finalPath, async (renErr) => {
-      if (renErr) return res.status(500).json({ error: `落盘失败: ${renErr.message}` });
-      await enqueue(() => {
+    fs.rename(tmpPath, finalPath, (renErr) => {
+      if (renErr) {
+        res.status(500).json({ error: `落盘失败: ${renErr.message}` });
+        return;
+      }
+      // 元数据登记失败必须显式回应（enqueue 拒绝若不接住会成为未处理拒绝）
+      enqueue(() => {
         addFileDataset('dizhen', outName, project, req.user!.id, bytes);
-      });
-      res.status(200).json({ ok: true, key: 'dizhen', savedAs: outName, toXlsx: false, project, sizeBytes: bytes });
+      })
+        .then(() => {
+          res.status(200).json({ ok: true, key: 'dizhen', savedAs: outName, toXlsx: false, project, sizeBytes: bytes });
+        })
+        .catch((e: unknown) => {
+          res.status(500).json({ error: `登记元数据失败: ${e instanceof Error ? e.message : String(e)}` });
+        });
     });
   });
   req.pipe(stream);

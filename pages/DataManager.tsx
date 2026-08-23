@@ -91,9 +91,8 @@ const DataManager: React.FC = () => {
     return list;
   }, [files]);
 
-  // 单井：按 project 分组
+  // 按 project 分组（三类数据统一：地震/切片与单井一致按项目折叠展示）
   const projectGroups = useMemo((): ProjectGroup[] => {
-    if (activeType !== '单井数据') return [];
     const map = new Map<string, DatasetFile[]>();
     for (const f of files) {
       const p = (f.project ?? '').trim() || '未分组';
@@ -102,16 +101,12 @@ const DataManager: React.FC = () => {
       else map.set(p, [f]);
     }
     return Array.from(map.entries()).map(([project, items]) => ({ project, items }));
-  }, [activeType, files]);
+  }, [files]);
 
-  // ---------- 导入：单井先选项目，再选文件；其他类型直接选文件 ----------
+  // ---------- 导入：所有类型先选项目（后端 RBAC 要求地震/切片也归属项目），再选文件 ----------
   const handleImportClick = () => {
-    if (activeType === '单井数据') {
-      setProjectDraft(existingProjects[0] ?? '');
-      setProjectModalOpen(true);
-      return;
-    }
-    fileInputRef.current?.click();
+    setProjectDraft(existingProjects[0] ?? '');
+    setProjectModalOpen(true);
   };
 
   const confirmProjectAndPickFiles = () => {
@@ -134,8 +129,9 @@ const DataManager: React.FC = () => {
     }
     const key = TYPE_KEY[activeType];
     const isDanjing = activeType === '单井数据';
-    const project = isDanjing ? (pendingProject ?? '').trim() : '';
-    if (isDanjing && !project) {
+    // 三类数据均须归属项目：单井走工作簿校验，地震/切片按 file_dataset 的 owner+project 授权
+    const project = (pendingProject ?? '').trim();
+    if (!project) {
       e.target.value = '';
       setPendingProject(null);
       flash({ type: 'error', text: '缺少项目名称，请重新点击「数据导入」并选择项目。' });
@@ -145,8 +141,7 @@ const DataManager: React.FC = () => {
     const failures: string[] = [];
     for (const file of Array.from(list)) {
       try {
-        const qs = new URLSearchParams({ filename: file.name });
-        if (isDanjing) qs.set('project', project);
+        const qs = new URLSearchParams({ filename: file.name, project });
         const res = await apiFetch(`/api/datasets/${key}?${qs.toString()}`, {
           method: 'POST',
           body: file, // 直接把文件字节作为请求体
@@ -174,7 +169,7 @@ const DataManager: React.FC = () => {
     const conv = isDanjing
       ? '（仅 .xls/.xlsx；.xls 转换为 .xlsx，.xlsx 原样保留）'
       : '';
-    const projHint = isDanjing && project ? `（项目：${project}）` : '';
+    const projHint = project ? `（项目：${project}）` : '';
     const failDetail = failures.length > 0 ? `失败：${failures.join('；')}` : '';
     if (ok > 0 && failures.length === 0) {
       flash({
@@ -199,8 +194,9 @@ const DataManager: React.FC = () => {
   // ---------- 单行导出：下载该数据集对应的真实文件 ----------
   const handleExportRow = async (d: DatasetFile) => {
     const key = TYPE_KEY[activeType];
+    // 单井按 id 查库定位 stored_file；地震/切片按文件名（file_dataset 行也有自增 id，不能用 id 判断类型）
     const url =
-      d.id != null
+      activeType === '单井数据'
         ? `/api/datasets/${key}/file?id=${d.id}` // 单井：按 id 查库找 stored_file（<id>.xlsx）
         : `/api/datasets/${key}/file?name=${encodeURIComponent(d.filename)}`; // 地震/切片：按文件名
     try {
@@ -227,7 +223,7 @@ const DataManager: React.FC = () => {
     if (!d) return;
     const key = TYPE_KEY[activeType];
     const url =
-      d.id != null
+      activeType === '单井数据'
         ? `/api/datasets/${key}?id=${d.id}` // 单井：按 id 删库记录 + 文件
         : `/api/datasets/${key}?name=${encodeURIComponent(d.filename)}`; // 地震/切片：按文件名删
     try {
@@ -249,7 +245,7 @@ const DataManager: React.FC = () => {
     }));
   };
 
-  // 单井项目组表列宽（与 Annotation 单井组表一致，避免各组独立 table 列错位）
+  // 数据集分组表列宽（与 Annotation 单井组表一致，避免各组独立 table 列错位）
   const singleWellColgroup = (
     <colgroup>
       <col style={{ width: '26%' }} />
@@ -261,8 +257,8 @@ const DataManager: React.FC = () => {
     </colgroup>
   );
 
-  // 单井项目组行：固定列宽下长名称截断、操作按钮不换行（与 Annotation 一致）
-  const renderSingleWellFileRow = (d: DatasetFile) => (
+  // 数据集行（三类统一：固定列宽下长名称截断、操作按钮不换行，与 Annotation 一致）
+  const renderFileRow = (d: DatasetFile) => (
     <tr key={d.id ?? d.filename} className="hover:bg-slate-50 transition-colors">
       <td className="px-6 py-4 font-medium text-slate-900">
         <div className="flex items-center gap-2 min-w-0">
@@ -295,48 +291,6 @@ const DataManager: React.FC = () => {
           <button
             onClick={() => setDeleteTarget(d)}
             className="text-red-600 hover:text-red-700 font-medium flex items-center gap-1 shrink-0"
-            title="删除该数据集"
-          >
-            <Trash2 size={14} />
-            删除
-          </button>
-        </div>
-      </td>
-    </tr>
-  );
-
-  // 地震 / 切片列表：保持布局修复前的行结构与类名
-  const renderFileRow = (d: DatasetFile) => (
-    <tr key={d.id ?? d.filename} className="hover:bg-slate-50 transition-colors">
-      <td className="px-6 py-4 font-medium text-slate-900 flex items-center gap-2">
-        <FileText size={16} className="text-slate-400" />
-        {d.name}
-      </td>
-      <td className="px-6 py-4">
-        <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-600 uppercase">
-          {d.ext || '—'}
-        </span>
-      </td>
-      <td className="px-6 py-4 text-slate-500">{d.sizeText}</td>
-      <td className="px-6 py-4 text-slate-500">{d.date}</td>
-      <td className="px-6 py-4">
-        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${STATUS_STYLE[d.status] ?? STATUS_STYLE[0]}`}>
-          {d.statusLabel ?? d.status}
-        </span>
-      </td>
-      <td className="px-6 py-4">
-        <div className="flex items-center gap-4">
-          <button
-            onClick={() => handleExportRow(d)}
-            className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1"
-            title="导出该数据集文件"
-          >
-            <Download size={14} />
-            数据导出
-          </button>
-          <button
-            onClick={() => setDeleteTarget(d)}
-            className="text-red-600 hover:text-red-700 font-medium flex items-center gap-1"
             title="删除该数据集"
           >
             <Trash2 size={14} />
@@ -413,9 +367,7 @@ const DataManager: React.FC = () => {
             </h3>
             <p className="text-xs text-slate-500 mt-1">
               后端目录 data01/{TYPE_KEY[activeType]}/ · 共 {files.length} 个文件
-              {activeType === '单井数据' && projectGroups.length > 0
-                ? ` · ${projectGroups.length} 个项目`
-                : ''}
+              {projectGroups.length > 0 ? ` · ${projectGroups.length} 个项目` : ''}
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -455,60 +407,49 @@ const DataManager: React.FC = () => {
           </div>
         )}
 
-        {/* 表格 / 项目分组 */}
+        {/* 表格：三类数据统一按项目分组折叠 */}
         {loading ? (
           <div className="p-12 text-center text-slate-400 flex items-center justify-center gap-2">
             <Loader2 size={18} className="animate-spin" /> 加载真实文件列表…
           </div>
         ) : files.length > 0 ? (
-          activeType === '单井数据' ? (
-            <div className="divide-y divide-slate-100">
-              {projectGroups.map((g) => {
-                const collapsed = collapsedProjects[g.project] ?? true;
-                return (
-                  <div key={g.project}>
-                    <button
-                      type="button"
-                      onClick={() => toggleProject(g.project)}
-                      className="w-full flex items-center gap-2 px-5 py-3 bg-slate-50 hover:bg-slate-100/80 text-left transition-colors"
-                    >
-                      {collapsed ? (
-                        <ChevronRight size={16} className="text-slate-400 shrink-0" />
-                      ) : (
-                        <ChevronDown size={16} className="text-slate-400 shrink-0" />
-                      )}
-                      <FolderOpen size={16} className="text-oil-red shrink-0" />
-                      <span className="font-semibold text-slate-800">{g.project}</span>
-                      <span className="text-xs text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
-                        {g.items.length} 条
-                      </span>
-                    </button>
-                    {!collapsed && (
-                      <div className="overflow-x-auto">
-                        {/* 固定列宽：各项目独立 table 时列坐标仍对齐（与 Annotation 一致） */}
-                        <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
-                          {singleWellColgroup}
-                          {tableHeader}
-                          <tbody className="divide-y divide-slate-100">
-                            {g.items.map(renderSingleWellFileRow)}
-                          </tbody>
-                        </table>
-                      </div>
+          <div className="divide-y divide-slate-100">
+            {projectGroups.map((g) => {
+              const collapsed = collapsedProjects[g.project] ?? true;
+              return (
+                <div key={g.project}>
+                  <button
+                    type="button"
+                    onClick={() => toggleProject(g.project)}
+                    className="w-full flex items-center gap-2 px-5 py-3 bg-slate-50 hover:bg-slate-100/80 text-left transition-colors"
+                  >
+                    {collapsed ? (
+                      <ChevronRight size={16} className="text-slate-400 shrink-0" />
+                    ) : (
+                      <ChevronDown size={16} className="text-slate-400 shrink-0" />
                     )}
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="min-w-full text-left text-sm">
-                {tableHeader}
-                <tbody className="divide-y divide-slate-100">
-                  {files.map(renderFileRow)}
-                </tbody>
-              </table>
-            </div>
-          )
+                    <FolderOpen size={16} className="text-oil-red shrink-0" />
+                    <span className="font-semibold text-slate-800">{g.project}</span>
+                    <span className="text-xs text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
+                      {g.items.length} 条
+                    </span>
+                  </button>
+                  {!collapsed && (
+                    <div className="overflow-x-auto">
+                      {/* 固定列宽：各项目独立 table 时列坐标仍对齐（与 Annotation 一致） */}
+                      <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
+                        {singleWellColgroup}
+                        {tableHeader}
+                        <tbody className="divide-y divide-slate-100">
+                          {g.items.map(renderFileRow)}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         ) : (
           <div className="p-12 text-center text-slate-400">
             <FileText size={40} className="mx-auto mb-3 text-slate-300" />
@@ -539,7 +480,7 @@ const DataManager: React.FC = () => {
               <div className="flex-1 min-w-0">
                 <h3 className="text-lg font-bold text-slate-800">选择或新建项目</h3>
                 <p className="text-sm text-slate-500 mt-1.5 leading-relaxed">
-                  本次导入的多个单井文件将归属同一项目。可从已有项目中选择，或输入新项目名称。
+                  本次导入的文件将归属同一项目。可从已有项目中选择，或输入新项目名称。
                 </p>
               </div>
             </div>
