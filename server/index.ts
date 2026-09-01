@@ -20,6 +20,7 @@ import { isValidationFailure } from './convertCore';
 import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
 import { authRouter, requireAuth, bootstrapAuth, purgeExpiredSessions } from './auth';
+import { adminRouter } from './accountAdmin';
 import { resolveProjectScope, canAccessProject, toDanjingAccessScope } from './authz';
 import { makeUploadLimiter } from './uploadLimiter';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
@@ -351,6 +352,9 @@ app.delete('/api/datasets/:key', async (req, res) => {
 
 // ---- 认证 ----
 app.use('/api/auth', authRouter());
+
+// ---- 管理员账号系统（用户/邀请码/项目成员；路由内自带 requireAdmin）----
+app.use('/api/admin', adminRouter());
 
 // ---- 运维指标（plan §14.4，仅管理员）----
 const dirSizeBytes = (dir: string): number => {

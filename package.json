@@ -31,6 +31,7 @@
     "test:upload": "tsx server/upload.selftest.ts",
     "test:authz": "tsx server/authz.selftest.ts",
     "test:rbac": "tsx server/rbacMatrix.selftest.ts",
+    "test:account": "tsx server/account.selftest.ts",
     "test:zip": "tsx server/zipPreflight.selftest.ts",
     "test:res": "tsx server/resourceLimits.selftest.ts",
     "test:snap": "tsx server/snapshotDedup.selftest.ts",

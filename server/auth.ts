@@ -4,6 +4,7 @@ import express, { Router, type Request, Response, NextFunction } from 'express';
 import { randomBytes, scrypt, timingSafeEqual, type BinaryLike } from 'node:crypto';
 import { promisify } from 'node:util';
 import { cachedPrepare, db } from './db';
+import { getUserRole } from './authz';
 
 // 扩展 Express 的 Request，注入当前登录用户
 declare module 'express-serve-static-core' {
@@ -58,6 +59,49 @@ const WEAK_PASSWORDS = new Set(['', 'changeme123', '12345', '123456', 'password'
 const isProduction = (): boolean => process.env.NODE_ENV === 'production';
 
 export const normalizeUsername = (username: string): string => String(username ?? '').trim().toLowerCase();
+
+// ---------- 注册输入校验（注册与自助改密共用） ----------
+const USERNAME_RE = /^[a-z0-9_\-\u4e00-\u9fa5]{2,32}$/;
+/** 校验用户名（已被 normalizeUsername 规范化）；返回错误文案或 null。 */
+export const validateUsername = (normUser: string): string | null => {
+  if (!USERNAME_RE.test(normUser)) return '用户名需 2-32 位，可包含字母、数字、下划线、连字符或中文';
+  return null;
+};
+/** 校验密码：长度 8-72、非弱口令、须同时含字母与数字；返回错误文案或 null。 */
+export const validatePassword = (password: string): string | null => {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 72) {
+    return '密码长度需在 8-72 位之间';
+  }
+  if (WEAK_PASSWORDS.has(password)) return '密码过于简单，请更换常见弱口令';
+  if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) return '密码需同时包含字母和数字';
+  return null;
+};
+
+// ---------- 邀请码 ----------
+/** 邀请码规范化：大写 + 去掉分隔符（用户可带连字符/空格输入）。 */
+export const normalizeInviteCode = (raw: string): string =>
+  String(raw ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+export interface InviteCodeRow {
+  code: string;
+  note: string | null;
+  role: string;
+  maxUses: number;
+  usedCount: number;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  created_by: number;
+  created_at: string;
+}
+export const findInviteCode = (code: string): InviteCodeRow | null =>
+  (cachedPrepare(
+    `SELECT code, note, role, max_uses AS maxUses, used_count AS usedCount,
+            last_used_at AS lastUsedAt, expires_at AS expiresAt, created_by, created_at
+     FROM invite_codes WHERE code = ?`,
+  ).get(code) as InviteCodeRow | undefined) ?? null;
+
+// 注册限流：复用 LoginThrottle（仅 IP 维度；username 传 undefined 即跳过用户名计数）。
+// 实例化见 loginThrottle 之后（registerThrottle）。
 
 // 默认开发预置（仅显式 ALLOW_DEV_SEED_USERS=true 时创建）。
 const DEFAULT_SEED_ENTRIES: ReadonlyArray<SeedEntry> = [
@@ -319,13 +363,23 @@ export class LoginThrottle {
 
 export const loginThrottle = new LoginThrottle();
 
+// 注册端点专用限流（IP 维度 1 小时 20 次）；与登录限流相互独立。
+const registerThrottle = new LoginThrottle({ ipWindowMs: 60 * 60_000, ipMax: 20 });
+
 const clientIp = (req: Request): string => {
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0]!.trim();
   return req.socket?.remoteAddress ?? 'unknown';
 };
 
-type AuthEventType = 'login_success' | 'login_failed' | 'login_throttled';
+type AuthEventType =
+  | 'login_success'
+  | 'login_failed'
+  | 'login_throttled'
+  | 'login_blocked_disabled'
+  | 'register_success'
+  | 'register_rejected'
+  | 'password_changed';
 const logAuthEvent = (type: AuthEventType, details: Record<string, unknown>): void => {
   // 结构化日志：不含密码、Cookie、完整 session token（§6.3.5）。
   console.log(JSON.stringify({ scope: 'auth', event: type, ...details }));
@@ -337,12 +391,26 @@ const logAuthEvent = (type: AuthEventType, details: Record<string, unknown>): vo
 // users 表行数级为百级，登录频率低（scrypt 占主导），NOCASE 全表比较无性能问题。
 const findUserByName = (
   username: string,
-): { id: number; username: string; passwordHash: string; displayName?: string } | null => {
+): {
+  id: number;
+  username: string;
+  passwordHash: string;
+  displayName?: string;
+  role: string;
+  disabled: number;
+} | null => {
   const row = cachedPrepare(
-      'SELECT id, username, password_hash AS passwordHash, display_name AS displayName FROM users WHERE username = ? COLLATE NOCASE',
-    )
+    'SELECT id, username, password_hash AS passwordHash, display_name AS displayName, role, disabled FROM users WHERE username = ? COLLATE NOCASE',
+  )
     .get(username) as
-    | { id: number; username: string; passwordHash: string; displayName?: string }
+    | {
+        id: number;
+        username: string;
+        passwordHash: string;
+        displayName?: string;
+        role: string;
+        disabled: number;
+      }
     | undefined;
   return row ?? null;
 };
@@ -359,13 +427,18 @@ export const createSession = (userId: number): string => {
 export const getSession = (token: string): AuthUser | null => {
   // 每个认证请求都会走到这里：使用 cachedPrepare 复用预编译语句。
   const row = cachedPrepare(
-      `SELECT s.user_id AS uid, s.expires_at AS exp,
-              u.username AS uname, u.display_name AS dname
+    `SELECT s.user_id AS uid, s.expires_at AS exp,
+              u.username AS uname, u.display_name AS dname, u.disabled AS disabled
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token = ?`,
-    )
-    .get(token) as { uid: number; exp: string; uname: string; dname?: string } | undefined;
+  )
+    .get(token) as { uid: number; exp: string; uname: string; dname?: string; disabled: number } | undefined;
   if (!row) return null;
+  // 被禁用账户：存量会话立即失效（软删除语义）。
+  if (row.disabled) {
+    cachedPrepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
   if (new Date(row.exp).getTime() < Date.now()) {
     cachedPrepare('DELETE FROM sessions WHERE token = ?').run(token);
     return null;
@@ -466,10 +539,117 @@ export const authRouter = (): Router => {
     }
 
     loginThrottle.recordSuccess(ip, normUser);
+    // 密码正确但账户被禁用：明确告知（此时已不泄露信息，账户确实存在）。
+    if (u.disabled) {
+      logAuthEvent('login_blocked_disabled', { username: normUser, ip });
+      return res.status(403).json({ error: '账户已被禁用，请联系管理员' });
+    }
     const token = createSession(u.id);
     setSessionCookie(res, token);
     logAuthEvent('login_success', { username: normUser, ip });
-    return res.json({ user: { id: u.id, username: u.username, displayName: u.displayName } });
+    return res.json({
+      user: { id: u.id, username: u.username, displayName: u.displayName, role: u.role },
+    });
+  });
+
+  // POST /api/auth/register  { username, password, displayName?, inviteCode }
+  // 邀请码注册：校验通过即建号并自动登录（复用 session 机制）。
+  r.post('/register', async (req, res) => {
+    const { username, password, displayName, inviteCode } = (req.body ?? {}) as {
+      username?: string;
+      password?: string;
+      displayName?: string;
+      inviteCode?: string;
+    };
+    const ip = clientIp(req);
+    if (!username || !password || !inviteCode) {
+      return res.status(400).json({ error: '缺少用户名、密码或邀请码' });
+    }
+
+    const gate = registerThrottle.check(ip, undefined);
+    if (!gate.allowed) {
+      logAuthEvent('login_throttled', { flow: 'register', ip, retryAfterSec: gate.retryAfterSec });
+      res.setHeader('Retry-After', String(gate.retryAfterSec));
+      return res.status(429).json({ error: `注册尝试过于频繁，请 ${gate.retryAfterSec} 秒后重试` });
+    }
+
+    const normUser = normalizeUsername(String(username));
+    const uErr = validateUsername(normUser);
+    if (uErr) {
+      return res.status(400).json({ error: uErr });
+    }
+    const pErr = validatePassword(String(password));
+    if (pErr) {
+      return res.status(400).json({ error: pErr });
+    }
+    const display = String(displayName ?? '').trim().slice(0, 64) || normUser;
+
+    const code = normalizeInviteCode(String(inviteCode));
+    const inv = code ? findInviteCode(code) : null;
+    const expired = inv?.expiresAt ? new Date(inv.expiresAt).getTime() <= Date.now() : false;
+    if (!inv || expired || inv.usedCount >= inv.maxUses) {
+      registerThrottle.recordFailure(ip, undefined);
+      logAuthEvent('register_rejected', {
+        ip,
+        reason: !inv ? 'bad_code' : expired ? 'expired' : 'exhausted',
+      });
+      return res.status(403).json({ error: '邀请码无效或已过期' });
+    }
+
+    if (findUserByName(normUser)) {
+      return res.status(400).json({ error: '用户名已被占用' });
+    }
+
+    const role = inv.role === 'admin' ? 'admin' : 'member';
+    const info = db
+      .prepare(
+        'INSERT INTO users (username, password_hash, display_name, created_at, role, disabled) VALUES (?, ?, ?, ?, ?, 0)',
+      )
+      .run(normUser, await hashPassword(String(password)), display, isoNow(), role);
+    const newId = Number(info.lastInsertRowid);
+    cachedPrepare('UPDATE invite_codes SET used_count = used_count + 1, last_used_at = ? WHERE code = ?').run(
+      isoNow(),
+      inv.code,
+    );
+    registerThrottle.recordSuccess(ip, undefined);
+    const token = createSession(newId);
+    setSessionCookie(res, token);
+    logAuthEvent('register_success', { username: normUser, role, ip });
+    return res.json({ user: { id: newId, username: normUser, displayName: display, role } });
+  });
+
+  // POST /api/auth/change-password  { oldPassword, newPassword }（需登录）
+  // 改密成功后清除本人其他会话（仅保留当前会话），其余设备需重新登录。
+  r.post('/change-password', requireAuth, async (req, res) => {
+    const { oldPassword, newPassword } = (req.body ?? {}) as {
+      oldPassword?: string;
+      newPassword?: string;
+    };
+    if (!oldPassword || !newPassword) {
+      return res.status(400).json({ error: '缺少旧密码或新密码' });
+    }
+    const row = cachedPrepare('SELECT password_hash AS passwordHash FROM users WHERE id = ?').get(
+      req.user!.id,
+    ) as { passwordHash: string } | undefined;
+    if (!row) return res.status(401).json({ error: '未登录' });
+    if (!(await verifyPassword(String(oldPassword), row.passwordHash))) {
+      return res.status(403).json({ error: '旧密码错误' });
+    }
+    const pErr = validatePassword(String(newPassword));
+    if (pErr) {
+      return res.status(400).json({ error: pErr });
+    }
+    if (await verifyPassword(String(newPassword), row.passwordHash)) {
+      return res.status(400).json({ error: '新密码不能与旧密码相同' });
+    }
+    cachedPrepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+      await hashPassword(String(newPassword)),
+      req.user!.id,
+    );
+    const cur = readSessionToken(req);
+    cachedPrepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user!.id, cur ?? '');
+    logAuthEvent('password_changed', { username: req.user!.username });
+    return res.json({ ok: true });
   });
 
   // POST /api/auth/logout
@@ -480,9 +660,9 @@ export const authRouter = (): Router => {
     return res.json({ ok: true });
   });
 
-  // GET /api/auth/me  （需登录）
+  // GET /api/auth/me  （需登录；role 每请求查库，角色变更即时生效）
   r.get('/me', requireAuth, (req, res) => {
-    return res.json({ user: req.user });
+    return res.json({ user: { ...req.user, role: getUserRole(req.user!.id) } });
   });
 
   return r;

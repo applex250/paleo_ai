@@ -22,6 +22,8 @@ export interface SidebarProps {
   collapsed: boolean;
   /** 切换收起 / 展开 */
   onToggle: () => void;
+  /** 是否管理员（控制「系统设置」入口可见性） */
+  isAdmin?: boolean;
 }
 
 /**
@@ -30,7 +32,7 @@ export interface SidebarProps {
  * - 两态下均保留：导航图标、当前项高亮、品牌 Logo/缩写、系统设置入口。
  * - 收起时仅显示图标，鼠标悬停可见 title 提示。
  */
-const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
+const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle, isAdmin }) => {
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
   return (
@@ -107,20 +109,27 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
         })}
       </nav>
 
-      {/* 系统设置入口：两态均可用 */}
-      <div className="p-3 border-t border-stone-700">
-        <button
-          type="button"
-          title={collapsed ? '系统设置' : undefined}
-          aria-label={collapsed ? '系统设置' : undefined}
-          className={`flex items-center gap-3 py-3 text-stone-400 hover:text-white hover:bg-oil-deep rounded-sm w-full transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-gold ${
-            collapsed ? 'justify-center px-0' : 'px-4'
-          }`}
-        >
-          <Settings size={19} className="shrink-0" />
-          {!collapsed ? <span className="text-sm font-medium">系统设置</span> : null}
-        </button>
-      </div>
+      {/* 系统设置入口（仅管理员）：用户 / 邀请码 / 项目成员管理 */}
+      {isAdmin ? (
+        <div className="p-3 border-t border-stone-700">
+          <NavLink
+            to="/settings"
+            title={collapsed ? '系统设置' : undefined}
+            className={({ isActive }) =>
+              `flex items-center gap-3 py-3 w-full rounded-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-gold ${
+                collapsed ? 'justify-center px-0' : 'px-4'
+              } ${
+                isActive
+                  ? 'bg-oil-red text-white border-l-4 border-oil-gold'
+                  : 'text-stone-400 hover:bg-oil-deep hover:text-white'
+              }`
+            }
+          >
+            <Settings size={19} className="shrink-0" />
+            {!collapsed ? <span className="text-sm font-medium">系统设置</span> : null}
+          </NavLink>
+        </div>
+      ) : null}
     </aside>
   );
 };

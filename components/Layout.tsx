@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import Sidebar from './Sidebar';
-import { Bell, Search, UserCircle, Radio } from 'lucide-react';
+import { Bell, Search, UserCircle, Radio, KeyRound } from 'lucide-react';
+import { Modal } from './ui/Modal';
+import { PrimaryButton, SecondaryButton, oilInputClass } from './ui/OilUI';
+import { useToast } from './ui/Toast';
+import { changeMyPassword } from '../services/account';
 import type { AuthUser } from '../types';
 
 /**
@@ -9,16 +13,50 @@ import type { AuthUser } from '../types';
  * - 桌面端固定侧栏：展开 256px (w-64) / 收起约 80px (w-20)。
  * - 收起状态由 Layout 持有并下发给 Sidebar；主内容区左外边距同步切换，
  *   避免被 fixed 侧栏遮挡。
- * - 保留顶部状态栏、搜索、通知、用户与登出入口。
+ * - 保留顶部状态栏、搜索、通知、用户（修改密码/登出）入口。
  */
 const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLogout }) => {
   const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1024);
   const location = useLocation();
   const isPlatformHome = location.pathname === '/';
+  const toast = useToast();
+
+  // 修改密码弹窗状态
+  const [pwOpen, setPwOpen] = useState(false);
+  const [pwBusy, setPwBusy] = useState(false);
+  const [oldPw, setOldPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [newPw2, setNewPw2] = useState('');
+  const [pwError, setPwError] = useState('');
+
+  const closePwModal = (): void => {
+    if (pwBusy) return;
+    setPwOpen(false);
+    setOldPw(''); setNewPw(''); setNewPw2(''); setPwError('');
+  };
+
+  const submitChangePassword = async (): Promise<void> => {
+    setPwError('');
+    if (!oldPw || !newPw || !newPw2) { setPwError('请填写完整'); return; }
+    if (newPw.length < 8 || !/[a-zA-Z]/.test(newPw) || !/[0-9]/.test(newPw)) {
+      setPwError('新密码需至少 8 位，且同时包含字母和数字'); return;
+    }
+    if (newPw !== newPw2) { setPwError('两次输入的新密码不一致'); return; }
+    setPwBusy(true);
+    try {
+      await changeMyPassword(oldPw, newPw);
+      toast.success('密码已修改，其他设备需重新登录');
+      closePwModal();
+    } catch (e) {
+      setPwError(e instanceof Error ? e.message : '修改失败');
+    } finally {
+      setPwBusy(false);
+    }
+  };
 
   return (
     <div className="flex bg-oil-paper min-h-screen">
-      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} />
+      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} isAdmin={user.role === 'admin'} />
 
       {/* 主内容区：左外边距随侧栏宽度同步 */}
       <div
@@ -57,13 +95,25 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
             <div className="flex items-center gap-2">
               <UserCircle size={30} className="text-oil-red" />
               <div className="text-sm text-right hidden sm:block">
-                <p className="font-medium text-slate-700">{user.displayName || user.username}</p>
-                <button
-                  onClick={onLogout}
-                  className="text-xs text-stone-400 hover:text-oil-red transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-red rounded-sm"
-                >
-                  登出
-                </button>
+                <p className="font-medium text-slate-700">
+                  {user.displayName || user.username}
+                  {user.role === 'admin' ? <span className="ml-1.5 text-[10px] text-oil-red align-middle">管理员</span> : null}
+                </p>
+                <div className="flex items-center gap-2 justify-end">
+                  <button
+                    onClick={() => setPwOpen(true)}
+                    className="flex items-center gap-1 text-xs text-stone-400 hover:text-oil-red transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-red rounded-sm"
+                  >
+                    <KeyRound size={11} /> 修改密码
+                  </button>
+                  <span className="text-stone-300">|</span>
+                  <button
+                    onClick={onLogout}
+                    className="text-xs text-stone-400 hover:text-oil-red transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-red rounded-sm"
+                  >
+                    登出
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -74,6 +124,36 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
           <Outlet />
         </main>
       </div>
+
+      {/* 修改密码弹窗 */}
+      <Modal
+        open={pwOpen}
+        onClose={closePwModal}
+        closable={!pwBusy}
+        eyebrow="ACCOUNT SECURITY"
+        title="修改密码"
+        subtitle={user.username}
+        footer={
+          <>
+            <SecondaryButton onClick={closePwModal} disabled={pwBusy}>取消</SecondaryButton>
+            <PrimaryButton onClick={submitChangePassword} disabled={pwBusy}>{pwBusy ? '提交中…' : '确认修改'}</PrimaryButton>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <label className="block text-sm font-medium text-slate-700">旧密码
+            <input type="password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} autoComplete="current-password" className={`mt-1.5 ${oilInputClass}`} />
+          </label>
+          <label className="block text-sm font-medium text-slate-700">新密码
+            <input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" className={`mt-1.5 ${oilInputClass}`} placeholder="至少 8 位，含字母和数字" />
+          </label>
+          <label className="block text-sm font-medium text-slate-700">确认新密码
+            <input type="password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" className={`mt-1.5 ${oilInputClass}`} />
+          </label>
+          {pwError ? <p className="text-sm text-oil-red">{pwError}</p> : null}
+          <p className="text-xs text-stone-400">修改成功后，其他已登录设备将自动退出。</p>
+        </div>
+      </Modal>
     </div>
   );
 };

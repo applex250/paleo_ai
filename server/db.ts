@@ -489,6 +489,31 @@ const migrateRbac = (): void => {
 };
 migrateRbac();
 
+// 账号系统迁移（注册 + 邀请码 + 账户禁用）：
+// - invite_codes：管理员签发的注册邀请码（次数/有效期/授予角色）；
+// - users.disabled：禁用账户（软删除），被禁用户的登录与存量会话立即失效。
+const migrateAccountSystem = (): void => {
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'disabled')) {
+    db.exec(`ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`);
+    console.log('[db] 账号系统：users.disabled 已添加');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS invite_codes (
+      code        TEXT PRIMARY KEY,                -- 大写随机码（展示时可分组）
+      note        TEXT,                            -- 备注（签发给谁/用途）
+      role        TEXT NOT NULL DEFAULT 'member',  -- 注册后授予的角色 admin|member
+      max_uses    INTEGER NOT NULL DEFAULT 1,      -- 最大使用次数
+      used_count  INTEGER NOT NULL DEFAULT 0,
+      last_used_at TEXT,
+      expires_at  TEXT,                            -- ISO 时间；NULL = 永不过期
+      created_by  INTEGER NOT NULL,
+      created_at  TEXT NOT NULL
+    );
+  `);
+};
+migrateAccountSystem();
+
 // 地震数据标注状态迁移（地震相并入数据标注页）：file_dataset 加 anno_status 列。
 // 仅 dizhen 行使用（0原始/1未完成/2工作中/3已完成，语义对齐 danjing_dataset.status）；qiepian 恒 NULL。
 const migrateFileDatasetAnnoStatus = (): void => {

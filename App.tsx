@@ -2,6 +2,7 @@ import React, { useEffect, useState, lazy, Suspense } from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Layout from './components/Layout';
 import Login from './pages/Login';
+import Register from './pages/Register';
 import { ToastProvider } from './components/ui/Toast';
 import { apiFetch, setUnauthorizedHandler } from './services/http';
 import type { AuthUser } from './types';
@@ -18,6 +19,7 @@ const Evaluation = lazy(() => import('./pages/Evaluation'));
 const Serving = lazy(() => import('./pages/Serving'));
 const Monitoring = lazy(() => import('./pages/Monitoring'));
 const ApiDocs = lazy(() => import('./pages/ApiDocs'));
+const Settings = lazy(() => import('./pages/Settings'));
 
 const PageFallback: React.FC = () => (
   <div className="flex items-center justify-center h-96 text-slate-400 text-sm">加载中…</div>
@@ -81,9 +83,10 @@ const App: React.FC = () => {
       <ToastProvider>
       <Routes>
         <Route path="/login" element={<Login onLogin={setUser} />} />
+        <Route path="/register" element={<Register onRegister={setUser} />} />
         <Route
           path="/"
-          element={user ? <Layout user={user} onLogout={handleLogout} /> : <Navigate to="/login" replace />}
+          element={user ? <Layout user={user} onLogout={handleLogout}/> : <Navigate to="/login" replace />}
         >
           <Route index element={lazyRoute(Home)} />
           <Route path="overview" element={lazyRoute(Dashboard)} />
@@ -95,6 +98,11 @@ const App: React.FC = () => {
           <Route path="serving" element={lazyRoute(Serving)} />
           <Route path="monitoring" element={lazyRoute(Monitoring)} />
           <Route path="api-docs" element={lazyRoute(ApiDocs)} />
+          {/* 系统管理仅 admin：member 直达 URL 时重定向首页（后端 /api/admin 仍是权威校验） */}
+          <Route
+            path="settings"
+            element={user?.role === 'admin' ? lazyRoute(Settings) : <Navigate to="/" replace />}
+          />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

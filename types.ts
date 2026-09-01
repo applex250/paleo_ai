@@ -64,11 +64,12 @@ export interface DatasetFile {
   project?: string; // 单井数据项目归属；地震/切片接口可能无此字段
 }
 
-// 登录用户（前端镜像 server/auth.ts 的 AuthUser）
+// 登录用户（前端镜像 server/auth.ts 的 AuthUser + 响应附加的 role）
 export interface AuthUser {
   id: number;
   username: string;
   displayName?: string;
+  role: 'admin' | 'member';
 }
 
 // 标注状态枚举
