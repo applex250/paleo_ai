@@ -39,7 +39,9 @@ export const STATUS_LABEL: Record<number, string> = {
   3: '已完成',
 };
 
-// 单井数据集表（status INTEGER + 编辑锁字段 + 项目归属）
+export type DanjingDataUsage = 'training' | 'inference' | 'prediction_result';
+
+// 单井工作簿统一存储；data_usage 把训练/标注数据、推理输入、推理结果严格隔离。
 db.exec(`
   CREATE TABLE IF NOT EXISTS danjing_dataset (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,7 +53,11 @@ db.exec(`
     status         INTEGER NOT NULL DEFAULT 0,
     locked_by      TEXT,
     lock_expire_at TEXT,
-    project        TEXT
+    project        TEXT,
+    created_by     INTEGER,
+    data_usage     TEXT NOT NULL DEFAULT 'training',
+    source_job_id  TEXT,
+    source_dataset_id INTEGER
   );
 `);
 
@@ -512,6 +518,27 @@ const migrateRbac = (): void => {
 };
 migrateRbac();
 
+// 单井用途迁移：存量单井全部是训练/标注数据；推理输入与结果从新功能启用后显式写入。
+const migrateDanjingDataUsage = (): void => {
+  const cols = db.prepare('PRAGMA table_info(danjing_dataset)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'data_usage')) {
+    db.exec(`ALTER TABLE danjing_dataset ADD COLUMN data_usage TEXT NOT NULL DEFAULT 'training'`);
+  }
+  if (!cols.some((c) => c.name === 'source_job_id')) {
+    db.exec(`ALTER TABLE danjing_dataset ADD COLUMN source_job_id TEXT`);
+  }
+  if (!cols.some((c) => c.name === 'source_dataset_id')) {
+    db.exec(`ALTER TABLE danjing_dataset ADD COLUMN source_dataset_id INTEGER`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_danjing_usage_scope
+      ON danjing_dataset(data_usage, created_by, project);
+    CREATE INDEX IF NOT EXISTS idx_danjing_source_job
+      ON danjing_dataset(source_job_id, data_usage);
+  `);
+};
+migrateDanjingDataUsage();
+
 // 账号系统迁移（注册 + 邀请码 + 账户禁用）：
 // - invite_codes：管理员签发的注册邀请码（次数/有效期/授予角色）；
 // - users.disabled：禁用账户（软删除），被禁用户的登录与存量会话立即失效。
@@ -609,14 +636,15 @@ export const listProjectsForUser = (userId: number): string[] =>
     .all(userId) as Array<{ name: string }>).map((r) => r.name);
 
 // 列表：直接查库（不扫文件夹、不解析大文件 → 毫秒级）
-export const listDanjing = (): FileMeta[] => {
+export const listDanjing = (usage: DanjingDataUsage = 'training'): FileMeta[] => {
   const rows = db
     .prepare(
       `SELECT id, name, format, size_bytes AS sizeBytes, created_at AS createdAt,
-              status, stored_file AS storedFile, project
-       FROM danjing_dataset ORDER BY id DESC`,
+              status, stored_file AS storedFile, project, data_usage AS dataUsage,
+              source_job_id AS sourceJobId, source_dataset_id AS sourceDatasetId
+       FROM danjing_dataset WHERE data_usage = ? ORDER BY id DESC`,
     )
-    .all() as Array<{
+    .all(usage) as Array<{
     id: number;
     name: string;
     sizeBytes: number;
@@ -624,6 +652,9 @@ export const listDanjing = (): FileMeta[] => {
     status: number;
     storedFile: string;
     project: string | null;
+    dataUsage: DanjingDataUsage;
+    sourceJobId: string | null;
+    sourceDatasetId: number | null;
   }>;
   return rows.map((r) => ({
     id: r.id,
@@ -636,6 +667,9 @@ export const listDanjing = (): FileMeta[] => {
     status: r.status,
     statusLabel: STATUS_LABEL[r.status] ?? '原始',
     project: r.project ?? undefined,
+    dataUsage: r.dataUsage,
+    sourceJobId: r.sourceJobId ?? undefined,
+    sourceDatasetId: r.sourceDatasetId ?? undefined,
   }));
 };
 
@@ -653,15 +687,35 @@ export const importDanjing = (
   friendlyName: string,
   project: string,
   createdBy: number | null = null,
+  options: {
+    dataUsage?: DanjingDataUsage;
+    status?: number;
+    sourceJobId?: string | null;
+    sourceDatasetId?: number | null;
+  } = {},
 ): { id: number; storedFile: string } => {
   const createdAt = new Date().toISOString().slice(0, 10);
+  const dataUsage = options.dataUsage ?? 'training';
+  const status = options.status ?? 0;
   const insert = db.prepare(
-    `INSERT INTO danjing_dataset (name, format, size_bytes, created_at, stored_file, project, created_by)
-     VALUES (?, 'xlsx', ?, ?, '', ?, ?)`,
+    `INSERT INTO danjing_dataset
+       (name, format, size_bytes, created_at, stored_file, project, created_by,
+        data_usage, status, source_job_id, source_dataset_id)
+     VALUES (?, 'xlsx', ?, ?, '', ?, ?, ?, ?, ?, ?)`,
   );
   const updateFile = db.prepare(`UPDATE danjing_dataset SET stored_file = ? WHERE id = ?`);
   return tx(() => {
-    const res = insert.run(friendlyName, buf.length, createdAt, project, createdBy) as {
+    const res = insert.run(
+      friendlyName,
+      buf.length,
+      createdAt,
+      project,
+      createdBy,
+      dataUsage,
+      status,
+      options.sourceJobId ?? null,
+      options.sourceDatasetId ?? null,
+    ) as {
       lastInsertRowid: number | bigint;
     };
     const id = Number(res.lastInsertRowid);
@@ -696,14 +750,18 @@ const danjingScopeSql = (
   return { sql: ` AND (created_by = ?${ph})`, params: [s.userId, ...s.projects] };
 };
 
-export const listDanjingScoped = (s: DanjingAccessScope): FileMeta[] => {
+export const listDanjingScoped = (
+  s: DanjingAccessScope,
+  usage: DanjingDataUsage = 'training',
+): FileMeta[] => {
   const { sql, params } = danjingScopeSql(s);
   const rows = cachedPrepare(
       `SELECT id, name, size_bytes AS sizeBytes, created_at AS createdAt,
-              status, stored_file AS storedFile, project
-       FROM danjing_dataset WHERE 1=1${sql} ORDER BY id DESC`,
+              status, stored_file AS storedFile, project, data_usage AS dataUsage,
+              source_job_id AS sourceJobId, source_dataset_id AS sourceDatasetId
+       FROM danjing_dataset WHERE data_usage = ?${sql} ORDER BY id DESC`,
     )
-    .all(...params) as Array<{
+    .all(usage, ...params) as Array<{
     id: number;
     name: string;
     sizeBytes: number;
@@ -711,6 +769,9 @@ export const listDanjingScoped = (s: DanjingAccessScope): FileMeta[] => {
     status: number;
     storedFile: string;
     project: string | null;
+    dataUsage: DanjingDataUsage;
+    sourceJobId: string | null;
+    sourceDatasetId: number | null;
   }>;
   return rows.map((r) => ({
     id: r.id,
@@ -723,7 +784,32 @@ export const listDanjingScoped = (s: DanjingAccessScope): FileMeta[] => {
     status: r.status,
     statusLabel: STATUS_LABEL[r.status] ?? '原始',
     project: r.project ?? undefined,
+    dataUsage: r.dataUsage,
+    sourceJobId: r.sourceJobId ?? undefined,
+    sourceDatasetId: r.sourceDatasetId ?? undefined,
   }));
+};
+
+/** 删除某推理任务登记的可编辑结果副本；任务删除时调用。 */
+export const deletePredictionResultDatasets = (jobId: string): number => {
+  const rows = db
+    .prepare(
+      `SELECT id, stored_file AS storedFile FROM danjing_dataset
+       WHERE data_usage = 'prediction_result' AND source_job_id = ?`,
+    )
+    .all(jobId) as Array<{ id: number; storedFile: string }>;
+  db.prepare(
+    `DELETE FROM danjing_dataset
+     WHERE data_usage = 'prediction_result' AND source_job_id = ?`,
+  ).run(jobId);
+  for (const row of rows) {
+    try {
+      fs.unlinkSync(path.join(DATA_DIR, 'danjing', path.basename(row.storedFile)));
+    } catch {
+      /* 文件不存在时忽略 */
+    }
+  }
+  return rows.length;
 };
 
 export const getDanjingFileScoped = (id: number, s: DanjingAccessScope): string | null => {

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, BookOpen, Check, CheckCircle2, Copy, Database, Download, FlaskConical, GitBranch, Info, KeyRound, Loader2, Play, RefreshCw, Square, Terminal, Trash2, Waves } from 'lucide-react';
+import { AlertTriangle, BookOpen, Check, CheckCircle2, Copy, Database, Download, FlaskConical, GitBranch, Info, KeyRound, Loader2, Play, RefreshCw, Square, Terminal, Trash2, UploadCloud, Waves } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { PageHeader, PrimaryButton, SecondaryButton, StatusBadge, SurfaceCard, oilInputClass, type BadgeTone } from '../components/ui/OilUI';
 import { Modal } from '../components/ui/Modal';
@@ -80,6 +80,12 @@ const Serving: React.FC = () => {
   const models = showAllModels ? allModels : deployedModels;
 
   const [datasets, setDatasets] = useState<DatasetFile[]>([]);
+  const [projectOptions, setProjectOptions] = useState<string[]>([]);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importProject, setImportProject] = useState('');
+  const [importFiles, setImportFiles] = useState<File[]>([]);
+  const [importBusy, setImportBusy] = useState(false);
+  const [deleteInputTarget, setDeleteInputTarget] = useState<DatasetFile | null>(null);
   const [modelId, setModelId] = useState('');
   const [datasetIds, setDatasetIds] = useState<number[]>([]);
   const [name, setName] = useState('');
@@ -222,12 +228,83 @@ const Serving: React.FC = () => {
 
   const loadDatasets = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/datasets?key=danjing').then((r) => r.json());
-      setDatasets(Array.isArray(res.files) ? res.files : []);
+      const [inference, training] = await Promise.all([
+        apiFetch('/api/datasets?key=danjing&usage=inference').then((r) => r.json()),
+        apiFetch('/api/datasets?key=danjing&usage=training').then((r) => r.json()),
+      ]);
+      const inferenceFiles = Array.isArray(inference.files) ? inference.files as DatasetFile[] : [];
+      const trainingFiles = Array.isArray(training.files) ? training.files as DatasetFile[] : [];
+      setDatasets(inferenceFiles);
+      setProjectOptions(
+        [...new Set([...inferenceFiles, ...trainingFiles]
+          .map((file) => String(file.project ?? '').trim())
+          .filter(Boolean))],
+      );
     } catch {
       /* ignore */
     }
   }, []);
+
+  const runImportInputs = async (): Promise<void> => {
+    const project = importProject.trim();
+    if (!project || importFiles.length === 0) return;
+    setImportBusy(true);
+    let imported = 0;
+    const failures: string[] = [];
+    try {
+      for (const file of importFiles) {
+        const qs = new URLSearchParams({
+          filename: file.name,
+          project,
+          usage: 'inference',
+        });
+        try {
+          const response = await apiFetch(`/api/datasets/danjing?${qs.toString()}`, {
+            method: 'POST',
+            body: file,
+          });
+          if (!response.ok) {
+            const body = await response.json().catch(() => ({})) as { error?: string };
+            failures.push(`${file.name}：${body.error || `HTTP ${response.status}`}`);
+          } else {
+            imported += 1;
+          }
+        } catch {
+          failures.push(`${file.name}：上传失败`);
+        }
+      }
+      if (imported > 0) {
+        toast.success(`已导入 ${imported} 口推理数据`);
+        await loadDatasets();
+      }
+      failures.slice(0, 3).forEach((message) => toast.error(message));
+      if (failures.length === 0) setImportOpen(false);
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const runDeleteInput = async (): Promise<void> => {
+    if (deleteInputTarget?.id == null) return;
+    setImportBusy(true);
+    try {
+      const response = await apiFetch(`/api/datasets/danjing?id=${deleteInputTarget.id}`, {
+        method: 'DELETE',
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(body.error || '删除失败');
+      }
+      setDatasetIds((current) => current.filter((id) => id !== deleteInputTarget.id));
+      setDeleteInputTarget(null);
+      toast.success('推理数据已删除');
+      await loadDatasets();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '删除失败');
+    } finally {
+      setImportBusy(false);
+    }
+  };
 
   const loadJobs = useCallback(async () => {
     try {
@@ -389,7 +466,7 @@ const Serving: React.FC = () => {
       <PageHeader
         title="单井批量推理"
         subtitle="使用已注册模型对平台单井工作簿执行离线推理，生成 CSV 和带 AI 预测道的工作簿副本。"
-        actions={<SecondaryButton icon={RefreshCw} onClick={() => { loadModels(); loadJobs(); loadApiKeys(); }}>刷新</SecondaryButton>}
+        actions={<SecondaryButton icon={RefreshCw} onClick={() => { loadModels(); loadDatasets(); loadJobs(); loadApiKeys(); }}>刷新</SecondaryButton>}
       />
       {createError && <div className="border-l-4 border-red-600 bg-red-50 px-4 py-3 text-sm text-red-700">{createError}</div>}
 
@@ -420,15 +497,46 @@ const Serving: React.FC = () => {
             )}
           </div>
           <div>
-            <div className="flex items-center justify-between mb-2"><span className="text-xs font-medium text-slate-500">待预测单井</span><span className="oil-chip oil-num">已选 {selectedDatasets.length} 口</span></div>
+            <div className="flex items-center justify-between gap-3 mb-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-slate-500">待预测单井</span>
+                <span className="oil-chip oil-num">已选 {selectedDatasets.length} 口</span>
+              </div>
+              <SecondaryButton
+                size="sm"
+                icon={UploadCloud}
+                onClick={() => {
+                  setImportProject(projectOptions[0] ?? '');
+                  setImportFiles([]);
+                  setImportOpen(true);
+                }}
+              >
+                导入推理数据
+              </SecondaryButton>
+            </div>
             <div className="border border-oil-border max-h-64 overflow-y-auto divide-y divide-slate-100">
               {datasets.map((dataset) => dataset.id != null && (
-                <label key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 cursor-pointer transition-colors">
+                <div key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 transition-colors">
                   <input type="checkbox" checked={datasetIds.includes(dataset.id)} onChange={() => setDatasetIds((current) => current.includes(dataset.id!) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id!])} className="accent-[#c90000]" />
                   <Database size={15} className="shrink-0 text-slate-400" />
-                  <span className="flex-1 text-sm text-slate-700">{dataset.name}</span><span className="text-xs text-slate-400">{dataset.project || '未分组'} · {dataset.statusLabel}</span>
-                </label>
+                  <span className="flex-1 min-w-0 truncate text-sm text-slate-700" title={dataset.name}>{dataset.name}</span>
+                  <span className="text-xs text-slate-400">{dataset.project || '未分组'}</span>
+                  <button
+                    type="button"
+                    className="p-1 text-slate-400 hover:text-oil-red"
+                    title="删除推理数据"
+                    aria-label={`删除推理数据 ${dataset.name}`}
+                    onClick={() => setDeleteInputTarget(dataset)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               ))}
+              {datasets.length === 0 && (
+                <div className="px-4 py-8 text-center text-xs text-slate-400">
+                  暂无推理数据，请先导入真正需要预测的单井工作簿。
+                </div>
+              )}
             </div>
             <div className="flex justify-end mt-4"><PrimaryButton icon={Play} disabled={busy || !modelId || datasetIds.length === 0} onClick={create}>{busy ? '创建中…' : '开始批量推理'}</PrimaryButton></div>
           </div>
@@ -628,6 +736,79 @@ const Serving: React.FC = () => {
         busy={busy}
         onCancel={() => !busy && setBatchOpen(false)}
         onConfirm={runBatchDelete}
+      />
+
+      {/* 真正推理数据导入：与训练/标注数据按 data_usage 隔离。 */}
+      <Modal
+        open={importOpen}
+        onClose={() => !importBusy && setImportOpen(false)}
+        title="导入推理数据"
+        eyebrow="INFERENCE INPUT"
+        subtitle="导入后仅出现在“待预测单井”"
+        closable={!importBusy}
+        footer={
+          <>
+            <SecondaryButton disabled={importBusy} onClick={() => setImportOpen(false)}>取消</SecondaryButton>
+            <PrimaryButton
+              icon={UploadCloud}
+              disabled={importBusy || !importProject.trim() || importFiles.length === 0}
+              onClick={runImportInputs}
+            >
+              {importBusy ? '导入中…' : `导入 ${importFiles.length || ''} 个文件`}
+            </PrimaryButton>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <label className="block">
+            <span className="text-xs font-medium text-slate-500 block mb-1.5">所属项目</span>
+            <input
+              list="serving-project-options"
+              value={importProject}
+              disabled={importBusy}
+              onChange={(event) => setImportProject(event.target.value)}
+              placeholder="选择或输入项目名称"
+              className={inputClass}
+            />
+            <datalist id="serving-project-options">
+              {projectOptions.map((project) => <option value={project} key={project} />)}
+            </datalist>
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium text-slate-500 block mb-1.5">单井工作簿</span>
+            <input
+              type="file"
+              multiple
+              accept=".xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              disabled={importBusy}
+              onChange={(event) => setImportFiles(Array.from(event.target.files ?? []))}
+              className="block w-full border border-oil-border bg-white px-3 py-2 text-sm file:mr-3 file:border-0 file:bg-oil-red-soft file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-oil-red"
+            />
+          </label>
+          <p className="text-xs leading-5 text-slate-500">
+            支持 .xls / .xlsx；沿用单井工作簿结构校验。推理数据不会进入数据标注和模型训练列表。
+          </p>
+          {importFiles.length > 0 && (
+            <div className="max-h-32 overflow-y-auto border border-oil-border divide-y divide-slate-100 text-xs">
+              {importFiles.map((file) => (
+                <div className="flex justify-between gap-3 px-3 py-2" key={`${file.name}-${file.size}`}>
+                  <span className="truncate">{file.name}</span>
+                  <span className="shrink-0 text-slate-400">{(file.size / 1024 / 1024).toFixed(1)} MB</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={deleteInputTarget !== null}
+        danger
+        title={`删除推理数据「${deleteInputTarget?.name ?? ''}」`}
+        description="将删除这份待预测工作簿；已创建任务使用的是独立快照，不受影响。"
+        busy={importBusy}
+        onCancel={() => !importBusy && setDeleteInputTarget(null)}
+        onConfirm={runDeleteInput}
       />
 
       {/* 结果详情弹窗（摘要 + 事件日志，plan §8.3） */}

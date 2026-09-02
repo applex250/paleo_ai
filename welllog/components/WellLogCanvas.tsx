@@ -1,4 +1,4 @@
-// 井剖面 SVG 画布：固定左列深度尺 + 曲线层（左）+ 右侧六列固定层。
+// 井剖面 SVG 画布：固定左列深度尺 + 曲线层（左）+ 右侧固定层；推理结果可插入预测微相列。
 //
 // ⚡ 深度尺固定左侧；组、段、岩性、微相/亚相/相固定右侧；其余轨道在曲线层。
 // ⚡ 双层自动拉伸：scale≥1 仅放大不压缩；曲线层 SVG=max(可用宽,逻辑总宽)，超出则横向滚动。
@@ -50,10 +50,15 @@ const COL_RESIZE_HANDLE_PX = 5;
 /** 曲线层至少保留的可用像素，避免固定层拖满后曲线层塌缩。 */
 const MIN_SCROLL_PANE_PX = 40;
 
-/** 右侧固定轨道：组 / 段 / 岩性 / 微相 / 亚相 / 相。 */
+/** 右侧固定轨道：组 / 段 / 岩性 /（预测微相）/ 微相 / 亚相 / 相。 */
 function isRightFixedTrack(cfg: AnyTrackConfig): boolean {
   if (cfg.type !== 'interval') return false;
-  if (cfg.dataKey === 'formation' || cfg.dataKey === 'member' || cfg.dataKey === 'lithology') {
+  if (
+    cfg.dataKey === 'formation' ||
+    cfg.dataKey === 'member' ||
+    cfg.dataKey === 'lithology' ||
+    cfg.dataKey === 'predictionMicroPhase'
+  ) {
     return true;
   }
   if (cfg.dataKey === 'facies') {

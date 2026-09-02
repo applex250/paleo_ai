@@ -19,6 +19,7 @@ const Evaluation = lazy(() => import('./pages/Evaluation'));
 const Serving = lazy(() => import('./pages/Serving'));
 const Monitoring = lazy(() => import('./pages/Monitoring'));
 const ApiDocs = lazy(() => import('./pages/ApiDocs'));
+const PredictionResults = lazy(() => import('./pages/PredictionResults'));
 const Settings = lazy(() => import('./pages/Settings'));
 
 const PageFallback: React.FC = () => (
@@ -98,6 +99,7 @@ const App: React.FC = () => {
           <Route path="serving" element={lazyRoute(Serving)} />
           <Route path="monitoring" element={lazyRoute(Monitoring)} />
           <Route path="api-docs" element={lazyRoute(ApiDocs)} />
+          <Route path="prediction-results" element={lazyRoute(PredictionResults)} />
           {/* 系统管理仅 admin：member 直达 URL 时重定向首页（后端 /api/admin 仍是权威校验） */}
           <Route
             path="settings"

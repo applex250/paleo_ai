@@ -232,6 +232,7 @@ export function collectFaciesNames(data: {
   facies?: { phase?: { name: string }[]; subPhase?: { name: string }[]; microPhase?: { name: string }[] };
   intervals?: {
     facies?: { phase?: { name: string }[]; subPhase?: { name: string }[]; microPhase?: { name: string }[] };
+    predictionMicroPhase?: { name: string }[];
   };
 }): string[] {
   const out: string[] = [];
@@ -251,6 +252,7 @@ export function collectFaciesNames(data: {
     if (!Array.isArray(arr)) continue;
     for (const it of arr) push(it?.name);
   }
+  for (const it of data.intervals?.predictionMicroPhase ?? []) push(it?.name);
   return out;
 }
 
@@ -271,3 +273,22 @@ export const DEFAULT_TRACKS: AnyTrackConfig[] = [
   { type: 'interval', width: 80, label: '亚相', group: '沉积相', dataKey: 'facies', faciesLevel: 'subPhase', alwaysVisible: true },
   { type: 'interval', width: 80, label: '相', group: '沉积相', dataKey: 'facies', faciesLevel: 'phase', alwaysVisible: true },
 ];
+
+const PREDICTION_MICRO_PHASE_TRACK: AnyTrackConfig = {
+  type: 'interval',
+  width: 80,
+  label: '预测微相',
+  group: '沉积相',
+  dataKey: 'predictionMicroPhase',
+  alwaysVisible: true,
+};
+
+/** 仅推理结果页插入只读预测轨道；默认标注页仍保持原六列。 */
+export function wellLogBaseTracks(showPredictionTrack = false): AnyTrackConfig[] {
+  if (!showPredictionTrack) return DEFAULT_TRACKS;
+  return [
+    ...DEFAULT_TRACKS.slice(0, 3),
+    PREDICTION_MICRO_PHASE_TRACK,
+    ...DEFAULT_TRACKS.slice(3),
+  ];
+}

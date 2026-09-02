@@ -2,7 +2,7 @@ import express, { Router, type NextFunction, type Request, type Response } from 
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { db } from './db';
+import { db, deletePredictionResultDatasets, importDanjing } from './db';
 import { DATA_DIR } from './util';
 import {
   DEFAULT_ML_CONFIG,
@@ -352,7 +352,7 @@ export const trainingRouter = (): Router => {
       .prepare(
         `SELECT id, name, project, status, stored_file AS storedFile, created_at AS createdAt
          FROM danjing_dataset
-         WHERE status = 3 AND (? = '' OR project = ?)${sql}
+         WHERE data_usage = 'training' AND status = 3 AND (? = '' OR project = ?)${sql}
          ORDER BY project, id DESC`,
       )
       .all(project, project, ...params);
@@ -874,6 +874,8 @@ function deletePredictionJobCascade(id: string, scope: ProjectScope): Prediction
     rollback();
     throw error; // 路由映射 500
   }
+  // 推理展示使用的可编辑结果副本与任务同生命周期。
+  deletePredictionResultDatasets(id);
   // workspace 清理：仅当位于 PREDICTION_ROOT 之下时执行（plan §13.5）。
   const workspace = String(row.workspace ?? '');
   if (workspace && path.resolve(workspace).startsWith(path.resolve(PREDICTION_ROOT) + path.sep)) {
@@ -895,6 +897,27 @@ export const predictionRouter = (): Router => {
   const router = Router();
   router.use(express.json({ limit: '2mb' }));
 
+  // 推理展示：仅返回已登记的结果工作簿；按任务分组由前端完成。
+  router.get('/results', (req, res) => {
+    const scope = resolveProjectScope(req.user!.id);
+    const { sql, params } = projectScopeClause(scope, 'd.project', 'd.created_by');
+    const rows = db
+      .prepare(
+        `SELECT d.id, d.name, d.size_bytes AS sizeBytes, d.created_at AS createdAt,
+                d.project, d.source_dataset_id AS sourceDatasetId,
+                p.id AS jobId, p.name AS jobName, p.finished_at AS finishedAt,
+                p.model_version_id AS modelVersionId,
+                m.name AS modelName, m.version AS modelVersion
+         FROM danjing_dataset d
+         JOIN prediction_jobs p ON p.id = d.source_job_id
+         LEFT JOIN model_versions m ON m.id = p.model_version_id
+         WHERE d.data_usage = 'prediction_result' AND p.status = 'completed'${sql}
+         ORDER BY p.finished_at DESC, d.id ASC`,
+      )
+      .all(...params);
+    return res.json({ results: rows });
+  });
+
   router.post('/jobs', (req, res) => {
     try {
       const scope = resolveProjectScope(req.user!.id);
@@ -909,7 +932,7 @@ export const predictionRouter = (): Router => {
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
-      const rows = selectDatasetRows(datasetIds);
+      const rows = selectDatasetRows(datasetIds, { usage: 'inference' });
       if (rows.length === 0 || rows.length !== new Set(datasetIds).size) {
         return res.status(400).json({ error: '部分单井数据不存在' });
       }
@@ -1393,7 +1416,48 @@ export const mlInternalRouter = (): Router => {
       const workbooks = Array.isArray(result.workbooks)
         ? result.workbooks.map((item) => safeWorkspaceChild(owned.row.workspace, String(item)))
         : [];
-      const safeResult = { ...result, resultCsv, workbooks };
+      // 平台批量推理的输入快照名为正整数数据 ID；API 临时井使用 api-well-*，不进入推理展示。
+      const inputs = db
+        .prepare(
+          `SELECT dataset_id AS datasetId, well_name AS wellName, project
+           FROM prediction_job_datasets WHERE job_id = ? AND dataset_id > 0`,
+        )
+        .all(req.params.id) as Array<{ datasetId: number; wellName: string | null; project: string | null }>;
+      const byId = new Map(inputs.map((item) => [item.datasetId, item]));
+      // complete 重试或上一次登记中断时，先清理该任务可能残留的结果副本。
+      deletePredictionResultDatasets(req.params.id);
+      const resultDatasets: Array<{
+        id: number;
+        sourceDatasetId: number;
+        wellName: string;
+        project: string;
+      }> = [];
+      try {
+        for (const workbook of workbooks) {
+          const sourceDatasetId = Number(path.basename(workbook, path.extname(workbook)));
+          const input = byId.get(sourceDatasetId);
+          if (!input || !fs.existsSync(workbook)) continue;
+          const wellName = String(input.wellName ?? '').trim() || `单井-${sourceDatasetId}`;
+          const project = String(input.project ?? '').trim() || '未分组';
+          const registered = importDanjing(
+            fs.readFileSync(workbook),
+            wellName,
+            project,
+            Number(owned.row.created_by),
+            {
+              dataUsage: 'prediction_result',
+              status: 3,
+              sourceJobId: req.params.id,
+              sourceDatasetId,
+            },
+          );
+          resultDatasets.push({ id: registered.id, sourceDatasetId, wellName, project });
+        }
+      } catch (error) {
+        deletePredictionResultDatasets(req.params.id);
+        throw error;
+      }
+      const safeResult = { ...result, resultCsv, workbooks, resultDatasets };
       db.prepare(
         `UPDATE prediction_jobs SET status='completed', stage='completed', progress=100,
          latest_message='批量推理完成', result_json=?, finished_at=?, updated_at=?,

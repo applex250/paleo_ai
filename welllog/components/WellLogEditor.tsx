@@ -17,7 +17,7 @@ import TrackHeaderDropdown from './TrackHeaderDropdown';
 import CursorReadout from './CursorReadout';
 import IntervalEditDialog, { type IntervalEditResult } from './IntervalEditDialog';
 import IntervalBlockEditDialog from './IntervalBlockEditDialog';
-import { DEFAULT_TRACKS, TRACK_WIDTH } from '../config';
+import { TRACK_WIDTH, wellLogBaseTracks } from '../config';
 import type { AnyTrackConfig, CurveData, IntervalItem } from '../types';
 import {
   applyCreateToData,
@@ -70,6 +70,8 @@ export interface WellLogEditorHandle {
 interface Props {
   fileId: number;
   name: string;
+  /** 推理结果页专用：插入只读预测微相轨道，其余岩性/微相编辑能力不变。 */
+  showPredictionTrack?: boolean;
   /** 锁失效后：保留显示但禁用新增/保存 */
   readOnly?: boolean;
   /** 亚相→微相规则组；弹窗按区间中心深度定向推荐微相 */
@@ -149,7 +151,15 @@ function toPayload(ops: IntervalOperation[]): IntervalOpPayload[] {
 }
 
 const WellLogEditor = forwardRef<WellLogEditorHandle, Props>(function WellLogEditor(
-  { fileId, name, readOnly = false, microPhaseRuleGroups, onPendingChange, onSaveStateChange },
+  {
+    fileId,
+    name,
+    showPredictionTrack = false,
+    readOnly = false,
+    microPhaseRuleGroups,
+    onPendingChange,
+    onSaveStateChange,
+  },
   ref,
 ) {
   const { data: loaded, loading, error } = useWellLogData(fileId, name);
@@ -235,7 +245,8 @@ const WellLogEditor = forwardRef<WellLogEditorHandle, Props>(function WellLogEdi
   };
 
   const tracks = useMemo<AnyTrackConfig[]>(() => {
-    if (!data) return DEFAULT_TRACKS;
+    const baseTracks = wellLogBaseTracks(showPredictionTrack);
+    if (!data) return baseTracks;
     const curveTracks: AnyTrackConfig[] = data.curves
       .filter((c) => selected.has(c.name))
       .map((c) => ({
@@ -244,8 +255,8 @@ const WellLogEditor = forwardRef<WellLogEditorHandle, Props>(function WellLogEdi
         label: c.name,
         curveNames: [c.name, ...(secondaries[c.name] ?? [])],
       }));
-    return [...curveTracks, ...DEFAULT_TRACKS];
-  }, [data, selected, secondaries]);
+    return [...curveTracks, ...baseTracks];
+  }, [data, selected, secondaries, showPredictionTrack]);
 
   const visibleCurves = useMemo(() => {
     if (!data) return [];

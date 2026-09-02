@@ -8,12 +8,14 @@ import WellLogCanvas from './WellLogCanvas';
 import CurveSelectionPanel from './CurveSelectionPanel';
 import TrackHeaderDropdown from './TrackHeaderDropdown';
 import CursorReadout from './CursorReadout';
-import { DEFAULT_TRACKS, TRACK_WIDTH } from '../config';
+import { TRACK_WIDTH, wellLogBaseTracks } from '../config';
 import type { AnyTrackConfig, CurveData } from '../types';
 
 interface Props {
   fileId: number;
   name: string;
+  /** 推理结果页专用：在岩性与微相之间展示只读预测微相。 */
+  showPredictionTrack?: boolean;
 }
 
 interface MenuState {
@@ -21,7 +23,7 @@ interface MenuState {
   anchor: DOMRect;
 }
 
-const WellLogViewer: React.FC<Props> = ({ fileId, name }) => {
+const WellLogViewer: React.FC<Props> = ({ fileId, name, showPredictionTrack = false }) => {
   const { data, loading, error } = useWellLogData(fileId, name);
   const [range, setRange] = useState<[number, number]>([0, 100]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -67,7 +69,8 @@ const WellLogViewer: React.FC<Props> = ({ fileId, name }) => {
 
   // 动态内容轨道：选中主曲线各一道（curveNames=[主,...副]）+ DEFAULT_TRACKS（组/岩性等，不含 depth）
   const tracks = useMemo<AnyTrackConfig[]>(() => {
-    if (!data) return DEFAULT_TRACKS;
+    const baseTracks = wellLogBaseTracks(showPredictionTrack);
+    if (!data) return baseTracks;
     const curveTracks: AnyTrackConfig[] = data.curves
       .filter((c) => selected.has(c.name))
       .map((c) => ({
@@ -76,8 +79,8 @@ const WellLogViewer: React.FC<Props> = ({ fileId, name }) => {
         label: c.name,
         curveNames: [c.name, ...(secondaries[c.name] ?? [])],
       }));
-    return [...curveTracks, ...DEFAULT_TRACKS];
-  }, [data, selected, secondaries]);
+    return [...curveTracks, ...baseTracks];
+  }, [data, selected, secondaries, showPredictionTrack]);
 
   // 当前可见曲线 = 右侧主曲线 ∪ 各列副曲线（去重，按出现顺序）—— 供光标数值读出框
   const visibleCurves = useMemo(() => {

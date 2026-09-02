@@ -62,6 +62,9 @@ export interface DatasetFile {
   status: number; // 0原始 1未完成 2工作中 3已完成
   statusLabel?: string; // 中文标签（后端统一映射）
   project?: string; // 单井数据项目归属；地震/切片接口可能无此字段
+  dataUsage?: 'training' | 'inference' | 'prediction_result';
+  sourceJobId?: string;
+  sourceDatasetId?: number;
 }
 
 // 登录用户（前端镜像 server/auth.ts 的 AuthUser + 响应附加的 role）

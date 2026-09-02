@@ -3,7 +3,7 @@
  * 保留列排除、同名测井优先、DT/AC/RT/RXO 独立、MLR 不进测井、非曲线轨道收敛。
  * 运行：npx tsx welllog/transform.selftest.ts
  */
-import { DEFAULT_TRACKS } from './config';
+import { DEFAULT_TRACKS, wellLogBaseTracks } from './config';
 import { transformWellLog } from './transform';
 import { MEASURED_CURVE_ALLOWLIST } from '../shared/wellWorkbookSchema';
 
@@ -311,6 +311,36 @@ console.log('--- sheet 名带井号后缀仍可分类 ---');
   assertEq(data.lithology[0]?.lithology, '砂岩', '后缀岩性');
   assertEq(data.intervals?.formation[0]?.name, '恩平组', '后缀组');
   assertEq(data.intervals?.facies.phase[0]?.name, '滨岸', '后缀相');
+}
+
+console.log('--- AI预测结果仅生成只读预测微相轨道数据 ---');
+{
+  const data = transformWellLog({
+    测井曲线: [
+      ['井号', '深度', 'GR'],
+      ['W-P', 100, 10],
+      ['W-P', 101, 11],
+      ['W-P', 102, 12],
+      ['W-P', 110, 13],
+    ],
+    AI预测结果: [
+      ['井号', '深度', '预测标签', '预测微相', '预测置信度'],
+      ['W-P', 100, 1, '河道', 0.7],
+      ['W-P', 101, 1, '河道', 0.8],
+      ['W-P', 102, 2, '河口坝', 0.9],
+      ['W-P', 110, 2, '河口坝', 0.6],
+    ],
+  }, 'W-P');
+  assertEq(
+    data.intervals?.predictionMicroPhase?.map((item) => item.name),
+    ['河道', '河口坝', '河口坝'],
+    '同相连续点合并，大深度断点拆段',
+  );
+  assertEq(
+    wellLogBaseTracks(true).map((track) => track.label),
+    ['组', '段', '岩性', '预测微相', '微相', '亚相', '相'],
+    '预测微相插入岩性与人工微相之间',
+  );
 }
 
 console.log(`\n=== transform.selftest: ${passed} passed, ${failed} failed ===`);

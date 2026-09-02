@@ -14,6 +14,8 @@ import {
   deleteFileDatasetScoped,
   closeDb,
   db,
+  deletePredictionResultDatasets,
+  type DanjingDataUsage,
 } from './db';
 import { runConvert } from './convert';
 import { isValidationFailure } from './convertCore';
@@ -167,7 +169,14 @@ app.get('/api/datasets', (req, res) => {
   const scope = resolveProjectScope(req.user!.id);
   let files;
   if (FOLDERS[key].useDb) {
-    files = listDanjingScoped(toDanjingAccessScope(scope));
+    const rawUsage = String(req.query.usage ?? 'training');
+    if (!['training', 'inference', 'prediction_result'].includes(rawUsage)) {
+      return send(res, 400, { error: 'invalid usage' });
+    }
+    files = listDanjingScoped(
+      toDanjingAccessScope(scope),
+      rawUsage as DanjingDataUsage,
+    );
   } else {
     // 地震/切片（plan §7.2）：file_dataset 元数据 + RBAC scope。
     files = listFileDatasets(key, toDanjingAccessScope(scope));
@@ -285,10 +294,16 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
       if (ext !== 'xls' && ext !== 'xlsx') {
         return send(res, 400, { error: '仅支持 .xls 或 .xlsx 文件' });
       }
+      const usage = String(req.query.usage ?? 'training');
+      if (usage !== 'training' && usage !== 'inference') {
+        return send(res, 400, { error: '单井导入用途仅支持 training 或 inference' });
+      }
       const result = await runConvert(Uint8Array.from(buf), ext);
       const data = Buffer.from(result.bytes);
       const { id, storedFile } = await enqueue(() =>
-        importDanjing(data, friendlyName, project, req.user!.id),
+        importDanjing(data, friendlyName, project, req.user!.id, {
+          dataUsage: usage,
+        }),
       );
       return send(res, 200, {
         ok: true,
@@ -298,6 +313,7 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
         toXlsx: true,
         converted: result.converted,
         project,
+        usage,
         wellName: result.wellName,
       });
     }
@@ -525,6 +541,7 @@ app.post('/api/ops/retention/cleanup', requireAuth, async (req, res) => {
       db.exec('ROLLBACK');
       return send(res, 500, { error: `清理 ${c.id} 失败：${String(e)}` });
     }
+    if (c.kind === 'prediction') deletePredictionResultDatasets(c.id);
     try {
       fs.rmSync(c.workspace, { recursive: true, force: true });
     } catch {

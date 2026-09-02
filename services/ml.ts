@@ -127,8 +127,29 @@ export interface PredictionJob {
   result?: {
     resultCsv?: string;
     workbooks?: string[];
+    resultDatasets?: Array<{
+      id: number;
+      sourceDatasetId: number;
+      wellName: string;
+      project: string;
+    }>;
     summary?: Record<string, any>;
   };
+}
+
+export interface PredictionResultFile {
+  id: number;
+  name: string;
+  sizeBytes: number;
+  createdAt: string;
+  project: string;
+  sourceDatasetId: number;
+  jobId: string;
+  jobName: string;
+  finishedAt: string;
+  modelVersionId: string;
+  modelName?: string;
+  modelVersion?: string;
 }
 
 const json = async <T>(response: Response): Promise<T> => {
@@ -307,6 +328,13 @@ export const fetchPredictionJobs = async (params?: PredictionListParams): Promis
   json<PredictionListResult>(
     await apiFetch(`/api/prediction/jobs?${toQs(params as Record<string, unknown>)}`),
   );
+
+export const fetchPredictionResults = async (): Promise<PredictionResultFile[]> => {
+  const data = await json<{ results: PredictionResultFile[] }>(
+    await apiFetch('/api/prediction/results'),
+  );
+  return data.results ?? [];
+};
 
 export const cancelPredictionJob = async (id: string): Promise<void> => {
   await json(await apiFetch(`/api/prediction/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }));

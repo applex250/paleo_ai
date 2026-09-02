@@ -289,6 +289,55 @@ function readChildSheetGrouped(
 }
 
 /**
+ * AI预测结果（深度点）→ 连续预测微相区间。
+ * 仅消费「深度、预测微相」，预测标签/置信度等字段刻意忽略；大深度断点不跨段合并。
+ */
+function readPredictionMicroPhase(sheets: Record<string, Matrix>): IntervalItem[] {
+  const sheetName = Object.keys(sheets).find((name) => name.trim() === 'AI预测结果');
+  if (!sheetName) return [];
+  const matrix = sheets[sheetName] ?? [];
+  if (matrix.length < 2) return [];
+  const header = headerOf(matrix);
+  const depthIdx = header.indexOf('深度');
+  const nameIdx = header.indexOf('预测微相');
+  if (depthIdx < 0 || nameIdx < 0) return [];
+  const points = matrix
+    .slice(1)
+    .map((row) => ({
+      depth: parseNum(row?.[depthIdx]),
+      name: String(row?.[nameIdx] ?? '').normalize('NFC').trim(),
+    }))
+    .filter((point): point is { depth: number; name: string } => point.depth != null && !!point.name)
+    .sort((a, b) => a.depth - b.depth);
+  if (points.length === 0) return [];
+
+  const gaps: number[] = [];
+  for (let i = 1; i < points.length; i++) {
+    const gap = points[i]!.depth - points[i - 1]!.depth;
+    if (gap > 0) gaps.push(gap);
+  }
+  gaps.sort((a, b) => a - b);
+  const step = gaps.length > 0 ? gaps[Math.floor(gaps.length / 2)]! : 1;
+  const gapLimit = Math.max(step * 1.5, step + 1e-9);
+  const out: IntervalItem[] = [];
+  let start = points[0]!.depth;
+  let previous = points[0]!.depth;
+  let name = points[0]!.name;
+  for (let i = 1; i < points.length; i++) {
+    const point = points[i]!;
+    const split = point.name !== name || point.depth - previous > gapLimit;
+    if (split) {
+      out.push({ top: start, bottom: previous + step, name });
+      start = point.depth;
+      name = point.name;
+    }
+    previous = point.depth;
+  }
+  out.push({ top: start, bottom: previous + step, name });
+  return out;
+}
+
+/**
  * 非曲线仅三类 sheet（分类名可带井号后缀）：
  * - 岩性道 → 岩性
  * - 地层单位道 → 组 / 段
@@ -306,6 +355,7 @@ function readAllIntervals(sheets: Record<string, Matrix>): {
   const phase: IntervalItem[] = [];
   const subPhase: IntervalItem[] = [];
   const microPhase: IntervalItem[] = [];
+  const predictionMicroPhase = readPredictionMicroPhase(sheets);
 
   const lit = sheetByCategory(sheets, 'lithology');
   if (lit) {
@@ -357,6 +407,7 @@ function readAllIntervals(sheets: Record<string, Matrix>): {
     lithologyDesc: [],
     systemsTract: [],
     sequence: [],
+    predictionMicroPhase,
     facies: {
       phase,
       subPhase,
@@ -558,7 +609,7 @@ export function transformWellLog(sheets: Record<string, Matrix>, wellName: strin
     'lithology',
     'lithologyDesc',
   ] as const) {
-    for (const it of intervals[key]) {
+    for (const it of intervals[key] ?? []) {
       see(it.top);
       see(it.bottom);
     }

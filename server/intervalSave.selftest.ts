@@ -43,9 +43,14 @@ function makeTempXlsx(): string {
     ['井号', '道名', '层号', '顶深', '顶TVD', '顶TVDSS', '底深', '底TVD', '底TVDSS', '文本'],
     ['TEST-WELL', '微相', '', 50, 50, '', 80, 80, '', '潮坪'],
   ];
+  const prediction = [
+    ['井号', '深度', '预测标签', '预测微相', '预测置信度'],
+    ['TEST-WELL', 100, 1, '河道', 0.91],
+  ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(curves), '测井曲线');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(lith), '岩性道');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(text), '文本道');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(prediction), 'AI预测结果');
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
   fs.writeFileSync(fp, buf);
   return fp;
@@ -90,6 +95,10 @@ console.log('--- create 岩性 ---');
   // Hidden meta
   const meta = wb.Workbook?.Sheets?.find((s) => s.name === '__interval_ops');
   assert(meta?.Hidden === 1, 'ops 表 Hidden=1');
+  assert(
+    sheetMatrix(wb, 'AI预测结果')[1]?.[3] === '河道',
+    '编辑岩性/人工微相时保留只读 AI预测结果',
+  );
 }
 
 console.log('--- 重复 operationId → duplicate ---');

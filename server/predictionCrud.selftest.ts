@@ -100,8 +100,9 @@ insModel('model-C', bobId, '{}');
 
 // 单井数据集（alice 项目A）；429 测试用，formationGroup='' 不读 xlsx
 db.prepare(
-  `INSERT INTO danjing_dataset (id, name, format, size_bytes, created_at, stored_file, status, project, created_by)
-   VALUES (9001, 'dj-q', 'xlsx', 1, ?, '9001.xlsx', 3, '项目A', ?)`,
+  `INSERT INTO danjing_dataset
+     (id, name, format, size_bytes, created_at, stored_file, status, project, created_by, data_usage)
+   VALUES (9001, 'dj-q', 'xlsx', 1, ?, '9001.xlsx', 3, '项目A', ?, 'inference')`,
 ).run(nowIso(), aliceId);
 
 const doneSummary = {
@@ -130,6 +131,32 @@ insPred('pred-alice-done', aliceId, 'model-A', 'Alpha预测', 'completed', JSON.
 insPred('pred-alice-done2', aliceId, 'model-B', 'Bravo预测', 'completed', '{}');
 insPred('pred-alice-queued', aliceId, 'model-A', 'Charlie预测', 'queued', '{}');
 insPred('pred-bob', bobId, 'model-C', 'Bob预测', 'completed', '{}');
+const workerCompleteWs = ws('pred-worker-complete');
+const workerResultDir = path.join(workerCompleteWs, 'results');
+const workerWorkbookDir = path.join(workerResultDir, 'workbooks');
+fs.mkdirSync(workerWorkbookDir, { recursive: true });
+const workerCsv = path.join(workerResultDir, 'prediction.csv');
+const workerWorkbook = path.join(workerWorkbookDir, '9001.xlsx');
+fs.writeFileSync(workerCsv, '井号,深度,预测微相\nW1,1,河道');
+fs.writeFileSync(workerWorkbook, 'worker-result-workbook');
+db.prepare(
+  `INSERT INTO prediction_jobs
+   (id,name,model_version_id,status,stage,progress,created_by,created_at,updated_at,
+    workspace,worker_id,lease_expires_at)
+   VALUES ('pred-worker-complete','Worker完成登记','model-A','predicting','predicting',80,?,?,?,?,?,?)`,
+).run(
+  aliceId,
+  nowIso(),
+  nowIso(),
+  workerCompleteWs,
+  'worker-test',
+  new Date(Date.now() + 60_000).toISOString(),
+);
+db.prepare(
+  `INSERT INTO prediction_job_datasets
+   (job_id, dataset_id, well_name, project, file_hash, snapshot_file)
+   VALUES ('pred-worker-complete', 9001, 'W1', '项目A', 'worker-h', '9001.xlsx')`,
+).run();
 // pred-alice-done 关联事件 + 数据集（验证三表清理）
 db.prepare(
   `INSERT INTO ml_job_events (job_id, kind, event_json, created_at) VALUES (?, 'prediction', '{}', ?)`,
@@ -138,6 +165,17 @@ db.prepare(
   `INSERT INTO prediction_job_datasets (job_id, dataset_id, well_name, project, file_hash, snapshot_file)
    VALUES (?, 9001, 'W1', '项目A', 'h', 's.xlsx')`,
 ).run('pred-alice-done');
+// 推理展示结果副本：验证列表授权与任务删除时的文件/记录级联。
+const editableResultPath = path.join(dataDir, 'danjing', '9101.xlsx');
+fs.mkdirSync(path.dirname(editableResultPath), { recursive: true });
+fs.writeFileSync(editableResultPath, 'editable-result');
+db.prepare(
+  `INSERT INTO danjing_dataset
+     (id, name, format, size_bytes, created_at, stored_file, status, project, created_by,
+      data_usage, source_job_id, source_dataset_id)
+   VALUES (9101, 'W1', 'xlsx', 15, ?, '9101.xlsx', 3, '项目A', ?,
+           'prediction_result', 'pred-alice-done', 9001)`,
+).run(nowIso(), aliceId);
 
 closeDb();
 
@@ -148,7 +186,14 @@ try {
   const server = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: repo,
     // ML_QUEUE_PER_USER=1：alice 已有 pred-alice-queued（活跃）→ POST 推理触发 429
-    env: { ...process.env, DATA_DIR: dataDir, PORT: String(port), SEED_USER: SEED, ML_QUEUE_PER_USER: '1' },
+    env: {
+      ...process.env,
+      DATA_DIR: dataDir,
+      PORT: String(port),
+      SEED_USER: SEED,
+      ML_QUEUE_PER_USER: '1',
+      ML_INTERNAL_TOKEN: 'prediction-display-test-token',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   children.push(server);
@@ -210,6 +255,37 @@ try {
       headers: { Cookie: cookie },
     }).then((r) => r.json() as Promise<JobList>);
 
+  // Worker complete 无需启动 Python Worker：直接验证结果工作簿登记成可编辑单井文件。
+  const completedByWorker = await fetch(
+    `${base}/api/internal/ml/jobs/pred-worker-complete/complete`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-ML-Token': 'prediction-display-test-token',
+      },
+      body: JSON.stringify({
+        workerId: 'worker-test',
+        result: {
+          resultCsv: workerCsv,
+          workbooks: [workerWorkbook],
+          summary: { wellCount: 1, rowCount: 1 },
+        },
+      }),
+    },
+  );
+  assert.equal(completedByWorker.status, 200, await completedByWorker.text());
+  const workerDisplay = await get('/api/prediction/results', alice);
+  const workerDisplayBody = (await workerDisplay.json()) as { results: Array<{ id: number; jobId: string }> };
+  const registeredWorkerResult = workerDisplayBody.results.find((item) => item.jobId === 'pred-worker-complete');
+  assert.ok(registeredWorkerResult, 'Worker complete 应登记推理展示结果');
+  const registeredDownload = await get(
+    `/api/datasets/danjing/file?id=${registeredWorkerResult.id}`,
+    alice,
+  );
+  assert.equal(registeredDownload.status, 200, '登记结果应可供预览/编辑器读取');
+  assert.equal((await del('pred-worker-complete', alice)).status, 200, '登记结果任务可删除');
+
   // ---- 8. 列表过滤（baseline 稳定）----
   const all = await list({}, alice);
   assert.equal(all.total, 3, 'alice 应见 3 个推理任务（Alpha/Bravo/Charlie）');
@@ -228,6 +304,13 @@ try {
     byModel.jobs.map((j) => j.name).sort(),
     ['Alpha预测', 'Charlie预测'],
   );
+
+  const displayResults = await get('/api/prediction/results', alice);
+  assert.equal(displayResults.status, 200);
+  const displayBody = (await displayResults.json()) as { results: Array<{ id: number; jobId: string }> };
+  assert.equal(displayBody.results.length, 1, '推理展示仅返回有权访问的已登记结果');
+  assert.equal(displayBody.results[0]!.id, 9101);
+  assert.equal(displayBody.results[0]!.jobId, 'pred-alice-done');
 
   // ---- 6. summary ----
   const sumOk = await get('/api/prediction/jobs/pred-alice-done/summary', alice);
@@ -248,12 +331,14 @@ try {
   assert.equal(dOk.status, 200, `DELETE 完成任务应 200（got ${dOk.status}）`);
   assert.deepEqual(await dOk.json(), { ok: true });
   assert.equal(fs.existsSync(doneWs), false, 'workspace 目录应消失');
+  assert.equal(fs.existsSync(editableResultPath), false, '推理展示结果副本应随任务删除');
   const ro = new DatabaseSync(dbPath, { readOnly: true });
   const cnt = (sql: string, param: string | number) =>
     (ro.prepare(sql).get(param) as { n: number }).n;
   assert.equal(cnt('SELECT COUNT(*) AS n FROM prediction_jobs WHERE id=?', 'pred-alice-done'), 0, 'prediction_jobs 行清零');
   assert.equal(cnt('SELECT COUNT(*) AS n FROM prediction_job_datasets WHERE job_id=?', 'pred-alice-done'), 0, 'prediction_job_datasets 行清零');
   assert.equal(cnt('SELECT COUNT(*) AS n FROM ml_job_events WHERE job_id=?', 'pred-alice-done'), 0, 'ml_job_events 行清零');
+  assert.equal(cnt('SELECT COUNT(*) AS n FROM danjing_dataset WHERE source_job_id=?', 'pred-alice-done'), 0, '推理展示结果行清零');
   ro.close();
 
   // ---- 2. DELETE queued → 409 JOB_ACTIVE ----

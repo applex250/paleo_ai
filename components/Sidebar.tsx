@@ -3,6 +3,7 @@ import { Link, NavLink } from 'react-router-dom';
 import {
   LayoutDashboard, Database, PenTool, BrainCircuit, BarChart2,
   Box, Server, Activity, BookOpen, Settings, PanelLeftClose, PanelLeftOpen,
+  Presentation,
 } from 'lucide-react';
 
 const navItems = [
@@ -15,6 +16,7 @@ const navItems = [
   { name: '推理服务', path: '/serving', icon: Server },
   { name: '监控与日志', path: '/monitoring', icon: Activity },
   { name: '接口文档', path: '/api-docs', icon: BookOpen },
+  { name: '推理展示', path: '/prediction-results', icon: Presentation },
 ];
 
 export interface SidebarProps {

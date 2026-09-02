@@ -56,6 +56,8 @@ export interface WellIntervals {
   lithologyDesc: IntervalItem[];
   systemsTract: IntervalItem[];
   sequence: IntervalItem[];
+  /** AI预测结果按深度点合并出的只读预测微相区间。 */
+  predictionMicroPhase?: IntervalItem[];
   facies: FaciesData;
 }
 

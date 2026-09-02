@@ -75,10 +75,19 @@ try {
     path.join(fakeRoot, 'data', 'raw_xlsx', name),
   );
   const datasetIds: number[] = [];
+  const inferenceDatasetIds: number[] = [];
   for (const source of sourceFiles) {
     const imported = importDanjing(fs.readFileSync(source), path.basename(source, '.xlsx'), 'SMOKE');
     db.prepare('UPDATE danjing_dataset SET status=3 WHERE id=?').run(imported.id);
     datasetIds.push(imported.id);
+    const inference = importDanjing(
+      fs.readFileSync(source),
+      path.basename(source, '.xlsx'),
+      'SMOKE',
+      null,
+      { dataUsage: 'inference' },
+    );
+    inferenceDatasetIds.push(inference.id);
   }
   closeDb();
   const sourcePath = path.join(dataDir, 'danjing', `${datasetIds[0]}.xlsx`);
@@ -307,7 +316,7 @@ try {
       body: JSON.stringify({
         name: 'ML 推理自测',
         modelVersionId,
-        datasetIds: [datasetIds[0]],
+        datasetIds: [inferenceDatasetIds[0]],
       }),
     },
     cookie,
@@ -338,6 +347,16 @@ try {
   const workbookBytes = await workbookDownload.arrayBuffer();
   assert.equal(workbookDownload.status, 200);
   assert.ok(workbookBytes.byteLength > 100, 'prediction workbook is empty');
+  const resultList = await request('/api/prediction/results', {}, cookie);
+  const resultListBody = (await resultList.json()) as { results: Array<{ id: number; jobId: string }> };
+  assert.equal(resultList.status, 200);
+  assert.equal(resultListBody.results.filter((item) => item.jobId === predictionId).length, 1);
+  const resultFile = await request(
+    `/api/datasets/danjing/file?id=${resultListBody.results.find((item) => item.jobId === predictionId)!.id}`,
+    {},
+    cookie,
+  );
+  assert.equal(resultFile.status, 200, 'registered editable prediction result missing');
   const predictionReload = await request(
     '/api/prediction/jobs',
     {
@@ -345,7 +364,7 @@ try {
       body: JSON.stringify({
         name: 'ML 模型重载推理自测',
         modelVersionId,
-        datasetIds: [datasetIds[0]],
+        datasetIds: [inferenceDatasetIds[0]],
       }),
     },
     cookie,

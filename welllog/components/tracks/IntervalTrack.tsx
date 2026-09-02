@@ -16,7 +16,7 @@ function intervalColor(
   data: WellLogData,
 ): string {
   // 沉积相三轨道：全局注册表精确匹配，禁止 pastel/下标兜底
-  if (cfg.dataKey === 'facies') {
+  if (cfg.dataKey === 'facies' || cfg.dataKey === 'predictionMicroPhase') {
     return resolveFaciesIntervalColor(name, data.faciesColors);
   }
   const cm = cfg.colorMapping;

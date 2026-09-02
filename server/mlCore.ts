@@ -314,7 +314,11 @@ export interface MlDatasetRow {
 
 export function selectDatasetRows(
   ids: number[],
-  options: { project?: string; completedOnly?: boolean } = {},
+  options: {
+    project?: string;
+    completedOnly?: boolean;
+    usage?: 'training' | 'inference';
+  } = {},
 ): MlDatasetRow[] {
   const cleanIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
   if (cleanIds.length === 0) return [];
@@ -322,9 +326,10 @@ export function selectDatasetRows(
   const rows = db
     .prepare(
       `SELECT id, name, project, status, stored_file AS storedFile
-       FROM danjing_dataset WHERE id IN (${placeholders})`,
+       FROM danjing_dataset
+       WHERE data_usage = ? AND id IN (${placeholders})`,
     )
-    .all(...cleanIds) as unknown as MlDatasetRow[];
+    .all(options.usage ?? 'training', ...cleanIds) as unknown as MlDatasetRow[];
   return rows.filter((row) => {
     if (options.completedOnly && row.status !== 3) return false;
     if (options.project != null && row.project !== options.project) return false;
