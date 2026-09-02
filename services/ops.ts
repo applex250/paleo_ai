@@ -17,6 +17,7 @@ const json = async <T>(response: Response): Promise<T> => {
 export interface ApiKeySummary {
   id: number;
   name: string;
+  key: string;
   keyPrefix: string;
   createdBy: number;
   createdByUsername: string | null;
@@ -51,7 +52,7 @@ export const createApiKey = async (name: string): Promise<ApiKeyCreated> =>
     }),
   );
 
-export const revokeApiKey = async (id: number): Promise<void> => {
+export const deleteApiKey = async (id: number): Promise<void> => {
   await json(await apiFetch(`/api/api-keys/${id}`, { method: 'DELETE' }));
 };
 

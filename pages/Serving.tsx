@@ -23,8 +23,8 @@ import {
 import {
   apiPredict,
   createApiKey,
+  deleteApiKey,
   fetchApiKeys,
-  revokeApiKey,
   type ApiKeyCreated,
   type ApiKeySummary,
   type ApiPredictResponse,
@@ -110,7 +110,7 @@ const Serving: React.FC = () => {
   const [keyName, setKeyName] = useState('');
   const [keyBusy, setKeyBusy] = useState(false);
   const [newKey, setNewKey] = useState<ApiKeyCreated | null>(null);
-  const [revokeTarget, setRevokeTarget] = useState<ApiKeySummary | null>(null);
+  const [deleteKeyTarget, setDeleteKeyTarget] = useState<ApiKeySummary | null>(null);
   const [copied, setCopied] = useState('');
   const [testOpen, setTestOpen] = useState(false);
   const [testModelId, setTestModelId] = useState('');
@@ -150,16 +150,16 @@ const Serving: React.FC = () => {
     }
   };
 
-  const runRevokeKey = async (): Promise<void> => {
-    if (!revokeTarget) return;
+  const runDeleteKey = async (): Promise<void> => {
+    if (!deleteKeyTarget) return;
     setKeyBusy(true);
     try {
-      await revokeApiKey(revokeTarget.id);
-      toast.success('密钥已吊销');
-      setRevokeTarget(null);
+      await deleteApiKey(deleteKeyTarget.id);
+      toast.success('密钥已删除');
+      setDeleteKeyTarget(null);
       await loadApiKeys();
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '吊销失败');
+      toast.error(e instanceof Error ? e.message : '删除失败');
     } finally {
       setKeyBusy(false);
     }
@@ -504,14 +504,14 @@ const Serving: React.FC = () => {
           <div>
             <div className="flex items-center justify-between mb-2">
               <h3 className="text-sm font-bold text-slate-700">API 密钥</h3>
-              <span className="text-xs text-slate-400">密钥仅创建时完整展示一次；吊销后立即失效</span>
+              <span className="text-xs text-slate-400">密钥可随时复制；删除后立即失效</span>
             </div>
             <div className="overflow-x-auto border border-oil-border">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left text-slate-400 border-b border-oil-border bg-stone-50">
                     <th className="px-3 py-2 font-medium">名称</th>
-                    <th className="px-3 py-2 font-medium">密钥前缀</th>
+                    <th className="px-3 py-2 font-medium">密钥</th>
                     <th className="px-3 py-2 font-medium">创建时间</th>
                     <th className="px-3 py-2 font-medium">最近使用</th>
                     <th className="px-3 py-2 font-medium">调用量（24h / 累计）</th>
@@ -525,13 +525,18 @@ const Serving: React.FC = () => {
                   ) : apiKeys.map((k) => (
                     <tr key={k.id} className="border-b border-slate-100 last:border-b-0">
                       <td className="px-3 py-2 font-medium whitespace-nowrap">{k.name}{k.createdByUsername ? <span className="text-slate-400 ml-1">（{k.createdByUsername}）</span> : null}</td>
-                      <td className="px-3 py-2 font-mono">{k.keyPrefix}…</td>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap">
+                        {k.key}
+                        <button type="button" onClick={() => copyText(k.key, `api-key-${k.id}`)} className="ml-2 text-slate-400 hover:text-oil-red align-middle" aria-label="复制密钥" title="复制密钥">
+                          {copied === `api-key-${k.id}` ? <Check size={12} className="inline text-emerald-600" /> : <Copy size={12} className="inline" />}
+                        </button>
+                      </td>
                       <td className="px-3 py-2 whitespace-nowrap">{new Date(k.createdAt).toLocaleString()}</td>
                       <td className="px-3 py-2 whitespace-nowrap">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</td>
                       <td className="px-3 py-2 oil-num whitespace-nowrap">{k.callCount24h} / {k.callCount}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{k.revoked ? <StatusBadge tone="danger">已吊销</StatusBadge> : <StatusBadge tone="success">有效</StatusBadge>}</td>
+                      <td className="px-3 py-2 whitespace-nowrap"><StatusBadge tone="success">有效</StatusBadge></td>
                       <td className="px-3 py-2 whitespace-nowrap">
-                        {!k.revoked && <SecondaryButton size="sm" className="border-red-200 text-red-700 hover:bg-red-50" onClick={() => setRevokeTarget(k)}>吊销</SecondaryButton>}
+                        <SecondaryButton size="sm" icon={Trash2} className="border-red-200 text-red-700 hover:bg-red-50" onClick={() => setDeleteKeyTarget(k)}>删除</SecondaryButton>
                       </td>
                     </tr>
                   ))}
@@ -705,26 +710,25 @@ const Serving: React.FC = () => {
           </div>
         </Modal>
       )}
-      {/* 生成 API 密钥弹窗：创建后完整密钥仅展示一次 */}
+      {/* 生成 API 密钥弹窗 */}
       <Modal
         open={keyModalOpen}
         onClose={() => !keyBusy && setKeyModalOpen(false)}
         eyebrow="API ACCESS"
         title={newKey ? '密钥已生成' : '生成 API 密钥'}
-        subtitle={newKey ? newKey.keyPrefix : '为外部调用方签发推理服务凭据'}
+        subtitle={newKey ? '可在密钥列表中随时复制' : '为外部调用方签发推理服务凭据'}
         closable={!keyBusy}
       >
         {newKey ? (
           <div className="space-y-4">
-            <div className="border-l-4 border-l-oil-gold bg-yellow-50 px-4 py-3 text-xs text-yellow-800">
-              完整密钥仅此一次展示，请立即复制并妥善保存；平台只保存其哈希，丢失后只能吊销重建。
-            </div>
             <div className="flex items-center gap-2 border border-oil-border bg-stone-50 px-3 py-2.5">
               <code className="flex-1 font-mono text-xs break-all">{newKey.key}</code>
-              <SecondaryButton size="sm" icon={copied === 'newkey' ? Check : Copy} onClick={() => copyText(newKey.key, 'newkey')}>{copied === 'newkey' ? '已复制' : '复制'}</SecondaryButton>
+              <button type="button" onClick={() => copyText(newKey.key, 'newkey')} className="p-1 text-slate-400 hover:text-oil-red rounded-sm transition-colors" aria-label="复制密钥" title="复制密钥">
+                {copied === 'newkey' ? <Check size={16} className="text-emerald-600" /> : <Copy size={16} />}
+              </button>
             </div>
-            <p className="text-xs text-slate-500">调用示例：<code className="font-mono">X-API-Key: {newKey.keyPrefix}…</code>（详见<Link to="/api-docs" className="text-oil-red underline underline-offset-2 ml-1">接口文档</Link>）</p>
-            <div className="flex justify-end"><PrimaryButton onClick={() => setKeyModalOpen(false)}>我已保存，关闭</PrimaryButton></div>
+            <p className="text-xs text-slate-500">调用示例：<code className="font-mono break-all">X-API-Key: {newKey.key}</code>（详见<Link to="/api-docs" className="text-oil-red underline underline-offset-2 ml-1">接口文档</Link>）</p>
+            <div className="flex justify-end"><PrimaryButton onClick={() => setKeyModalOpen(false)}>关闭</PrimaryButton></div>
           </div>
         ) : (
           <div className="space-y-4">
@@ -740,15 +744,15 @@ const Serving: React.FC = () => {
         )}
       </Modal>
 
-      {/* 吊销密钥确认 */}
+      {/* 删除密钥确认 */}
       <ConfirmDialog
-        open={revokeTarget !== null}
+        open={deleteKeyTarget !== null}
         danger
-        title={`吊销密钥「${revokeTarget?.name ?? ''}」`}
-        description="吊销后使用该密钥的调用将立即被拒绝（403），不可恢复。"
+        title={`删除密钥「${deleteKeyTarget?.name ?? ''}」`}
+        description="删除后使用该密钥的调用将立即被拒绝（403），并从列表中移除，不可恢复。"
         busy={keyBusy}
-        onCancel={() => !keyBusy && setRevokeTarget(null)}
-        onConfirm={runRevokeKey}
+        onCancel={() => !keyBusy && setDeleteKeyTarget(null)}
+        onConfirm={runDeleteKey}
       />
 
       {/* 对外推理 API 快速测试（走浏览器会话调真实对外端点） */}

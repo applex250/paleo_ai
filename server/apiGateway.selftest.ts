@@ -3,7 +3,7 @@
  *
  * 场景：admin + alice(member) + bob(member)；alice 有已上线/未上线模型各一，bob 有已上线模型。
  * 断言：
- *  1. 密钥：创建/列表/吊销；无效与已吊销密钥分别 401/403。
+ *  1. 密钥：创建/列表/删除；无效与已删除密钥分别 401/403。
  *  2. /api/v1/models：RBAC 过滤（member 仅见本人已上线）+ inputSchema 摘要。
  *  3. /api/v1/predict：缺曲线 400、未上线 404、他人模型 403、窗口不足 400、
  *     合法输入 + waitTimeoutSeconds=1 → 202 + jobId（无 Worker，任务保持排队）。
@@ -194,11 +194,12 @@ try {
     400,
     '空名称应 400',
   );
-  const aliceKeys = await json<{ keys: Array<{ id: number; name: string; callCount: number }> }>(
+  const aliceKeys = await json<{ keys: Array<{ id: number; name: string; key: string; callCount: number }> }>(
     await fetch(`${base}/api/api-keys`, { headers: { Cookie: alice } }),
   );
   assert.equal(aliceKeys.keys.length, 1, 'alice 应只见自己的密钥');
   assert.equal(aliceKeys.keys[0]!.name, '生产调用');
+  assert.equal(aliceKeys.keys[0]!.key, keyCreate.key, '列表应返回完整密钥，供后续重复复制');
 
   const aliceKey = keyCreate.key;
   const adminKey = adminKeyCreate.key;
@@ -298,25 +299,30 @@ try {
   r = await predict({ modelVersionId: 'model-alice-dep', waitTimeoutSeconds: 1, wells: [{ wellName: 'W2', rows: goodRows }] }, { Cookie: alice });
   assert.equal(r.status, 202, '浏览器会话应可调 /api/v1/predict');
 
-  // ---- 8. 吊销密钥 ----
-  const list2 = await json<{ keys: Array<{ id: number; revoked: boolean; callCount: number }> }>(
+  // ---- 8. 删除密钥：前端列表隐藏，但旧密钥立即失效 ----
+  const list2 = await json<{ keys: Array<{ id: number; callCount: number }> }>(
     await fetch(`${base}/api/api-keys`, { headers: { Cookie: alice } }),
   );
   assert.ok(list2.keys[0]!.callCount >= 3, '密钥调用计数应随请求增长');
-  const revoked = await fetch(`${base}/api/api-keys/${list2.keys[0]!.id}`, {
+  const deletedId = list2.keys[0]!.id;
+  const deleted = await fetch(`${base}/api/api-keys/${deletedId}`, {
     method: 'DELETE',
     headers: { Cookie: alice },
   });
-  assert.equal(revoked.status, 200, '本人可吊销密钥');
+  assert.equal(deleted.status, 200, '本人可删除密钥');
+  const listAfterDelete = await json<{ keys: Array<{ id: number }> }>(
+    await fetch(`${base}/api/api-keys`, { headers: { Cookie: alice } }),
+  );
+  assert.ok(!listAfterDelete.keys.some((key) => key.id === deletedId), '删除的密钥不得返回给前端');
   r = await predict({ modelVersionId: 'model-alice-dep', wells: [{ wellName: 'W1', rows: goodRows }] }, withKey(aliceKey));
-  assert.equal(r.status, 403, '已吊销密钥应 403');
+  assert.equal(r.status, 403, '已删除密钥应 403');
   assert.equal((await json<Err>(r)).code, 'REVOKED_API_KEY');
 
   // ---- 9. 监控聚合 ----
   const monAdmin = await json<{
     api: {
       totals24h: { calls: number; errors: number; avgLatencyMs: number | null };
-      perKey: unknown[];
+      perKey: Array<{ id: number }>;
       recent: Array<{ path: string; keyName?: string; authType: string }>;
       admin: boolean;
     };
@@ -326,7 +332,8 @@ try {
   assert.ok(monAdmin.api.totals24h.calls >= 12, '用量记录应覆盖全部 /api/v1 请求（含 401/403）');
   assert.ok(monAdmin.api.totals24h.errors >= 4, '失败请求应计入 errors');
   assert.ok(monAdmin.api.admin === true);
-  assert.ok(monAdmin.api.perKey.length >= 2, 'admin 可见密钥明细');
+  assert.ok(monAdmin.api.perKey.length >= 1, 'admin 可见未删除的密钥明细');
+  assert.ok(!monAdmin.api.perKey.some((key) => key.id === deletedId), '已删除密钥不得出现在监控明细');
   assert.ok(
     monAdmin.api.recent.some((x) => x.path === '/api/v1/models' && x.authType === 'none'),
     '401 未认证请求也应留痕',

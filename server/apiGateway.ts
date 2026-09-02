@@ -3,7 +3,7 @@
 // - 推理复用现有 prediction_jobs 队列：把调用方 JSON 行合成为规范单井工作簿写入任务
 //   workspace/input/，由 GPU Worker 执行——新上线模型天然可调，共用队列容量控制（429）。
 // - 鉴权双通道：X-API-Key / Authorization: Bearer 密钥（外部），或浏览器会话（在线测试）。
-//   密钥仅存 sha256 哈希，明文只在创建时返回一次。
+//   密钥哈希用于鉴权，密钥值用于授权用户重复复制。
 // - 每个请求（含 401/403 失败）写入 api_usage_log，供监控页聚合展示。
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
@@ -73,7 +73,7 @@ const v1Auth = (req: Request, res: Response, next: NextFunction): void => {
       return;
     }
     if (key.revokedAt) {
-      res.status(403).json({ code: 'REVOKED_API_KEY', error: 'API 密钥已吊销' });
+      res.status(403).json({ code: 'REVOKED_API_KEY', error: 'API 密钥已删除' });
       return;
     }
     db.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(now(), key.id);
@@ -599,17 +599,20 @@ export const apiKeyMgmtRouter = (): Router => {
             .prepare(
               `SELECT k.id, k.name, k.key_prefix AS keyPrefix, k.created_by AS createdBy,
                       u.username AS createdByUsername, k.created_at AS createdAt,
-                      k.last_used_at AS lastUsedAt, k.revoked_at AS revokedAt
-               FROM api_keys k LEFT JOIN users u ON u.id = k.created_by ORDER BY k.id DESC`,
+                      k.last_used_at AS lastUsedAt, k.revoked_at AS revokedAt,
+                      k.key_value AS key
+               FROM api_keys k LEFT JOIN users u ON u.id = k.created_by
+               WHERE k.revoked_at IS NULL ORDER BY k.id DESC`,
             )
             .all()
         : db
             .prepare(
               `SELECT k.id, k.name, k.key_prefix AS keyPrefix, k.created_by AS createdBy,
                       u.username AS createdByUsername, k.created_at AS createdAt,
-                      k.last_used_at AS lastUsedAt, k.revoked_at AS revokedAt
+                      k.last_used_at AS lastUsedAt, k.revoked_at AS revokedAt,
+                      k.key_value AS key
                FROM api_keys k LEFT JOIN users u ON u.id = k.created_by
-               WHERE k.created_by = ? ORDER BY k.id DESC`,
+               WHERE k.created_by = ? AND k.revoked_at IS NULL ORDER BY k.id DESC`,
             )
             .all(req.user!.id)
     ) as Array<{
@@ -621,6 +624,7 @@ export const apiKeyMgmtRouter = (): Router => {
       createdAt: string;
       lastUsedAt: string | null;
       revokedAt: string | null;
+      key: string;
     }>;
     const stmt24 = db.prepare(
       'SELECT COUNT(*) AS c FROM api_usage_log WHERE api_key_id = ? AND created_at >= ?',
@@ -652,9 +656,9 @@ export const apiKeyMgmtRouter = (): Router => {
     const createdAt = now();
     const result = db
       .prepare(
-        'INSERT INTO api_keys (name, key_prefix, key_hash, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO api_keys (name, key_prefix, key_hash, key_value, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
-      .run(name, key.slice(0, 10), sha256(key), req.user!.id, createdAt) as {
+      .run(name, key.slice(0, 10), sha256(key), key, req.user!.id, createdAt) as {
       lastInsertRowid: number | bigint;
     };
     return res.status(201).json({
@@ -663,7 +667,7 @@ export const apiKeyMgmtRouter = (): Router => {
       key,
       keyPrefix: key.slice(0, 10),
       createdAt,
-      notice: '完整密钥仅此一次返回，请立即妥善保存',
+      notice: '密钥已生成，可随时在推理服务页复制',
     });
   });
 
@@ -671,15 +675,14 @@ export const apiKeyMgmtRouter = (): Router => {
     if (!/^\d+$/.test(req.params.id)) return res.status(400).json({ error: 'invalid id' });
     const scope = resolveProjectScope(req.user!.id);
     const row = db
-      .prepare('SELECT id, created_by AS createdBy, revoked_at AS revokedAt FROM api_keys WHERE id = ?')
+      .prepare('SELECT id, created_by AS createdBy FROM api_keys WHERE id = ? AND revoked_at IS NULL')
       .get(Number(req.params.id)) as
-      | { id: number; createdBy: number; revokedAt: string | null }
+      | { id: number; createdBy: number }
       | undefined;
     if (!row || (!scope.admin && Number(row.createdBy) !== req.user!.id)) {
       return res.status(404).json({ error: '密钥不存在' });
     }
-    if (row.revokedAt) return res.status(409).json({ error: '密钥已吊销' });
-    db.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ?').run(now(), row.id);
+    db.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now(), row.id);
     return res.json({ ok: true });
   });
 
@@ -767,6 +770,7 @@ export const buildMonitoringOverview = (
           `SELECT k.id, k.name, k.key_prefix AS keyPrefix, k.revoked_at AS revokedAt,
                   COUNT(l.id) AS calls, MAX(l.created_at) AS lastUsedAt
            FROM api_keys k LEFT JOIN api_usage_log l ON l.api_key_id = k.id
+           WHERE k.revoked_at IS NULL
            GROUP BY k.id ORDER BY k.id DESC`,
         )
         .all() as Array<{
@@ -786,7 +790,7 @@ export const buildMonitoringOverview = (
                     l.method, l.path, l.status_code AS statusCode, l.duration_ms AS durationMs,
                     l.model_version_id AS modelVersionId, m.name AS modelName, l.job_id AS jobId, l.error
              FROM api_usage_log l
-             LEFT JOIN api_keys k ON k.id = l.api_key_id
+             LEFT JOIN api_keys k ON k.id = l.api_key_id AND k.revoked_at IS NULL
              LEFT JOIN model_versions m ON m.id = l.model_version_id
              ORDER BY l.id DESC LIMIT 50`,
           )

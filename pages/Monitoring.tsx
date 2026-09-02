@@ -6,7 +6,7 @@ import {
 import {
   Activity, AlertTriangle, CheckCircle, Clock, Database, Gauge, RefreshCw, Server, Terminal,
 } from 'lucide-react';
-import { PageHeader, SecondaryButton, StatusBadge, SurfaceCard } from '../components/ui/OilUI';
+import { PageHeader, SecondaryButton, SurfaceCard } from '../components/ui/OilUI';
 import {
   fetchMonitoringOverview, formatDuration, formatUptime, type MonitoringOverview,
 } from '../services/ops';
@@ -279,7 +279,6 @@ const Monitoring: React.FC = () => {
                     <tr key={k.id} className="border-b border-slate-100 last:border-b-0">
                       <td className="px-3 py-2 font-medium whitespace-nowrap">
                         {k.name}
-                        {k.revokedAt ? <StatusBadge tone="danger" className="ml-2">已吊销</StatusBadge> : null}
                       </td>
                       <td className="px-3 py-2 whitespace-nowrap">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</td>
                       <td className="px-3 py-2 oil-num text-right">{k.calls}</td>

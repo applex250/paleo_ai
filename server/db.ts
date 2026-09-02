@@ -277,7 +277,7 @@ db.exec(`
     ON ml_job_events(job_id, id);
 `);
 
-// 对外推理 API（/api/v1）：密钥与调用用量。密钥仅存 sha256 哈希，明文只在创建时返回一次；
+// 对外推理 API（/api/v1）：密钥与调用用量。哈希用于鉴权，密钥值用于授权用户重复复制；
 // usage_log 记录每个 /api/v1 请求（含 401/403 失败），供监控页聚合。
 db.exec(`
   CREATE TABLE IF NOT EXISTS api_keys (
@@ -285,6 +285,7 @@ db.exec(`
     name         TEXT NOT NULL,
     key_prefix   TEXT NOT NULL,
     key_hash     TEXT NOT NULL UNIQUE,
+    key_value    TEXT NOT NULL,
     created_by   INTEGER NOT NULL,
     created_at   TEXT NOT NULL,
     last_used_at TEXT,
@@ -307,6 +308,28 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_api_usage_created ON api_usage_log(created_at);
   CREATE INDEX IF NOT EXISTS idx_api_usage_key ON api_usage_log(api_key_id);
 `);
+
+// 密钥改为可重复复制后，旧库中只存哈希的密钥无法还原原文。
+// 本项目仍处于开发阶段，按产品要求重建密钥表并清除历史密钥；调用审计日志保留。
+const migrateApiKeyValueStorage = (): void => {
+  const cols = db.prepare('PRAGMA table_info(api_keys)').all() as Array<{ name: string }>;
+  if (cols.some((c) => c.name === 'key_value')) return;
+  db.exec(`
+    DROP TABLE api_keys;
+    CREATE TABLE api_keys (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      name         TEXT NOT NULL,
+      key_prefix   TEXT NOT NULL,
+      key_hash     TEXT NOT NULL UNIQUE,
+      key_value    TEXT NOT NULL,
+      created_by   INTEGER NOT NULL,
+      created_at   TEXT NOT NULL,
+      last_used_at TEXT,
+      revoked_at   TEXT
+    );
+  `);
+};
+migrateApiKeyValueStorage();
 
 const migrateMlTrainingColumns = (): void => {
   const cols = db.prepare('PRAGMA table_info(training_jobs)').all() as Array<{ name: string }>;

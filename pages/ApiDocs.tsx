@@ -80,7 +80,7 @@ const StatusTable: React.FC = () => (
           ]],
           ['400 INVALID_INPUT', '请求校验失败', 'wells / rows 数据不合法：缺少模型要求的曲线列、深度或曲线非数值、连续递增深度点不足窗口、井数或行数超上限等；error 字段给出具体井名与行号'],
           ['401 UNAUTHENTICATED / INVALID_API_KEY', '未认证', '未携带 API 密钥或登录会话，或密钥格式无效；检查请求头 X-API-Key'],
-          ['403 REVOKED_API_KEY / MODEL_FORBIDDEN', '无权访问', '密钥已被吊销；或无权调用目标模型（非本人创建且非管理员）'],
+          ['403 REVOKED_API_KEY / MODEL_FORBIDDEN', '无权访问', '密钥已被删除；或无权调用目标模型（非本人创建且非管理员）'],
           ['404 MODEL_NOT_FOUND / JOB_NOT_FOUND', '资源不存在', '模型不存在或未上线（modelVersionId 传 latest 且无任何已上线模型时同样 404）；或轮询的任务不存在 / 无权查看'],
           ['429 QUEUE_FULL', '队列已满', '推理队列达到容量上限（与平台训练 / 批量推理共享：每用户 4、全局 16 个活跃任务）；稍后重试，或等待已有任务结束'],
           ['500 INTERNAL', '服务端内部异常', '非调用方数据问题：请稍后重试；若持续出现请联系平台管理员（后端日志记录了具体原因）'],
@@ -148,7 +148,7 @@ const ApiDocs: React.FC = () => {
           <div className="flex flex-wrap items-center gap-4 text-sm">
             <span className="flex items-center gap-2 text-slate-600">
               <KeyRound size={15} className="text-oil-red" />
-              密钥在 <Link to="/serving" className="text-oil-red underline underline-offset-2">推理服务 → 对外推理 API</Link> 页生成（完整密钥仅展示一次）
+              密钥在 <Link to="/serving" className="text-oil-red underline underline-offset-2">推理服务 → 对外推理 API</Link> 页生成，可随时复制；删除后立即失效。
             </span>
             <span className="flex items-center gap-2 text-slate-600">
               <ShieldCheck size={15} className="text-oil-gold" />
