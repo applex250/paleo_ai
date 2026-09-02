@@ -86,12 +86,16 @@ export const SurfaceCard: React.FC<SurfaceCardProps> = ({
 }) => (
   <article className={`oil-surface ${padded ? 'p-6' : ''} ${className ?? ''}`}>
     {title || headerExtra ? (
-      <div className="flex items-start justify-between gap-4 mb-4">
+      <div
+        className={`flex flex-col gap-4 mb-4 sm:flex-row sm:items-start sm:justify-between ${
+          padded ? '' : 'px-6 pt-6'
+        }`}
+      >
         <div className="min-w-0">
           {title ? <h2 className="oil-section-title text-lg">{title}</h2> : null}
           {description ? <p className="text-xs text-stone-400 mt-2">{description}</p> : null}
         </div>
-        {headerExtra ? <div className="shrink-0">{headerExtra}</div> : null}
+        {headerExtra ? <div className="min-w-0 sm:shrink-0">{headerExtra}</div> : null}
       </div>
     ) : null}
     <div className={bodyClassName}>{children}</div>
