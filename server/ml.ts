@@ -329,6 +329,16 @@ function streamEvents(req: Request, res: Response, jobId: string): void {
   });
 }
 
+const saveTrainingSettings = (userId: number, config: MlTrainConfig): void => {
+  // 项目、训练井和地层组由当前新建任务上下文决定，不作为跨任务默认值保存。
+  const persisted = { ...config, formationGroup: '' };
+  db.prepare(
+    `INSERT INTO training_settings (user_id, config_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
+  ).run(userId, JSON.stringify(persisted), now());
+};
+
 export const trainingRouter = (): Router => {
   const router = Router();
   router.use(express.json({ limit: '2mb' }));
@@ -340,6 +350,20 @@ export const trainingRouter = (): Router => {
       defaults: DEFAULT_ML_CONFIG,
     }),
   );
+
+  // 每个账号一份最近训练参数；不存在时返回 null，由前端使用系统默认值。
+  router.get('/settings', (req, res) => {
+    const row = db
+      .prepare('SELECT config_json AS configJson, updated_at AS updatedAt FROM training_settings WHERE user_id = ?')
+      .get(req.user!.id) as { configJson: string; updatedAt: string } | undefined;
+    if (!row) return res.json({ config: null, updatedAt: null });
+    try {
+      return res.json({ config: normalizeMlConfig(JSON.parse(row.configJson)), updatedAt: row.updatedAt });
+    } catch {
+      // 旧版本或手工损坏的记录不阻塞新建任务，按无记录处理。
+      return res.json({ config: null, updatedAt: null });
+    }
+  });
 
   router.get('/eligible', (req, res) => {
     const project = String(req.query.project ?? '').trim();
@@ -408,6 +432,8 @@ export const trainingRouter = (): Router => {
         req.user?.id as number,
       );
       if (!created.preflight.ok) return res.status(400).json(created.preflight);
+      // 只有任务真正创建成功才覆盖该账号的上一次设置；预检不会改变持久化记录。
+      saveTrainingSettings(req.user!.id, created.preflight.config);
       return res.status(201).json({ ok: true, id: created.id, preflight: created.preflight });
     } catch (error) {
       return res.status(400).json({ ok: false, error: String(error) });

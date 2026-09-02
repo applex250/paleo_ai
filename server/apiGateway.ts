@@ -150,7 +150,13 @@ const MODEL_SELECT = `SELECT id, name, version, model_name, status, deployed,
 
 const manifestInput = (
   manifestJson: string,
-): { formationGroup: string; curves: string[]; window: number; labels: string[] } => {
+): {
+  formationGroup: string;
+  curves: string[];
+  categoricalFields: string[];
+  window: number;
+  labels: string[];
+} => {
   const manifest = parseJson<Record<string, any>>(manifestJson, {});
   const config = manifest?.config && typeof manifest.config === 'object' ? manifest.config : {};
   const curves = Array.isArray(config.num_feats)
@@ -165,6 +171,8 @@ const manifestInput = (
       manifest?.trainingScope?.name ?? config.formation_group ?? config.formationGroup ?? '',
     ).trim(),
     curves,
+    // 所有当前模型都接收组/段/岩性 embedding；组由模型地层范围确定，段和岩性必须由调用方逐点提供。
+    categoricalFields: ['段', '岩性'],
     window: Number(config.window ?? DEFAULT_ML_CONFIG.window),
     labels: Object.values(labelNames).map(String),
   };
@@ -181,14 +189,33 @@ const modelSummary = (row: ModelRow) => ({
   metrics: parseJson<Record<string, unknown>>(row.metrics_json, {}),
 });
 
-/** 规范化后的单井输入：深度升序 + 与 curves 对齐的数值列。 */
+/** 规范化后的单井输入：深度升序 + 与 curves 对齐的数值列 + 逐点地质特征。 */
 export interface NormalizedWell {
   name: string;
   depths: number[];
   values: number[][];
+  segments: string[];
+  lithologies: string[];
   dMin: number;
   dMax: number;
 }
+
+const nonEmptyText = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text ? text : null;
+};
+
+const rowCategoricalValue = (
+  row: Record<string, unknown>,
+  names: string[],
+): string | null => {
+  for (const name of names) {
+    const value = nonEmptyText(row[name]);
+    if (value !== null) return value;
+  }
+  return null;
+};
 
 const validateWells = (
   body: Record<string, unknown>,
@@ -221,6 +248,8 @@ const validateWells = (
     totalRows += rowsRaw.length;
     const depths: number[] = [];
     const values: number[][] = [];
+    const segments: string[] = [];
+    const lithologies: string[] = [];
     let rowErrors = 0;
     for (let r = 0; r < rowsRaw.length; r++) {
       const row = rowsRaw[r];
@@ -233,6 +262,23 @@ const validateWells = (
       const depth = Number(rec['深度'] ?? rec['depth'] ?? rec['DEPTH']);
       if (!Number.isFinite(depth)) {
         if (rowErrors < 3) errors.push(`井 ${name} 第 ${r + 1} 行：深度（深度/depth）缺失或非数值`);
+        rowErrors++;
+        continue;
+      }
+      const segment = rowCategoricalValue(rec, ['段', 'segment', 'member']);
+      const lithology = rowCategoricalValue(rec, ['岩性', 'lithology', 'lith']);
+      if (segment === null) {
+        if (rowErrors < 3) errors.push(`井 ${name} 第 ${r + 1} 行：段缺失或为空`);
+        rowErrors++;
+        continue;
+      }
+      if (lithology === null) {
+        if (rowErrors < 3) errors.push(`井 ${name} 第 ${r + 1} 行：岩性缺失或为空`);
+        rowErrors++;
+        continue;
+      }
+      if (segment.length > 128 || lithology.length > 128) {
+        if (rowErrors < 3) errors.push(`井 ${name} 第 ${r + 1} 行：段/岩性长度不能超过 128 字符`);
         rowErrors++;
         continue;
       }
@@ -253,6 +299,9 @@ const validateWells = (
       }
       depths.push(depth);
       values.push(vals);
+      // 先与深度/曲线保持同一索引，排序时一起移动，避免地质属性错配。
+      segments.push(segment);
+      lithologies.push(lithology);
     }
     if (rowErrors > 3) errors.push(`井 ${name}：另有 ${rowErrors - 3} 行数据无效（已省略）`);
     if (depths.length === 0) continue;
@@ -262,6 +311,8 @@ const validateWells = (
       .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const sortedDepths = order.map(([d]) => d);
     const sortedValues = order.map(([, idx]) => values[idx]!);
+    const sortedSegments = order.map(([, idx]) => segments[idx]!);
+    const sortedLithologies = order.map(([, idx]) => lithologies[idx]!);
     // 最长严格递增连续段须 ≥ window（与 worker 切窗要求对齐）
     let run = 1;
     let best = 1;
@@ -277,6 +328,8 @@ const validateWells = (
       name,
       depths: sortedDepths,
       values: sortedValues,
+      segments: sortedSegments,
+      lithologies: sortedLithologies,
       dMin: sortedDepths[0]!,
       dMax: sortedDepths[sortedDepths.length - 1]!,
     });
@@ -289,10 +342,22 @@ const validateWells = (
 // 工作簿合成与任务创建
 // ---------------------------------------------------------------------------
 
+/** 把逐点地质属性压缩为连续区间，供 Python 展开器按深度还原。 */
+const pointValuesToIntervals = (depths: number[], values: string[]): Array<{ top: number; bottom: number; value: string }> => {
+  const intervals: Array<{ top: number; bottom: number; value: string }> = [];
+  if (depths.length === 0) return intervals;
+  let start = 0;
+  for (let i = 1; i <= depths.length; i++) {
+    if (i < depths.length && values[i] === values[start]) continue;
+    intervals.push({ top: depths[start]!, bottom: depths[i - 1]!, value: values[start]! });
+    start = i;
+  }
+  return intervals;
+};
+
 /**
  * 把调用方 JSON 行合成为规范单井工作簿（四类 sheet 基名与 Python 展开器约定一致）。
- * 地层单位道以「组 = 模型训练地层组」的单一区间覆盖全部提交深度：调用方负责
- * 只提交目标层段数据；岩性/文本道留空（推理不使用，展开后填「未知」）。
+ * 组由模型绑定的 formationGroup 覆盖；段、岩性则由调用方逐点输入并压缩为区间，绝不静默填「未知」。
  */
 export const buildApiWellWorkbook = (
   well: NormalizedWell,
@@ -310,14 +375,21 @@ export const buildApiWellWorkbook = (
   );
   XLSX.utils.book_append_sheet(
     wb,
-    XLSX.utils.aoa_to_sheet([['井号', '道名', '顶深', '底深', '岩性']]),
+    XLSX.utils.aoa_to_sheet([
+      ['井号', '顶深', '底深', '岩性'],
+      ...pointValuesToIntervals(well.depths, well.lithologies).map((interval) => [
+        well.name, interval.top, interval.bottom, interval.value,
+      ]),
+    ]),
     SHEET_CATEGORY_LABEL.lithology,
   );
+  const segmentIntervals = pointValuesToIntervals(well.depths, well.segments);
   XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.aoa_to_sheet([
       ['井号', '道名', '层号', '顶深', '底深'],
       [well.name, '组', formationGroup || 'ALL', well.dMin, well.dMax],
+      ...segmentIntervals.map((interval) => [well.name, '段', interval.value, interval.top, interval.bottom]),
     ]),
     SHEET_CATEGORY_LABEL.formation,
   );

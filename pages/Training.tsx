@@ -29,6 +29,7 @@ import {
   fetchTrainingJob,
   fetchTrainingJobs,
   fetchTrainingOptions,
+  fetchTrainingSettings,
   preflightTraining,
   retryTrainingJob,
   type EligibleDataset,
@@ -84,6 +85,8 @@ const inputClass = oilInputClass;
 
 const Training: React.FC = () => {
   const [options, setOptions] = useState<{ models: string[]; curves: string[]; defaults: MlConfig } | null>(null);
+  const [settingsStatus, setSettingsStatus] = useState<'restored' | 'saved' | null>(null);
+  const [settingsUpdatedAt, setSettingsUpdatedAt] = useState<string | null>(null);
   const [datasets, setDatasets] = useState<EligibleDataset[]>([]);
   const [jobs, setJobs] = useState<TrainingJob[]>([]);
   const [config, setConfig] = useState<MlConfig | null>(null);
@@ -109,10 +112,17 @@ const Training: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    Promise.all([fetchTrainingOptions(), fetchEligibleDatasets(), fetchTrainingJobs()])
-      .then(([nextOptions, nextDatasets, nextJobs]) => {
+    Promise.all([
+      fetchTrainingOptions(),
+      fetchTrainingSettings(),
+      fetchEligibleDatasets(),
+      fetchTrainingJobs(),
+    ])
+      .then(([nextOptions, savedSettings, nextDatasets, nextJobs]) => {
         setOptions(nextOptions);
-        setConfig(nextOptions.defaults);
+        setConfig(savedSettings.config ?? nextOptions.defaults);
+        setSettingsStatus(savedSettings.config !== null ? 'restored' : null);
+        setSettingsUpdatedAt(savedSettings.updatedAt);
         setDatasets(nextDatasets);
         setJobs(nextJobs);
         const firstProject = nextDatasets[0]?.project ?? '';
@@ -212,6 +222,8 @@ const Training: React.FC = () => {
       setPreflight(null);
       setSelectedIds([]);
       setSelectedJobId(created.id);
+      setSettingsStatus('saved');
+      setSettingsUpdatedAt(new Date().toISOString());
       await loadJobs();
     } catch (e) {
       setError(e instanceof Error ? e.message : '创建训练任务失败');
@@ -278,8 +290,17 @@ const Training: React.FC = () => {
 
       <SurfaceCard
         title="新建训练任务"
-        description="只显示标注状态为“已完成”的单井。预检通过后，提交会复制并锁定本次训练快照。"
-        headerExtra={<span className="font-mono text-xs text-slate-400">LOWOCV → FINAL FIT</span>}
+        description="只显示标注状态为“已完成”的单井。预检通过后，提交会复制并锁定本次训练快照；训练参数会按账号自动记住上次成功提交的设置。"
+        headerExtra={
+          <div className="flex items-center gap-3">
+            {settingsStatus ? (
+              <span className="text-xs text-emerald-700" title={settingsUpdatedAt ? `保存于 ${new Date(settingsUpdatedAt).toLocaleString()}` : undefined}>
+                {settingsStatus === 'restored' ? '已恢复上次参数' : '本次参数已保存'}
+              </span>
+            ) : null}
+            <span className="font-mono text-xs text-slate-400">LOWOCV → FINAL FIT</span>
+          </div>
+        }
       >
         {!config || !options ? (
           <div className="flex items-center gap-2 py-8 text-sm text-slate-500"><Loader2 className="animate-spin" size={18} />加载训练配置…</div>

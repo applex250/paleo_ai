@@ -167,6 +167,11 @@ export const fetchTrainingOptions = async (): Promise<{
   defaults: MlConfig;
 }> => json(await apiFetch('/api/training/options'));
 
+export const fetchTrainingSettings = async (): Promise<{
+  config: MlConfig | null;
+  updatedAt: string | null;
+}> => json(await apiFetch('/api/training/settings'));
+
 export const fetchEligibleDatasets = async (project = ''): Promise<EligibleDataset[]> => {
   const qs = new URLSearchParams();
   if (project) qs.set('project', project);

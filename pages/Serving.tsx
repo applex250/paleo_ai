@@ -171,18 +171,24 @@ const Serving: React.FC = () => {
     }
   };
 
-  /** 快速测试输入：首行为列头（深度,GR,RT…），后续每行一个深度点。 */
-  const parseTestCsv = (text: string): Array<Record<string, number>> => {
+  /** 快速测试输入：首行为列头（深度,段,岩性,GR,RT…），后续每行一个深度点。 */
+  const parseTestCsv = (text: string): Array<Record<string, number | string>> => {
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (lines.length < 2) throw new Error('至少需要表头 + 1 行数据');
     const headers = lines[0]!.split(',').map((h) => h.trim()).filter(Boolean);
-    const rows: Array<Record<string, number>> = [];
+    const rows: Array<Record<string, number | string>> = [];
+    const textFields = new Set(['段', 'segment', 'member', '岩性', 'lithology', 'lith']);
     for (let i = 1; i < lines.length; i++) {
       const cells = lines[i]!.split(',').map((c) => c.trim());
-      const rec: Record<string, number> = {};
+      const rec: Record<string, number | string> = {};
       headers.forEach((h, idx) => {
-        const v = Number(cells[idx]);
-        if (cells[idx] !== '' && Number.isFinite(v)) rec[h] = v;
+        const cell = cells[idx] ?? '';
+        if (textFields.has(h)) {
+          if (cell !== '') rec[h] = cell;
+          return;
+        }
+        const v = Number(cell);
+        if (cell !== '' && Number.isFinite(v)) rec[h] = v;
       });
       rows.push(rec);
     }
@@ -957,7 +963,7 @@ const Serving: React.FC = () => {
             <div className="text-xs text-slate-500 self-end pb-2">
               需要的输入列：
               <span className="font-mono text-slate-700 ml-1">
-                {['深度', ...(Array.isArray(testModel?.manifest?.config?.num_feats) ? testModel.manifest.config.num_feats as string[] : [])].join('、') || '深度'}
+                {['深度', '段', '岩性', ...(Array.isArray(testModel?.manifest?.config?.num_feats) ? testModel.manifest.config.num_feats as string[] : [])].join('、') || '深度、段、岩性'}
               </span>
               （连续深度点 ≥ 窗口 {Number(testModel?.manifest?.config?.window ?? 0) || '—'}）
             </div>
@@ -968,7 +974,7 @@ const Serving: React.FC = () => {
               value={testCsv}
               onChange={(e) => setTestCsv(e.target.value)}
               disabled={testBusy}
-              placeholder={'深度,GR,RT\n2310.0,85.2,12.3\n2310.125,86.1,12.5\n…'}
+              placeholder={'深度,段,岩性,GR,RT\n2310.0,沙一段,细砂岩,85.2,12.3\n2310.125,沙一段,细砂岩,86.1,12.5\n…'}
               className={`${inputClass} font-mono text-xs h-40 resize-y`}
             />
           </label>

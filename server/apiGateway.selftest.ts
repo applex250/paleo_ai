@@ -90,6 +90,8 @@ const well = {
   name: 'W-1',
   depths: [1000, 1000.125, 1000.25, 1000.375, 1000.5, 1000.625, 1000.75, 1000.875],
   values: Array.from({ length: 8 }, (_, i) => [80 + i, 12 + i]),
+  segments: ['段A', '段A', '段A', '段A', '段B', '段B', '段B', '段B'],
+  lithologies: ['细砂岩', '细砂岩', '细砂岩', '细砂岩', '泥岩', '泥岩', '泥岩', '泥岩'],
   dMin: 1000,
   dMax: 1000.875,
 };
@@ -109,6 +111,12 @@ const well = {
   assert.equal(String(strat[1]![2]), '沙一组', '地层行层号应为模型地层组');
   assert.equal(Number(strat[1]![3]), 1000, '顶深应为最小深度');
   assert.equal(Number(strat[1]![4]), 1000.875, '底深应为最大深度');
+  assert.equal(String(strat[2]![1]), '段', '地层行应保留段道');
+  assert.equal(String(strat[2]![2]), '段A', '段区间应保留段名');
+  assert.equal(String(strat[3]![2]), '段B', '第二个段区间应保留段名');
+  const lith = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['岩性道']!, { header: 1, raw: true });
+  assert.equal(String(lith[1]![3]), '细砂岩', '岩性区间应保留岩性');
+  assert.equal(String(lith[2]![3]), '泥岩', '第二个岩性区间应保留岩性');
 }
 
 let exitCode = 0;
@@ -207,11 +215,12 @@ try {
 
   // ---- 3. GET /api/v1/models：RBAC + inputSchema ----
   const aliceModels = await json<{
-    models: Array<{ id: string; inputSchema: { curves: string[]; window: number; formationGroup: string; labels: string[] }; metrics: Record<string, unknown> }>;
+    models: Array<{ id: string; inputSchema: { curves: string[]; categoricalFields: string[]; window: number; formationGroup: string; labels: string[] }; metrics: Record<string, unknown> }>;
   }>(await fetch(`${base}/api/v1/models`, { headers: withKey(aliceKey) }));
   assert.equal(aliceModels.models.length, 1, 'member 密钥仅见本人已上线模型');
   assert.equal(aliceModels.models[0]!.id, 'model-alice-dep');
   assert.deepEqual(aliceModels.models[0]!.inputSchema.curves, ['GR', 'RT'], 'inputSchema.curves 来自 manifest');
+  assert.deepEqual(aliceModels.models[0]!.inputSchema.categoricalFields, ['段', '岩性'], 'inputSchema 声明必需的分类特征');
   assert.equal(aliceModels.models[0]!.inputSchema.window, 8);
   assert.equal(aliceModels.models[0]!.inputSchema.formationGroup, '沙一组');
   assert.equal(aliceModels.models[0]!.inputSchema.labels.length, 3);
@@ -227,12 +236,26 @@ try {
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
     });
-  const goodRows = Array.from({ length: 20 }, (_, i) => ({ 深度: 2000 + i * 0.125, GR: 80 + (i % 5), RT: 10 + (i % 3) }));
+  const goodRows = Array.from({ length: 20 }, (_, i) => ({
+    深度: 2000 + i * 0.125,
+    GR: 80 + (i % 5),
+    RT: 10 + (i % 3),
+    段: i < 10 ? '段A' : '段B',
+    岩性: i < 10 ? '细砂岩' : '泥岩',
+  }));
   type Err = { code?: string; error?: string };
 
   let r = await predict({ modelVersionId: 'model-alice-dep', wells: [{ wellName: 'W1', rows: goodRows.map((x) => ({ 深度: x.深度, GR: x.GR })) }] }, withKey(aliceKey));
   assert.equal(r.status, 400, '缺少 RT 列应 400');
   assert.equal((await json<Err>(r)).code, 'INVALID_INPUT');
+
+  r = await predict({ modelVersionId: 'model-alice-dep', wells: [{ wellName: 'W1', rows: goodRows.map((x) => ({ 深度: x.深度, GR: x.GR, RT: x.RT, 岩性: x.岩性 })) }] }, withKey(aliceKey));
+  assert.equal(r.status, 400, '缺少 段 列应 400');
+  assert.match(String((await json<Err>(r)).error), /段缺失/);
+
+  r = await predict({ modelVersionId: 'model-alice-dep', wells: [{ wellName: 'W1', rows: goodRows.map((x) => ({ 深度: x.深度, GR: x.GR, RT: x.RT, 段: x.段 })) }] }, withKey(aliceKey));
+  assert.equal(r.status, 400, '缺少 岩性 列应 400');
+  assert.match(String((await json<Err>(r)).error), /岩性缺失/);
 
   r = await predict({ modelVersionId: 'model-alice-nodep', wells: [{ wellName: 'W1', rows: goodRows }] }, withKey(aliceKey));
   assert.equal(r.status, 404, '未上线模型应 404');

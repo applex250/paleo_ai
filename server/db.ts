@@ -346,6 +346,15 @@ const migrateMlTrainingColumns = (): void => {
 
 migrateMlTrainingColumns();
 
+// 每个账号保存一份最近一次成功创建训练任务时使用的参数配置；保存时覆盖旧记录。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS training_settings (
+    user_id    INTEGER PRIMARY KEY,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`);
+
 // 模型 CRUD 列（plan §5.2）：tags（JSON 数组字符串）、notes（备注）。新列有 DEFAULT，
 // 训练完成自动注册的 INSERT（ml.ts）无需改动。幂等：PRAGMA 检查后 ALTER。
 const migrateModelCrudColumns = (): void => {

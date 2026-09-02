@@ -186,7 +186,7 @@ const ApiDocs: React.FC = () => {
                   <td className="px-3 py-2 font-mono break-all">{m.id}</td>
                   <td className="px-3 py-2 whitespace-nowrap">{m.name} · {m.version}</td>
                   <td className="px-3 py-2 whitespace-nowrap">{m.modelName}</td>
-                  <td className="px-3 py-2 font-mono whitespace-nowrap">深度、{Array.isArray(m.manifest?.config?.num_feats) ? (m.manifest.config.num_feats as string[]).join('、') : '—'}</td>
+                  <td className="px-3 py-2 font-mono whitespace-nowrap">深度、段、岩性、{Array.isArray(m.manifest?.config?.num_feats) ? (m.manifest.config.num_feats as string[]).join('、') : '—'}</td>
                   <td className="px-3 py-2 whitespace-nowrap">{m.manifest?.trainingScope?.name || '历史全井'}</td>
                   <td className="px-3 py-2 oil-num">{Number(m.manifest?.config?.window ?? 0) || '—'}</td>
                 </tr>
@@ -211,6 +211,7 @@ const ApiDocs: React.FC = () => {
       "inputSchema": {
         "formationGroup": "沙一组",
         "curves": ["GR", "RT"],
+        "categoricalFields": ["段", "岩性"],
         "window": 17,
         "labels": ["浊流砂岩", "分流河道", …]
       },
@@ -231,7 +232,7 @@ const ApiDocs: React.FC = () => {
               ['waitTimeoutSeconds', 'number', '否', '同步等待秒数，1–120，默认 30；超时未完成返回 202'],
               ['wells', 'array', '是', '单井数组，最多 50 口；每口一个工作簿'],
               ['wells[].wellName', 'string', '否', '井名（用于结果区分），缺省为 well-1、well-2…'],
-              ['wells[].rows', 'array', '是', '深度点数组，每行一个对象：{ "深度": 2310.0, "GR": 85.2, "RT": 12.3 }，键名须与模型 inputSchema.curves 一致'],
+              ['wells[].rows', 'array', '是', '深度点数组，每行一个对象：{ "深度": 2310.0, "段": "沙一段", "岩性": "细砂岩", "GR": 85.2, "RT": 12.3 }，键名须与模型 inputSchema 一致'],
             ]}
           />
           <CodeBlock language="bash" code={`curl -X POST ${baseUrl}/predict \\
@@ -244,8 +245,8 @@ const ApiDocs: React.FC = () => {
       {
         "wellName": "W-101",
         "rows": [
-          { "深度": 2310.000, "${sampleCurves[0]}": 85.2, "${sampleCurves[1] ?? 'RT'}": 12.3 },
-          { "深度": 2310.125, "${sampleCurves[0]}": 86.1, "${sampleCurves[1] ?? 'RT'}": 12.5 }
+          { "深度": 2310.000, "段": "沙一段", "岩性": "细砂岩", "${sampleCurves[0]}": 85.2, "${sampleCurves[1] ?? 'RT'}": 12.3 },
+          { "深度": 2310.125, "段": "沙一段", "岩性": "细砂岩", "${sampleCurves[0]}": 86.1, "${sampleCurves[1] ?? 'RT'}": 12.5 }
         ]
       }
     ]
@@ -323,7 +324,13 @@ def load_wells(path):
     rows = []
     with open(path, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
-            rows.append({k: float(v) for k, v in r.items()})
+            rows.append({
+                "深度": float(r["深度"]),
+                "段": r["段"].strip(),
+                "岩性": r["岩性"].strip(),
+                "GR": float(r["GR"]),
+                "RT": float(r["RT"]),
+            })
     return rows
 
 def predict(well_name, rows):
@@ -364,8 +371,8 @@ const res = await fetch(\`\${BASE}/predict\`, {
   body: JSON.stringify({
     modelVersionId: "latest",
     wells: [{ wellName: "W-101", rows: [
-      { 深度: 2310.0, GR: 85.2, RT: 12.3 },
-      { 深度: 2310.125, GR: 86.1, RT: 12.5 },
+      { 深度: 2310.0, 段: "沙一段", 岩性: "细砂岩", GR: 85.2, RT: 12.3 },
+      { 深度: 2310.125, 段: "沙一段", 岩性: "细砂岩", GR: 86.1, RT: 12.5 },
       // …完整井段
     ]}],
   }),
@@ -378,7 +385,7 @@ console.log(result.predictions?.slice(0, 5) ?? result);`} />
       {/* 注意事项 */}
       <SurfaceCard title="调用注意事项">
         <ul className="space-y-2.5 text-sm text-slate-600 list-disc pl-5">
-          <li>数据要求：每口井的行须包含 <code className="font-mono text-xs">深度</code>（或 <code className="font-mono text-xs">depth</code>）列与模型 <code className="font-mono text-xs">inputSchema.curves</code> 列出的全部曲线，值为数值；深度应按井段连续采样，连续递增深度点数不小于 <code className="font-mono text-xs">window</code>，否则返回 400。</li>
+          <li>数据要求：每口井的行须包含 <code className="font-mono text-xs">深度</code>（或 <code className="font-mono text-xs">depth</code>）、<code className="font-mono text-xs">段</code>、<code className="font-mono text-xs">岩性</code> 以及模型 <code className="font-mono text-xs">inputSchema.curves</code> 列出的全部曲线；段/岩性为非空文本，曲线值为数值。深度应按井段连续采样，连续递增深度点数不小于 <code className="font-mono text-xs">window</code>，否则返回 400。</li>
           <li>范围语义：模型绑定训练地层组（inputSchema.formationGroup）时，提交的数据将被视作该地层组井段处理——请只提交目标层段的深度行。</li>
           <li>超时语义：<code className="font-mono text-xs">waitTimeoutSeconds</code> 只控制本次 HTTP 请求的等待时长；超时后任务仍会在服务端继续执行，凭返回的 <code className="font-mono text-xs">jobId</code> 轮询即可，请勿重复提交相同数据。</li>
           <li>并发限制：对外推理与平台训练/批量推理共享 GPU 队列（每用户 4 个活跃任务、全局 16 个），队列满时返回 429。</li>

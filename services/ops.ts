@@ -70,6 +70,7 @@ export interface ApiV1Model {
   inputSchema: {
     formationGroup: string;
     curves: string[];
+    categoricalFields: string[];
     window: number;
     labels: string[];
   };
@@ -83,7 +84,7 @@ export const fetchApiV1Models = async (): Promise<ApiV1Model[]> => {
 
 export interface ApiPredictInput {
   modelVersionId: string;
-  wells: Array<{ wellName: string; rows: Array<Record<string, number>> }>;
+  wells: Array<{ wellName: string; rows: Array<Record<string, number | string>> }>;
   waitTimeoutSeconds?: number;
 }
 
