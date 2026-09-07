@@ -65,7 +65,7 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
         }`}
       >
         {/* 顶部状态栏 */}
-        <div className="h-8 bg-oil-banner text-blue-50 px-8 hidden lg:flex items-center justify-between text-[11px]">
+        <div className="h-8 border-b border-oil-border bg-white px-8 text-slate-600 hidden lg:flex items-center justify-between text-[11px]">
           <span className="flex items-center gap-2">
             <Radio size={12} className="text-oil-gold" /> 油气数据智能标注与模型作业平台 · 系统运行正常
           </span>

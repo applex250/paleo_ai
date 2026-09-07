@@ -44,16 +44,16 @@ const Dashboard: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* 页头带：墨黑底 + 图幅网格 + 深度标尺 */}
-      <section className="relative overflow-hidden bg-oil-banner oil-log-grid-dark px-8 py-6 flex items-center">
+      <section className="relative overflow-hidden border border-oil-border bg-white oil-log-grid px-8 py-6 flex items-center">
         <DepthRuler className="absolute left-4 top-0 bottom-0" color="rgba(255,184,0,.45)" />
         <div className="absolute top-0 left-0 h-full w-1 bg-[#0066CC]" />
-        <div className="relative text-white pl-6">
-          <p className="text-[11px] tracking-[.22em] text-[#66AAFF] mb-1.5">FIELD OPERATIONS</p>
+        <div className="relative text-oil-ink pl-6">
+          <p className="text-[11px] tracking-[.22em] text-oil-red mb-1.5">FIELD OPERATIONS</p>
           <h1 className="text-2xl font-bold">油气智能作业总览</h1>
-          <p className="mt-1.5 text-stone-400 text-xs">统一掌控数据资产、专业标注、模型训练与在线服务。</p>
+          <p className="mt-1.5 text-slate-500 text-xs">统一掌控数据资产、专业标注、模型训练与在线服务。</p>
         </div>
-        <div className="relative ml-auto text-right text-xs text-stone-400">
-          <span className="inline-flex items-center gap-2 border border-white/15 px-3 py-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#33CCCC]" />实时运行中</span>
+        <div className="relative ml-auto text-right text-xs text-slate-500">
+          <span className="inline-flex items-center gap-2 border border-oil-border bg-white/80 px-3 py-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#33CCCC]" />实时运行中</span>
           <p className="mt-2 oil-num">更新时间：{overview ? formatLoadedTime(overview.loadedAt) : '—'}</p>
         </div>
       </section>
