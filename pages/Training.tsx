@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -85,6 +85,79 @@ const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, 
 
 const inputClass = oilInputClass;
 
+const WELL_MAP_WIDTH = 960;
+const WELL_MAP_HEIGHT = 560;
+const WELL_MAP_PADDING = 52;
+const WELL_MARKER_SPACING = 24;
+
+interface WellMapPoint extends TrainingCoordinate {
+  index: number;
+  baseX: number;
+  baseY: number;
+  displayX: number;
+  displayY: number;
+}
+
+interface WellMapLayout {
+  points: WellMapPoint[];
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+/**
+ * 将真实坐标投影到固定 SVG 平面，并仅在图面上展开重叠标记。
+ * leader line 的起点永远是真实坐标投影点，故展开不会改变数据含义；
+ * 它只保证异常值拉大显示范围或井位接近时，每口井仍可见、可点选。
+ */
+const buildWellMapLayout = (coordinates: TrainingCoordinate[]): WellMapLayout | null => {
+  if (coordinates.length === 0) return null;
+  const minX = Math.min(...coordinates.map((point) => point.x));
+  const maxX = Math.max(...coordinates.map((point) => point.x));
+  const minY = Math.min(...coordinates.map((point) => point.y));
+  const maxY = Math.max(...coordinates.map((point) => point.y));
+  const xSpan = Math.max(maxX - minX, 1);
+  const ySpan = Math.max(maxY - minY, 1);
+  const innerWidth = WELL_MAP_WIDTH - WELL_MAP_PADDING * 2;
+  const innerHeight = WELL_MAP_HEIGHT - WELL_MAP_PADDING * 2;
+  const toBaseX = (x: number) => WELL_MAP_PADDING + ((x - minX) / xSpan) * innerWidth;
+  const toBaseY = (y: number) => WELL_MAP_HEIGHT - WELL_MAP_PADDING - ((y - minY) / ySpan) * innerHeight;
+
+  const offsets: Array<[number, number]> = [[0, 0]];
+  for (let ring = 1; ring <= 12; ring++) {
+    const count = Math.max(8, ring * 8);
+    const radius = ring * (WELL_MARKER_SPACING * 0.78);
+    for (let step = 0; step < count; step++) {
+      const angle = (Math.PI * 2 * step) / count - Math.PI / 2;
+      offsets.push([Math.cos(angle) * radius, Math.sin(angle) * radius]);
+    }
+  }
+
+  const placed: WellMapPoint[] = [];
+  for (const [index, point] of coordinates.entries()) {
+    const baseX = toBaseX(point.x);
+    const baseY = toBaseY(point.y);
+    let displayX = baseX;
+    let displayY = baseY;
+    for (const [offsetX, offsetY] of offsets) {
+      const candidateX = Math.max(WELL_MAP_PADDING, Math.min(WELL_MAP_WIDTH - WELL_MAP_PADDING, baseX + offsetX));
+      const candidateY = Math.max(WELL_MAP_PADDING, Math.min(WELL_MAP_HEIGHT - WELL_MAP_PADDING, baseY + offsetY));
+      const overlaps = placed.some((other) => (
+        (other.displayX - candidateX) ** 2 + (other.displayY - candidateY) ** 2
+        < WELL_MARKER_SPACING ** 2
+      ));
+      if (!overlaps) {
+        displayX = candidateX;
+        displayY = candidateY;
+        break;
+      }
+    }
+    placed.push({ ...point, index: index + 1, baseX, baseY, displayX, displayY });
+  }
+  return { points: placed, minX, maxX, minY, maxY };
+};
+
 const Training: React.FC = () => {
   const [options, setOptions] = useState<{ models: string[]; curves: string[]; defaults: MlConfig } | null>(null);
   const [settingsStatus, setSettingsStatus] = useState<'restored' | 'saved' | null>(null);
@@ -101,6 +174,9 @@ const Training: React.FC = () => {
   const [dataPreflightPassed, setDataPreflightPassed] = useState(false);
   const [coordinates, setCoordinates] = useState<TrainingCoordinate[]>([]);
   const [coordinatesLoading, setCoordinatesLoading] = useState(false);
+  const [modeLoading, setModeLoading] = useState<MlConfig['trainingMode'] | null>(null);
+  const [modeNotice, setModeNotice] = useState('');
+  const selectionVersion = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [selectedJobId, setSelectedJobId] = useState('');
@@ -164,6 +240,11 @@ const Training: React.FC = () => {
     setPreflight(null);
     setDataPreflightPassed(false);
     setCoordinates([]);
+    setCoordinatesLoading(false);
+    setModeLoading(null);
+    setBusy(false);
+    setModeNotice('');
+    selectionVersion.current += 1;
   }, [project, projectDatasets]);
 
   useEffect(() => {
@@ -171,6 +252,11 @@ const Training: React.FC = () => {
     setPreflight(null);
     setDataPreflightPassed(false);
     setCoordinates([]);
+    setCoordinatesLoading(false);
+    setModeLoading(null);
+    setBusy(false);
+    setModeNotice('');
+    selectionVersion.current += 1;
     setFormationGroups([]);
     setError('');
     setConfig((current) => current ? {
@@ -200,24 +286,90 @@ const Training: React.FC = () => {
     if (key !== 'trainingMode' && key !== 'validationDatasetIds') setDataPreflightPassed(false);
   };
 
-  const selectTrainingMode = async (mode: MlConfig['trainingMode']) => {
-    if (!config || !dataPreflightPassed) return;
-    if (mode === 'cross_validation') {
-      patchConfig('trainingMode', mode);
-      patchConfig('validationDatasetIds', []);
+  const validateData = async (currentConfig: MlConfig): Promise<PreflightResult | null> => {
+    if (selectedIds.length < 2 || !project || !currentConfig.formationGroup) {
+      setError('请先选择至少两口井和一个训练地层组');
+      return null;
+    }
+    const requestVersion = selectionVersion.current;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await preflightTraining({
+        project,
+        datasetIds: selectedIds,
+        config: currentConfig,
+        dataOnly: true,
+      });
+      // 用户在预验请求期间切换了项目或勾选井时，不能把旧结果写回新选择。
+      if (requestVersion !== selectionVersion.current) return null;
+      setPreflight(result);
+      setDataPreflightPassed(result.ok);
+      return result;
+    } catch (e) {
+      if (requestVersion !== selectionVersion.current) return null;
+      setDataPreflightPassed(false);
       setCoordinates([]);
+      setError(e instanceof Error ? e.message : '数据预验失败');
+      return null;
+    } finally {
+      if (requestVersion === selectionVersion.current) setBusy(false);
+    }
+  };
+
+  const selectTrainingMode = async (mode: MlConfig['trainingMode']) => {
+    if (!config || busy || coordinatesLoading || modeLoading) return;
+    setModeLoading(mode);
+    setModeNotice('正在执行数据预验…');
+    // 首次点击直接执行数据预验，成功后切换模式；不再让用户面对“按钮点了没反应”的禁用状态。
+    const preflightResult = dataPreflightPassed && preflight?.ok
+      ? preflight
+      : await validateData(config);
+    if (!preflightResult?.ok) {
+      setModeNotice('数据预验未通过，请查看下方预验结果并修正数据。');
+      setModeLoading(null);
       return;
     }
+    if (mode === 'cross_validation') {
+      setConfig((current) => current ? {
+        ...current,
+        trainingMode: 'cross_validation',
+        validationDatasetIds: [],
+      } : current);
+      setCoordinates([]);
+      setPreflight(null);
+      setModeNotice('已选择默认交叉验证：系统将依次留出每口井作为验证集。');
+      setModeLoading(null);
+      return;
+    }
+
+    const requestVersion = selectionVersion.current;
     setCoordinatesLoading(true);
+    setModeNotice('数据预验通过，正在校验每口井的“坐标”Sheet…');
     setError('');
     try {
       const next = await fetchTrainingCoordinates({ project, datasetIds: selectedIds });
-      patchConfig('trainingMode', mode);
+      if (requestVersion !== selectionVersion.current) return;
+      setConfig((current) => current ? {
+        ...current,
+        trainingMode: 'manual_split',
+        validationDatasetIds: current.trainingMode === 'manual_split'
+          ? current.validationDatasetIds.filter((id) => next.some((point) => point.datasetId === id))
+          : [],
+      } : current);
       setCoordinates(next);
+      setPreflight(null);
+      setModeNotice(`坐标校验通过，已加载 ${next.length} 口井；请在图中点击井位选择验证集。`);
     } catch (e) {
+      if (requestVersion !== selectionVersion.current) return;
+      setCoordinates([]);
+      setModeNotice('坐标校验未通过，请查看错误提示。');
       setError(e instanceof Error ? e.message : '读取坐标 Sheet 失败');
     } finally {
-      setCoordinatesLoading(false);
+      if (requestVersion === selectionVersion.current) {
+        setCoordinatesLoading(false);
+        setModeLoading(null);
+      }
     }
   };
 
@@ -233,19 +385,15 @@ const Training: React.FC = () => {
 
   const runPreflight = async (dataOnly = true): Promise<PreflightResult | null> => {
     if (!config) return null;
+    if (dataOnly) return validateData(config);
     setBusy(true);
     setError('');
     try {
-      const result = await preflightTraining({ project, datasetIds: selectedIds, config, dataOnly });
+      const result = await preflightTraining({ project, datasetIds: selectedIds, config, dataOnly: false });
       setPreflight(result);
-      if (dataOnly) setDataPreflightPassed(result.ok);
       return result;
     } catch (e) {
-      if (dataOnly) {
-        setDataPreflightPassed(false);
-        setCoordinates([]);
-      }
-      setError(e instanceof Error ? e.message : '数据预验失败');
+      setError(e instanceof Error ? e.message : '训练划分校验失败');
       return null;
     } finally {
       setBusy(false);
@@ -415,38 +563,30 @@ const Training: React.FC = () => {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    disabled={!dataPreflightPassed || busy}
-                    onClick={() => selectTrainingMode('cross_validation')}
+                    disabled={busy || coordinatesLoading || modeLoading !== null || selectedIds.length < 2 || !config.formationGroup}
+                    onClick={() => { void selectTrainingMode('cross_validation'); }}
                     className={`px-3 py-2 text-sm border ${config.trainingMode === 'cross_validation' ? 'border-oil-red bg-red-50 text-oil-red' : 'border-oil-border text-slate-600'} disabled:opacity-50`}
                   >
-                    1. 默认交叉验证
+                    {modeLoading === 'cross_validation' ? '正在数据预验…' : '1. 默认交叉验证'}
                   </button>
                   <button
                     type="button"
-                    disabled={!dataPreflightPassed || busy || coordinatesLoading}
-                    onClick={() => selectTrainingMode('manual_split')}
+                    disabled={busy || coordinatesLoading || modeLoading !== null || selectedIds.length < 2 || !config.formationGroup}
+                    onClick={() => { void selectTrainingMode('manual_split'); }}
                     className={`px-3 py-2 text-sm border ${config.trainingMode === 'manual_split' ? 'border-oil-red bg-red-50 text-oil-red' : 'border-oil-border text-slate-600'} disabled:opacity-50`}
                   >
-                    2. 训练集验证集选取
+                    {coordinatesLoading ? '正在校验坐标…' : modeLoading === 'manual_split' ? '正在数据预验…' : '2. 训练集验证集选取'}
                   </button>
                 </div>
-                {!dataPreflightPassed && <p className="text-xs text-amber-700 mt-1.5">请先完成“数据预验”，通过后才能选择训练方式。</p>}
+                <p className="text-xs text-slate-500 mt-1.5">首次选择训练方式会自动执行数据预验；切换到方式 2 时还会校验每口井的“坐标”Sheet。</p>
+                {modeNotice && <p className={`text-xs mt-1.5 ${modeNotice.includes('未通过') ? 'text-amber-700' : 'text-emerald-700'}`}>{modeNotice}</p>}
               </div>
 
-              {config.trainingMode === 'manual_split' && coordinates.length > 0 && (() => {
-                const minX = Math.min(...coordinates.map((point) => point.x));
-                const maxX = Math.max(...coordinates.map((point) => point.x));
-                const minY = Math.min(...coordinates.map((point) => point.y));
-                const maxY = Math.max(...coordinates.map((point) => point.y));
-                const coordinateSpan = Math.max(maxX - minX, maxY - minY, 1);
-                const padX = Math.max((maxX - minX) * 0.12, coordinateSpan * 0.08);
-                const padY = Math.max((maxY - minY) * 0.12, coordinateSpan * 0.08);
-                const left = minX - padX;
-                const right = maxX + padX;
-                const top = maxY + padY;
-                const bottom = minY - padY;
-                const width = right - left;
-                const height = top - bottom;
+              {config.trainingMode === 'manual_split' && (() => {
+                const layout = buildWellMapLayout(coordinates);
+                if (!layout) {
+                  return <div className="border border-dashed border-oil-border bg-stone-50 px-3 py-4 text-xs text-slate-500">尚未读取到可展示的井位坐标。</div>;
+                }
                 const validationIds = new Set(config.validationDatasetIds);
                 const toggle = (datasetId: number) => {
                   const next = validationIds.has(datasetId)
@@ -456,34 +596,52 @@ const Training: React.FC = () => {
                 };
                 return (
                   <div className="border border-oil-border bg-stone-50 p-3">
-                    <div className="flex items-center justify-between mb-2">
-                      <p className="text-xs font-medium text-slate-600">井位俯视图：点击井位设为验证集</p>
-                      <span className="text-[11px] text-slate-500">红色=验证集 · 灰色=训练集</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <p className="text-xs font-medium text-slate-600">井位俯视图：点击圆点或下方井名设为验证集</p>
+                      <span className="text-[11px] text-slate-500">红色=验证集 · 灰色=训练集 · 虚线表示重叠井位展开</span>
                     </div>
-                    <svg viewBox={`${left} ${-top} ${width} ${height}`} className="w-full h-64 bg-white border border-slate-200" role="img" aria-label="井位俯视图">
-                      {coordinates.map((point) => {
+                    <svg viewBox={`0 0 ${WELL_MAP_WIDTH} ${WELL_MAP_HEIGHT}`} className="w-full h-72 bg-white border border-slate-200" role="img" aria-label="所选训练井井位俯视图">
+                      <rect x={WELL_MAP_PADDING} y={WELL_MAP_PADDING} width={WELL_MAP_WIDTH - WELL_MAP_PADDING * 2} height={WELL_MAP_HEIGHT - WELL_MAP_PADDING * 2} fill="#fafaf9" stroke="#e7e2dc" />
+                      {layout.points.map((point) => {
                         const isValidation = validationIds.has(point.datasetId);
+                        const moved = point.baseX !== point.displayX || point.baseY !== point.displayY;
                         return (
-                          <g key={point.datasetId} transform={`translate(${point.x} ${-point.y})`}>
-                            <circle
-                              r={Math.max(width, height) * 0.018}
-                              fill={isValidation ? '#f40404' : '#94a3b8'}
-                              stroke={isValidation ? '#7f1d1d' : '#334155'}
-                              strokeWidth={Math.max(width, height) * 0.004}
+                          <g key={point.datasetId}>
+                            {moved && <line x1={point.baseX} y1={point.baseY} x2={point.displayX} y2={point.displayY} stroke="#94a3b8" strokeDasharray="4 4" />}
+                            <g
+                              transform={`translate(${point.displayX} ${point.displayY})`}
                               role="button"
                               aria-label={`${point.wellName}，${isValidation ? '验证集' : '训练集'}；点击切换`}
-                              className="cursor-pointer"
                               tabIndex={0}
+                              className="cursor-pointer"
                               onClick={() => toggle(point.datasetId)}
                               onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(point.datasetId); } }}
-                            />
-                            <text x={Math.max(width, height) * 0.025} y={-Math.max(width, height) * 0.025} fontSize={Math.max(width, height) * 0.035} className="fill-slate-700">{point.wellName}</text>
+                            >
+                              <circle r="10" fill={isValidation ? '#f40404' : '#94a3b8'} stroke={isValidation ? '#7f1d1d' : '#334155'} strokeWidth="2" />
+                              <text textAnchor="middle" dy="3.5" fontSize="9" fontWeight="700" fill="white">{point.index}</text>
+                            </g>
                           </g>
                         );
                       })}
                     </svg>
-                    <p className="text-xs text-slate-600 mt-2">显示范围：X {left.toFixed(3)}–{right.toFixed(3)}，Y {bottom.toFixed(3)}–{top.toFixed(3)}（已含边界留白）</p>
-                    <p className="text-xs text-slate-600 mt-1">已选验证井：{config.validationDatasetIds.length} 口；未点选井自动作为训练集。</p>
+                    <p className={`text-xs mt-2 ${layout.points.length === selectedIds.length ? 'text-slate-600' : 'text-amber-700'}`}>显示范围：X {layout.minX.toFixed(2)}–{layout.maxX.toFixed(2)}，Y {layout.minY.toFixed(2)}–{layout.maxY.toFixed(2)}；已加载 {layout.points.length}/{selectedIds.length} 口所选井。</p>
+                    {layout.points.length !== selectedIds.length && <p className="text-xs text-amber-700 mt-1">部分所选井未返回坐标，已阻止创建任务；请重新检查其“坐标”Sheet。</p>}
+                    <div className="mt-2 max-h-36 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {layout.points.map((point) => {
+                        const isValidation = validationIds.has(point.datasetId);
+                        return (
+                          <button
+                            key={point.datasetId}
+                            type="button"
+                            onClick={() => toggle(point.datasetId)}
+                            className={`text-left px-2 py-1.5 text-xs border ${isValidation ? 'border-oil-red bg-red-50 text-oil-red' : 'border-slate-200 bg-white text-slate-600'} hover:border-oil-red`}
+                          >
+                            <b className="font-mono mr-1">{point.index}.</b>{point.wellName} <span className="text-[10px] opacity-70">#{point.datasetId}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-xs text-slate-600 mt-2">已选验证井：{config.validationDatasetIds.length} 口；未点选井自动作为训练集。</p>
                   </div>
                 );
               })()}
