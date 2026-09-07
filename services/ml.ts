@@ -1,7 +1,11 @@
 import { apiFetch } from './http';
 
+export type TrainingMode = 'cross_validation' | 'manual_split';
+
 export interface MlConfig {
   formationGroup: string;
+  trainingMode: TrainingMode;
+  validationDatasetIds: number[];
   modelName: string;
   numFeats: string[];
   epochs: number;
@@ -65,7 +69,31 @@ export interface PreflightResult {
   warnings: string[];
   wells: PreflightWell[];
   labelNames?: string[];
+  trainingDatasetIds?: number[];
+  validationDatasetIds?: number[];
 }
+
+export interface TrainingCoordinate {
+  datasetId: number;
+  datasetName: string;
+  wellName: string;
+  x: number;
+  y: number;
+}
+
+export const fetchTrainingCoordinates = async (input: {
+  project: string;
+  datasetIds: number[];
+}): Promise<TrainingCoordinate[]> => {
+  const data = await json<{ coordinates: TrainingCoordinate[] }>(
+    await apiFetch('/api/training/coordinates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }),
+  );
+  return data.coordinates ?? [];
+};
 
 export interface TrainingJob {
   id: string;
@@ -199,6 +227,7 @@ export const preflightTraining = async (input: {
   project: string;
   datasetIds: number[];
   config: MlConfig;
+  dataOnly?: boolean;
 }): Promise<PreflightResult> => {
   const response = await apiFetch('/api/training/preflight', {
     method: 'POST',

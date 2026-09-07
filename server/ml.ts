@@ -14,6 +14,7 @@ import {
   listFormationGroups,
   normalizeMlConfig,
   preflightTraining,
+  readTrainingCoordinates,
   assertQueueCapacity,
   cleanOrphanSnapshots,
   selectDatasetRows,
@@ -330,8 +331,14 @@ function streamEvents(req: Request, res: Response, jobId: string): void {
 }
 
 const saveTrainingSettings = (userId: number, config: MlTrainConfig): void => {
-  // 项目、训练井和地层组由当前新建任务上下文决定，不作为跨任务默认值保存。
-  const persisted = { ...config, formationGroup: '' };
+  // 项目、训练井、地层组和本次手动划分都属于任务上下文，不作为跨任务默认值保存。
+  // 新任务始终默认进入交叉验证，避免恢复已删除/已变更数据集的验证井 ID。
+  const persisted = {
+    ...config,
+    formationGroup: '',
+    trainingMode: 'cross_validation' as const,
+    validationDatasetIds: [],
+  };
   db.prepare(
     `INSERT INTO training_settings (user_id, config_json, updated_at)
      VALUES (?, ?, ?)
@@ -386,6 +393,10 @@ export const trainingRouter = (): Router => {
   router.post('/formation-groups', async (req, res) => {
     try {
       const project = String(req.body?.project ?? '').trim();
+      const scope = resolveProjectScope(req.user!.id);
+      if (!project || !canAccessProject(scope, project)) {
+        return res.status(403).json({ groups: [], errors: ['无权访问指定项目'] });
+      }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
@@ -396,13 +407,36 @@ export const trainingRouter = (): Router => {
     }
   });
 
-  router.post('/preflight', (req, res) => {
+  router.post('/coordinates', (req, res) => {
     try {
       const project = String(req.body?.project ?? '').trim();
+      const scope = resolveProjectScope(req.user!.id);
+      if (!project || !canAccessProject(scope, project)) {
+        return res.status(403).json({ coordinates: [], errors: ['无权访问指定项目'] });
+      }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
         : [];
-      const result = preflightTraining(project, datasetIds, req.body?.config);
+      const result = readTrainingCoordinates(project, datasetIds);
+      return res.status(result.errors.length ? 400 : 200).json(result);
+    } catch (error) {
+      return res.status(400).json({ coordinates: [], errors: [String(error)] });
+    }
+  });
+
+  router.post('/preflight', (req, res) => {
+    try {
+      const project = String(req.body?.project ?? '').trim();
+      const scope = resolveProjectScope(req.user!.id);
+      if (!project || !canAccessProject(scope, project)) {
+        return res.status(403).json({ ok: false, errors: ['无权访问指定项目'], warnings: [], wells: [] });
+      }
+      const datasetIds = Array.isArray(req.body?.datasetIds)
+        ? req.body.datasetIds.map(Number)
+        : [];
+      const result = preflightTraining(project, datasetIds, req.body?.config, {
+        dataOnly: req.body?.dataOnly === true,
+      });
       return res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
       return res.status(400).json({ ok: false, errors: [String(error)], warnings: [], wells: [] });

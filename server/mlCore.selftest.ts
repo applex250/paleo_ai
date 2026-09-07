@@ -23,6 +23,7 @@ interface FixtureOptions {
   groupName?: string;
   selectedGroupRows?: number;
   invalidCurveAt?: number;
+  missingCoordinates?: boolean;
 }
 
 function workbookBytes(well: string, options: FixtureOptions = {}): Buffer {
@@ -64,6 +65,9 @@ function workbookBytes(well: string, options: FixtureOptions = {}): Buffer {
   ];
   const suffix = options.suffix ? `-${well}井` : '';
   const workbook = XLSX.utils.book_new();
+  if (!options.missingCoordinates) {
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['X', well === 'W-B' ? 110 : 100], ['Y', well === 'W-B' ? 210 : 200]]), '坐标');
+  }
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(curves), `测井曲线${suffix}`);
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(lith), `岩性道${suffix}`);
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(formation), `地层单位道${suffix}`);
@@ -73,7 +77,7 @@ function workbookBytes(well: string, options: FixtureOptions = {}): Buffer {
 
 try {
   const { db, importDanjing, closeDb } = await import('./db');
-  const { listFormationGroups, preflightTraining } = await import('./mlCore');
+  const { listFormationGroups, preflightTraining, readTrainingCoordinates } = await import('./mlCore');
   const add = (well: string, options: FixtureOptions = {}): number => {
     const imported = importDanjing(workbookBytes(well, options), well, 'T');
     db.prepare('UPDATE danjing_dataset SET status=3 WHERE id=?').run(imported.id);
@@ -93,13 +97,28 @@ try {
   assert.equal(valid.wells[0].wellName, 'W-A');
   assert.equal(valid.wells[0].formationGroup, '测试组');
   assert.ok(valid.wells[0].windowCount > 0);
+  const coordinates = readTrainingCoordinates('T', [validA, validB]);
+  assert.equal(coordinates.errors.length, 0, coordinates.errors.join('\n'));
+  assert.deepEqual(coordinates.coordinates.map((item) => [item.x, item.y]), [[100, 200], [110, 210]]);
   assert.match(
     preflightTraining('T', [validA, validB], { ...config, formationGroup: '' }).errors.join('\n'),
     /必须选择一个地层组/,
   );
+  const manual = preflightTraining('T', [validA, validB], {
+    ...config,
+    trainingMode: 'manual_split',
+    validationDatasetIds: [validB],
+  });
+  assert.equal(manual.ok, true, manual.errors.join('\n'));
+  assert.deepEqual(manual.trainingDatasetIds, [validA]);
+  assert.deepEqual(manual.validationDatasetIds, [validB]);
   const groups = await listFormationGroups('T', [validA, validB]);
   assert.equal(groups.errors.length, 0);
   assert.equal(groups.groups.find((group) => group.name === '测试组')?.available, true);
+
+  const missingCoordinates = add('W-COORD-MISSING', { missingCoordinates: true });
+  const missingCoordinateResult = readTrainingCoordinates('T', [validA, missingCoordinates]);
+  assert.match(missingCoordinateResult.errors.join('\n'), /缺少“坐标”Sheet/);
 
   const missingGroup = add('W-B2', { groupName: '其他组' });
   const partialGroups = await listFormationGroups('T', [validA, missingGroup]);
@@ -117,12 +136,12 @@ try {
   assert.match(preflightTraining('T', [validA, invalidCurve], config).errors.join('\n'), /为空或非数值/);
 
   const blankCurve = add('W-D2', { blankCurve: true });
-  assert.match(preflightTraining('T', [validA, blankCurve], config).errors.join('\\n'), /为空或非数值/);
+  assert.match(preflightTraining('T', [validA, blankCurve], config).errors.join('\n'), /为空或非数值/);
   const duplicateDepth = add('W-E', { duplicateDepth: true });
   assert.match(preflightTraining('T', [validA, duplicateDepth], config).errors.join('\n'), /重复深度/);
 
   const descendingDepth = add('W-E2', { descendingDepth: true });
-  assert.match(preflightTraining('T', [validA, descendingDepth], config).errors.join('\\n'), /不是升序/);
+  assert.match(preflightTraining('T', [validA, descendingDepth], config).errors.join('\n'), /不是升序/);
   const shortWell = add('W-F', { rows: 12 });
   assert.match(preflightTraining('T', [validA, shortWell], config).errors.join('\n'), /不足窗口/);
 

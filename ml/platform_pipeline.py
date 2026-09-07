@@ -68,6 +68,8 @@ SUPPORTED_MODELS = (
 @dataclass(frozen=True)
 class TrainConfig:
     formation_group: str = ""
+    training_mode: str = "cross_validation"
+    validation_dataset_ids: tuple[int, ...] = ()
     model_name: str = "tcn_bilstm_markov"
     num_feats: tuple[str, ...] = ("GR",)
     epochs: int = 20
@@ -110,6 +112,8 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
     raw = raw or {}
     aliases = {
         "formationGroup": "formation_group",
+        "trainingMode": "training_mode",
+        "validationDatasetIds": "validation_dataset_ids",
         "modelName": "model_name",
         "numFeats": "num_feats",
         "weightDecay": "weight_decay",
@@ -128,9 +132,16 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
     data = {aliases.get(k, k): v for k, v in raw.items()}
     if "num_feats" in data:
         data["num_feats"] = tuple(str(x).strip() for x in data["num_feats"] if str(x).strip())
+    if "validation_dataset_ids" in data:
+        data["validation_dataset_ids"] = tuple(
+            sorted({int(x) for x in data["validation_dataset_ids"] if str(x).strip().isdigit() and int(x) > 0})
+        )
     allowed = set(TrainConfig.__dataclass_fields__)
     cfg = TrainConfig(**{k: v for k, v in data.items() if k in allowed})
     object.__setattr__(cfg, "formation_group", str(cfg.formation_group).strip())
+    object.__setattr__(cfg, "training_mode", str(cfg.training_mode).strip().lower() or "cross_validation")
+    if cfg.training_mode not in ("cross_validation", "manual_split"):
+        raise ValueError("trainingMode 必须为 cross_validation 或 manual_split")
     object.__setattr__(cfg, "reproducibility_mode", str(cfg.reproducibility_mode).strip().lower() or "strict")
     object.__setattr__(cfg, "amp_dtype", str(cfg.amp_dtype).strip().lower())
     if cfg.model_name not in SUPPORTED_MODELS:
@@ -149,6 +160,8 @@ def normalize_config(raw: dict[str, Any] | None) -> TrainConfig:
         raise ValueError("reproducibilityMode 必须为 strict 或 fast")
     if cfg.amp_dtype and cfg.amp_dtype not in ("bf16", "fp16"):
         raise ValueError("ampDtype 必须为空 / bf16 / fp16")
+    if cfg.training_mode == "cross_validation":
+        object.__setattr__(cfg, "validation_dataset_ids", ())
     # CPU 不支持 AMP；强制关闭以免 autocast 报错。
     if cfg.device == "cpu" and cfg.amp_dtype:
         object.__setattr__(cfg, "amp_dtype", "")
@@ -320,7 +333,11 @@ def _preprocess(
     return processed, facies_map
 
 
-def _validate_training_frame(df: pd.DataFrame, cfg: TrainConfig) -> dict[str, Any]:
+def _validate_training_frame(
+    df: pd.DataFrame,
+    cfg: TrainConfig,
+    validation_wells: set[str] | None = None,
+) -> dict[str, Any]:
     schema = _schema(cfg)
     check_required_columns(df, schema, "ALL")
     check_no_text_nan(df, schema, "ALL")
@@ -364,12 +381,32 @@ def _validate_training_frame(df: pd.DataFrame, cfg: TrainConfig) -> dict[str, An
     if short:
         raise ValueError(f"以下井在目标地层组内无法形成 WINDOW={cfg.window} 的连续窗口: {short}")
     all_labels = set(pd.to_numeric(df["微相"]).astype(int).unique())
-    for well, group in df.groupby("井号", sort=False):
-        train_labels = set(pd.to_numeric(df[df["井号"] != well]["微相"]).astype(int).unique())
-        val_labels = set(pd.to_numeric(group["微相"]).astype(int).unique())
-        missing = sorted(val_labels - train_labels)
-        if missing:
-            raise ValueError(f"井 {well} 含其他训练井未覆盖的标签: {missing}")
+    if cfg.training_mode == "manual_split":
+        selected_validation = {str(well) for well in (validation_wells or set())}
+        if not selected_validation:
+            raise ValueError("手动划分模式缺少验证井")
+        train_wells = set(wells) - selected_validation
+        if not train_wells:
+            raise ValueError("手动划分模式至少需要 1 口训练井")
+        missing_wells = selected_validation - set(wells)
+        if missing_wells:
+            raise ValueError(f"验证井不存在于预处理结果: {sorted(missing_wells)}")
+        train_df = df[df["井号"].astype(str).isin(train_wells)]
+        val_df = df[df["井号"].astype(str).isin(selected_validation)]
+        check_train_val_split(
+            train_df,
+            val_df,
+            schema,
+            forbid_well_overlap=True,
+            require_train_covers_val=True,
+        )
+    else:
+        for well, group in df.groupby("井号", sort=False):
+            train_labels = set(pd.to_numeric(df[df["井号"] != well]["微相"]).astype(int).unique())
+            val_labels = set(pd.to_numeric(group["微相"]).astype(int).unique())
+            missing = sorted(val_labels - train_labels)
+            if missing:
+                raise ValueError(f"井 {well} 含其他训练井未覆盖的标签: {missing}")
     return {
         "wellCount": len(wells),
         "wells": wells,
@@ -377,6 +414,9 @@ def _validate_training_frame(df: pd.DataFrame, cfg: TrainConfig) -> dict[str, An
         "classCount": len(all_labels),
         "formationGroup": cfg.formation_group or None,
         "wellScopes": well_scopes,
+        "trainingMode": cfg.training_mode,
+        "validationWells": sorted(str(well) for well in (validation_wells or set())),
+        "trainingWells": sorted(str(well) for well in (set(wells) - set(validation_wells or set()))),
     }
 
 
@@ -603,7 +643,7 @@ def fold_checkpoint_relpath(fold_index: int) -> str:
 
 def _train_fold(
     all_df: pd.DataFrame,
-    val_well: str,
+    val_wells: Iterable[str],
     fold_index: int,
     cfg: TrainConfig,
     device: str,
@@ -614,6 +654,11 @@ def _train_fold(
     progress_span: float,
 ) -> dict[str, Any]:
     _seed(cfg.seed, cfg.reproducibility_mode)
+    # 保持对旧内部调用（单个 str 井号）的兼容，同时支持手动划分模式的多口验证井。
+    selected_val_wells = {val_wells} if isinstance(val_wells, str) else {str(well) for well in val_wells}
+    if not selected_val_wells:
+        raise ValueError("验证井不能为空")
+    val_well_label = "、".join(sorted(selected_val_wells))
     # plan §11.1.5 fold 进度恢复：已完成的折（结果 + checkpoint 均存在）直接跳过重训，
     # 使 Worker 重启后无需重跑已完成折。
     result_file = out_dir / f"fold_{fold_index:02d}.result.json"
@@ -628,8 +673,8 @@ def _train_fold(
             return json.loads(result_file.read_text(encoding="utf-8"))
         except Exception:
             pass  # 进度文件损坏 → 落到重新训练
-    train_raw = all_df[all_df["井号"].astype(str) != val_well].copy()
-    val_raw = all_df[all_df["井号"].astype(str) == val_well].copy()
+    train_raw = all_df[~all_df["井号"].astype(str).isin(selected_val_wells)].copy()
+    val_raw = all_df[all_df["井号"].astype(str).isin(selected_val_wells)].copy()
     check_train_val_split(
         train_raw,
         val_raw,
@@ -752,11 +797,11 @@ def _train_fold(
             emit,
             stage="cross_validation",
             progress=progress_start + fold_fraction,
-            message=f"Fold {fold_index} / {val_well}，Epoch {epoch}/{cfg.epochs}",
+            message=f"Fold {fold_index} / 验证井 {val_well_label}，Epoch {epoch}/{cfg.epochs}",
             metric={
                 "scope": "epoch",
                 "foldIndex": fold_index,
-                "wellName": val_well,
+                "wellName": val_well_label,
                 "epoch": epoch,
                 "trainLoss": float(train_loss),
                 "valLoss": float(val_loss),
@@ -771,13 +816,13 @@ def _train_fold(
         emit,
         stage="cross_validation",
         progress=progress_start + progress_span,
-        message=f"Fold {fold_index} 完成，Accuracy={metrics['accuracy']:.4f}",
-        metric={"scope": "fold", "foldIndex": fold_index, "wellName": val_well, **metrics},
+        message=f"Fold {fold_index} 完成，验证井={val_well_label}，Accuracy={metrics['accuracy']:.4f}",
+        metric={"scope": "fold", "foldIndex": fold_index, "wellName": val_well_label, **metrics},
     )
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    result = {"foldIndex": fold_index, "wellName": val_well, **metrics}
+    result = {"foldIndex": fold_index, "wellName": val_well_label, **metrics}
     try:
         result_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     except Exception:
@@ -907,7 +952,17 @@ def run_training_job(
         facies_map=label_map,
     )
     assert facies_map is not None
-    summary = _validate_training_frame(all_df, cfg)
+    dataset_well_by_id = {
+        int(item.get("datasetId")): str(item.get("wellName") or "")
+        for item in payload.get("datasets", [])
+        if isinstance(item, dict) and str(item.get("datasetId", "")).isdigit()
+    }
+    selected_validation_wells = {
+        dataset_well_by_id[dataset_id]
+        for dataset_id in cfg.validation_dataset_ids
+        if dataset_id in dataset_well_by_id and dataset_well_by_id[dataset_id]
+    }
+    summary = _validate_training_frame(all_df, cfg, selected_validation_wells)
     _emit(
         emit,
         stage="cross_validation",
@@ -920,13 +975,18 @@ def run_training_job(
     # 注意：词表/scaler/lith-seg 仍按各折训练井拟合（§11.1.2），不缓存。
     all_df = all_df.sort_values(["井号", "深度"]).reset_index(drop=True)
     fold_results: list[dict[str, Any]] = []
-    fold_span = 58.0 / len(wells)
-    for idx, well in enumerate(wells, start=1):
+    fold_groups: list[set[str]] = (
+        [selected_validation_wells]
+        if cfg.training_mode == "manual_split"
+        else [{str(well)} for well in wells]
+    )
+    fold_span = 58.0 / len(fold_groups)
+    for idx, validation_group in enumerate(fold_groups, start=1):
         _check_cancel(cancelled)
         fold_results.append(
             _train_fold(
                 all_df,
-                well,
+                validation_group,
                 idx,
                 cfg,
                 device,
@@ -938,7 +998,10 @@ def run_training_job(
             )
         )
     best_epochs = [int(x["bestEpoch"]) for x in fold_results]
-    cv_metrics: dict[str, Any] = {"folds": fold_results}
+    cv_metrics: dict[str, Any] = {
+        "evaluationMode": cfg.training_mode,
+        "folds": fold_results,
+    }
     for metric_key, contract_name in (
         ("accuracy", "Accuracy"),
         ("macroPrecision", "MacroPrecision"),
@@ -951,15 +1014,24 @@ def run_training_job(
         cv_metrics[f"mean{contract_name}"] = float(np.mean(values))
         cv_metrics[f"std{contract_name}"] = float(np.std(values))
     final_epochs = max(1, min(cfg.epochs, int(round(median(best_epochs)))))
+    final_df = (
+        all_df[~all_df["井号"].astype(str).isin(selected_validation_wells)].copy()
+        if cfg.training_mode == "manual_split"
+        else all_df
+    )
     _emit(
         emit,
         stage="final_training",
         progress=82,
-        message=f"LOWOCV 完成，使用最佳 Epoch 中位数 {final_epochs} 进行全量重训",
+        message=(
+            f"手动训练集/验证集评估完成，使用最佳 Epoch {final_epochs} 进行训练集重训"
+            if cfg.training_mode == "manual_split"
+            else f"LOWOCV 完成，使用最佳 Epoch 中位数 {final_epochs} 进行全量重训"
+        ),
         metric={"scope": "cv_summary", **cv_metrics},
     )
     artifacts, final_info = _train_final(
-        all_df, cfg, final_epochs, device, artifact_dir, emit, cancelled
+        final_df, cfg, final_epochs, device, artifact_dir, emit, cancelled
     )
     if device == "cuda":
         torch.cuda.synchronize(0)

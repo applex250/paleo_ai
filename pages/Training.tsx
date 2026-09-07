@@ -26,6 +26,7 @@ import {
   createTrainingJob,
   fetchEligibleDatasets,
   fetchFormationGroups,
+  fetchTrainingCoordinates,
   fetchTrainingJob,
   fetchTrainingJobs,
   fetchTrainingOptions,
@@ -35,6 +36,7 @@ import {
   type EligibleDataset,
   type FormationGroupOption,
   type MlConfig,
+  type TrainingCoordinate,
   type PreflightResult,
   type TrainingJob,
   type TrainingMetric,
@@ -65,8 +67,8 @@ const stageNames: Record<string, string> = {
   queued: '等待算力',
   starting: '启动环境',
   preprocessing: 'C0–C3 预处理',
-  cross_validation: 'LOWOCV 交叉验证',
-  final_training: '全量井重训',
+  cross_validation: '交叉验证 / 验证集评估',
+  final_training: '最终模型训练',
   registering: '模型打包注册',
   completed: '完成',
   failed: '失败',
@@ -96,6 +98,9 @@ const Training: React.FC = () => {
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [name, setName] = useState('');
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
+  const [dataPreflightPassed, setDataPreflightPassed] = useState(false);
+  const [coordinates, setCoordinates] = useState<TrainingCoordinate[]>([]);
+  const [coordinatesLoading, setCoordinatesLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [selectedJobId, setSelectedJobId] = useState('');
@@ -157,14 +162,23 @@ const Training: React.FC = () => {
   useEffect(() => {
     setSelectedIds((current) => current.filter((id) => projectDatasets.some((item) => item.id === id)));
     setPreflight(null);
+    setDataPreflightPassed(false);
+    setCoordinates([]);
   }, [project, projectDatasets]);
 
   useEffect(() => {
     let canceled = false;
     setPreflight(null);
+    setDataPreflightPassed(false);
+    setCoordinates([]);
     setFormationGroups([]);
     setError('');
-    setConfig((current) => current ? { ...current, formationGroup: '' } : current);
+    setConfig((current) => current ? {
+      ...current,
+      formationGroup: '',
+      trainingMode: 'cross_validation',
+      validationDatasetIds: [],
+    } : current);
     if (!project || selectedIds.length < 2) return () => { canceled = true; };
     setGroupsLoading(true);
     fetchFormationGroups({ project, datasetIds: selectedIds })
@@ -183,6 +197,28 @@ const Training: React.FC = () => {
   const patchConfig = <K extends keyof MlConfig>(key: K, value: MlConfig[K]) => {
     setConfig((current) => (current ? { ...current, [key]: value } : current));
     setPreflight(null);
+    if (key !== 'trainingMode' && key !== 'validationDatasetIds') setDataPreflightPassed(false);
+  };
+
+  const selectTrainingMode = async (mode: MlConfig['trainingMode']) => {
+    if (!config || !dataPreflightPassed) return;
+    if (mode === 'cross_validation') {
+      patchConfig('trainingMode', mode);
+      patchConfig('validationDatasetIds', []);
+      setCoordinates([]);
+      return;
+    }
+    setCoordinatesLoading(true);
+    setError('');
+    try {
+      const next = await fetchTrainingCoordinates({ project, datasetIds: selectedIds });
+      patchConfig('trainingMode', mode);
+      setCoordinates(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '读取坐标 Sheet 失败');
+    } finally {
+      setCoordinatesLoading(false);
+    }
   };
 
   const patchDevice = (device: MlConfig['device']) => {
@@ -192,18 +228,24 @@ const Training: React.FC = () => {
       ampDtype: device === 'cpu' ? '' : current.ampDtype,
     } : current);
     setPreflight(null);
+    setDataPreflightPassed(false);
   };
 
-  const runPreflight = async (): Promise<PreflightResult | null> => {
+  const runPreflight = async (dataOnly = true): Promise<PreflightResult | null> => {
     if (!config) return null;
     setBusy(true);
     setError('');
     try {
-      const result = await preflightTraining({ project, datasetIds: selectedIds, config });
+      const result = await preflightTraining({ project, datasetIds: selectedIds, config, dataOnly });
       setPreflight(result);
+      if (dataOnly) setDataPreflightPassed(result.ok);
       return result;
     } catch (e) {
-      setError(e instanceof Error ? e.message : '数据预检失败');
+      if (dataOnly) {
+        setDataPreflightPassed(false);
+        setCoordinates([]);
+      }
+      setError(e instanceof Error ? e.message : '数据预验失败');
       return null;
     } finally {
       setBusy(false);
@@ -212,14 +254,17 @@ const Training: React.FC = () => {
 
   const submitJob = async () => {
     if (!config) return;
-    let checked = preflight;
-    if (!checked?.ok) checked = await runPreflight();
+    // 数据预验只验证工作簿本身；创建任务前必须再按所选模式验证数据集划分，
+    // 防止在点选验证井或修改参数后绕过训练/验证集约束。
+    const checked = await runPreflight(false);
     if (!checked?.ok) return;
     setBusy(true);
     try {
       const created = await createTrainingJob({ name, project, datasetIds: selectedIds, config });
       setName('');
       setPreflight(null);
+      setDataPreflightPassed(false);
+      setCoordinates([]);
       setSelectedIds([]);
       setSelectedJobId(created.id);
       setSettingsStatus('saved');
@@ -278,7 +323,7 @@ const Training: React.FC = () => {
     <div className="space-y-6">
       <PageHeader
         title="单井模型训练"
-        subtitle="从已完成标注井生成不可变数据快照，执行 LOWOCV 评估并全量重训生产候选模型。"
+        subtitle="先完成数据预验，再按默认交叉验证或点选训练/验证井的方式训练生产候选模型。"
         actions={
           <SecondaryButton icon={RefreshCw} onClick={loadJobs}>刷新任务</SecondaryButton>
         }
@@ -298,7 +343,7 @@ const Training: React.FC = () => {
                 {settingsStatus === 'restored' ? '已恢复上次参数' : '本次参数已保存'}
               </span>
             ) : null}
-            <span className="font-mono text-xs text-slate-400">LOWOCV → FINAL FIT</span>
+            <span className="font-mono text-xs text-slate-400">预验 → 训练 / 验证 → FINAL FIT</span>
           </div>
         }
       >
@@ -364,6 +409,84 @@ const Training: React.FC = () => {
                   ))}
                 </select>
               </Field>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-500 mb-1.5">训练方式</span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={!dataPreflightPassed || busy}
+                    onClick={() => selectTrainingMode('cross_validation')}
+                    className={`px-3 py-2 text-sm border ${config.trainingMode === 'cross_validation' ? 'border-oil-red bg-red-50 text-oil-red' : 'border-oil-border text-slate-600'} disabled:opacity-50`}
+                  >
+                    1. 默认交叉验证
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!dataPreflightPassed || busy || coordinatesLoading}
+                    onClick={() => selectTrainingMode('manual_split')}
+                    className={`px-3 py-2 text-sm border ${config.trainingMode === 'manual_split' ? 'border-oil-red bg-red-50 text-oil-red' : 'border-oil-border text-slate-600'} disabled:opacity-50`}
+                  >
+                    2. 训练集验证集选取
+                  </button>
+                </div>
+                {!dataPreflightPassed && <p className="text-xs text-amber-700 mt-1.5">请先完成“数据预验”，通过后才能选择训练方式。</p>}
+              </div>
+
+              {config.trainingMode === 'manual_split' && coordinates.length > 0 && (() => {
+                const minX = Math.min(...coordinates.map((point) => point.x));
+                const maxX = Math.max(...coordinates.map((point) => point.x));
+                const minY = Math.min(...coordinates.map((point) => point.y));
+                const maxY = Math.max(...coordinates.map((point) => point.y));
+                const coordinateSpan = Math.max(maxX - minX, maxY - minY, 1);
+                const padX = Math.max((maxX - minX) * 0.12, coordinateSpan * 0.08);
+                const padY = Math.max((maxY - minY) * 0.12, coordinateSpan * 0.08);
+                const left = minX - padX;
+                const right = maxX + padX;
+                const top = maxY + padY;
+                const bottom = minY - padY;
+                const width = right - left;
+                const height = top - bottom;
+                const validationIds = new Set(config.validationDatasetIds);
+                const toggle = (datasetId: number) => {
+                  const next = validationIds.has(datasetId)
+                    ? config.validationDatasetIds.filter((id) => id !== datasetId)
+                    : [...config.validationDatasetIds, datasetId];
+                  patchConfig('validationDatasetIds', next);
+                };
+                return (
+                  <div className="border border-oil-border bg-stone-50 p-3">
+                    <div className="flex items-center justify-between mb-2">
+                      <p className="text-xs font-medium text-slate-600">井位俯视图：点击井位设为验证集</p>
+                      <span className="text-[11px] text-slate-500">红色=验证集 · 灰色=训练集</span>
+                    </div>
+                    <svg viewBox={`${left} ${-top} ${width} ${height}`} className="w-full h-64 bg-white border border-slate-200" role="img" aria-label="井位俯视图">
+                      {coordinates.map((point) => {
+                        const isValidation = validationIds.has(point.datasetId);
+                        return (
+                          <g key={point.datasetId} transform={`translate(${point.x} ${-point.y})`}>
+                            <circle
+                              r={Math.max(width, height) * 0.018}
+                              fill={isValidation ? '#f40404' : '#94a3b8'}
+                              stroke={isValidation ? '#7f1d1d' : '#334155'}
+                              strokeWidth={Math.max(width, height) * 0.004}
+                              role="button"
+                              aria-label={`${point.wellName}，${isValidation ? '验证集' : '训练集'}；点击切换`}
+                              className="cursor-pointer"
+                              tabIndex={0}
+                              onClick={() => toggle(point.datasetId)}
+                              onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(point.datasetId); } }}
+                            />
+                            <text x={Math.max(width, height) * 0.025} y={-Math.max(width, height) * 0.025} fontSize={Math.max(width, height) * 0.035} className="fill-slate-700">{point.wellName}</text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                    <p className="text-xs text-slate-600 mt-2">显示范围：X {left.toFixed(3)}–{right.toFixed(3)}，Y {bottom.toFixed(3)}–{top.toFixed(3)}（已含边界留白）</p>
+                    <p className="text-xs text-slate-600 mt-1">已选验证井：{config.validationDatasetIds.length} 口；未点选井自动作为训练集。</p>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="border-l-0 xl:border-l border-oil-border xl:pl-8 space-y-4">
@@ -425,9 +548,9 @@ const Training: React.FC = () => {
                 </div>
               </Field>
               <div className="flex justify-end gap-3 pt-2">
-                <SecondaryButton onClick={runPreflight} disabled={busy || selectedIds.length < 2 || !config.formationGroup} icon={FlaskConical}>数据预检</SecondaryButton>
-                <PrimaryButton onClick={submitJob} disabled={busy || selectedIds.length < 2 || !config.formationGroup} icon={Play}>
-                  {busy ? '处理中…' : '创建训练任务'}
+                <SecondaryButton onClick={() => { void runPreflight(); }} disabled={busy || selectedIds.length < 2 || !config.formationGroup} icon={FlaskConical}>数据预验</SecondaryButton>
+                <PrimaryButton onClick={submitJob} disabled={busy || selectedIds.length < 2 || !config.formationGroup || !dataPreflightPassed} icon={Play}>
+                  {busy ? '处理中…' : !dataPreflightPassed ? '请先数据预验' : '创建训练任务'}
                 </PrimaryButton>
               </div>
             </div>
@@ -440,7 +563,8 @@ const Training: React.FC = () => {
               {preflight.ok ? <CheckCircle2 size={17} className="text-emerald-700" /> : <AlertTriangle size={17} className="text-red-700" />}
               {preflight.ok ? `预检通过：${preflight.wells.length} 口井，${preflight.labelNames?.length ?? 0} 类微相` : '预检未通过'}
             </div>
-            {preflight.ok && <p className="text-xs mt-1.5 text-slate-600">目标组：{preflight.config?.formationGroup}</p>}
+            {preflight.ok && <p className="text-xs mt-1.5 text-slate-600">目标组：{preflight.config?.formationGroup} · 训练方式：{config?.trainingMode === 'manual_split' ? '手动训练集 / 验证集' : '默认交叉验证'}</p>}
+            {preflight.ok && config?.trainingMode === 'manual_split' && <p className="text-xs mt-1 text-slate-600">训练集 {selectedIds.length - config.validationDatasetIds.length} 口 · 验证集 {config.validationDatasetIds.length} 口</p>}
             {preflight.ok && preflight.wells.map((well) => (
               <p key={well.datasetId} className="text-xs mt-1 text-slate-600">
                 • {well.wellName}：{well.depthMin.toFixed(3)}–{well.depthMax.toFixed(3)} m，{well.selectedRows} 点，{well.windowCount} 个窗口
@@ -491,7 +615,7 @@ const Training: React.FC = () => {
                         </Link>
                       )}
                     </span>
-                    <span className="block text-xs text-slate-500 mt-1.5">{stageNames[job.stage] ?? job.stage} · {job.datasetCount ?? 0} 口井 · {job.config?.formationGroup || '历史全井'} · {job.config?.modelName}</span>
+                    <span className="block text-xs text-slate-500 mt-1.5">{stageNames[job.stage] ?? job.stage} · {job.datasetCount ?? 0} 口井 · {job.config?.formationGroup || '历史全井'} · {job.config?.trainingMode === 'manual_split' ? '手动训练/验证集' : '交叉验证'} · {job.config?.modelName}</span>
                     <span className="block text-[11px] text-slate-400 mt-1 truncate">{job.latestMessage || '等待状态更新'}</span>
                   </span>
                   <span className="flex items-center gap-2 self-center">

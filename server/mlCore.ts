@@ -50,8 +50,12 @@ export const SUPPORTED_TRAIN_CURVES = [
   'ZDEN',
 ] as const;
 
+export type TrainingMode = 'cross_validation' | 'manual_split';
+
 export interface MlTrainConfig {
   formationGroup: string;
+  trainingMode: TrainingMode;
+  validationDatasetIds: number[];
   modelName: string;
   numFeats: string[];
   epochs: number;
@@ -73,6 +77,8 @@ export interface MlTrainConfig {
 
 export const DEFAULT_ML_CONFIG: MlTrainConfig = {
   formationGroup: '',
+  trainingMode: 'cross_validation',
+  validationDatasetIds: [],
   modelName: 'tcn_bilstm_markov',
   numFeats: ['GR'],
   epochs: 20,
@@ -99,8 +105,14 @@ const finiteNumber = (value: unknown, fallback: number): number => {
 
 export function normalizeMlConfig(raw: unknown): MlTrainConfig {
   const input = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const trainingMode: TrainingMode = input.trainingMode === 'manual_split' ? 'manual_split' : 'cross_validation';
+  const validationDatasetIds = Array.isArray(input.validationDatasetIds)
+    ? [...new Set(input.validationDatasetIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))]
+    : [];
   const config: MlTrainConfig = {
     formationGroup: String(input.formationGroup ?? DEFAULT_ML_CONFIG.formationGroup).trim(),
+    trainingMode,
+    validationDatasetIds,
     modelName: String(input.modelName ?? DEFAULT_ML_CONFIG.modelName).trim().toLowerCase(),
     numFeats: Array.isArray(input.numFeats)
       ? [...new Set(input.numFeats.map((x) => String(x).trim().toUpperCase()).filter(Boolean))]
@@ -122,6 +134,7 @@ export function normalizeMlConfig(raw: unknown): MlTrainConfig {
     ampDtype: input.ampDtype === 'bf16' ? 'bf16' : input.ampDtype === 'fp16' ? 'fp16' : '',
   };
   if (config.device === 'cpu') config.ampDtype = '';
+  if (config.trainingMode === 'cross_validation') config.validationDatasetIds = [];
   if (!(SUPPORTED_ML_MODELS as readonly string[]).includes(config.modelName)) {
     throw new Error(`不支持的模型架构：${config.modelName}`);
   }
@@ -394,6 +407,92 @@ export interface MlPreflightResult {
   warnings: string[];
   wells: WellPreflightSummary[];
   labelNames: string[];
+  trainingDatasetIds?: number[];
+  validationDatasetIds?: number[];
+}
+
+export interface TrainingCoordinate {
+  datasetId: number;
+  datasetName: string;
+  wellName: string;
+  x: number;
+  y: number;
+}
+
+const normalizeCoordinateAxis = (value: unknown): 'x' | 'y' | null => {
+  const text = normalizeHeaderCell(value).toLowerCase().replace(/[\s_-]/g, '');
+  if (text === 'x' || text === 'x坐标' || text === '坐标x' || text === '横坐标' || text === '东坐标' || text === '经度') return 'x';
+  if (text === 'y' || text === 'y坐标' || text === '坐标y' || text === '纵坐标' || text === '北坐标' || text === '纬度') return 'y';
+  return null;
+};
+
+const asFiniteCoordinate = (value: unknown): number | null => {
+  if (value == null || String(value).trim() === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+};
+
+function parseCoordinateSheet(workbook: XLSX.WorkBook): { x: number; y: number } | null {
+  const sheetName = workbook.SheetNames.find((name) => normalizeHeaderCell(name) === '坐标');
+  if (!sheetName) return null;
+  const matrix = sheetMatrix(workbook, sheetName);
+  let x: number | undefined;
+  let y: number | undefined;
+  // 支持常见的纵向格式：X | 数值；Y | 数值。
+  for (const row of matrix) {
+    const axis = normalizeCoordinateAxis(row?.[0]);
+    const value = asFiniteCoordinate(row?.[1]);
+    if (axis === 'x' && value !== null) x = value;
+    if (axis === 'y' && value !== null) y = value;
+  }
+  // 也支持表头横向格式：X | Y，下一行分别为数值。
+  const header = normalizeHeaders(matrix[0]);
+  const xIndex = header.findIndex((value) => normalizeCoordinateAxis(value) === 'x');
+  const yIndex = header.findIndex((value) => normalizeCoordinateAxis(value) === 'y');
+  for (let index = 1; index < matrix.length; index++) {
+    const row = matrix[index] ?? [];
+    const nextX = asFiniteCoordinate(row[xIndex]);
+    const nextY = asFiniteCoordinate(row[yIndex]);
+    if (x === undefined && xIndex >= 0 && nextX !== null) x = nextX;
+    if (y === undefined && yIndex >= 0 && nextY !== null) y = nextY;
+  }
+  return x !== undefined && y !== undefined ? { x, y } : null;
+}
+
+export function readTrainingCoordinates(
+  project: string,
+  datasetIds: number[],
+): { coordinates: TrainingCoordinate[]; errors: string[] } {
+  const errors: string[] = [];
+  const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
+  const rows = selectDatasetRows(ids, { project, completedOnly: true });
+  if (!project.trim()) errors.push('项目不能为空');
+  if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
+  const coordinates: TrainingCoordinate[] = [];
+  for (const row of rows) {
+    const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+    try {
+      const bytes = fs.readFileSync(filePath);
+      const workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false });
+      const contextErrors: string[] = [];
+      const context = workbookSheets(row, contextErrors, bytes);
+      if (contextErrors.length) errors.push(...contextErrors);
+      const point = parseCoordinateSheet(workbook);
+      if (!point) {
+        errors.push(`${row.name}：缺少“坐标”Sheet，或坐标 Sheet 中没有有效的 X/Y 数值`);
+        continue;
+      }
+      coordinates.push({
+        datasetId: row.id,
+        datasetName: row.name,
+        wellName: context?.wellName ?? row.name,
+        ...point,
+      });
+    } catch (error) {
+      errors.push(`${row.name}：无法读取坐标（${String(error)}）`);
+    }
+  }
+  return { coordinates, errors };
 }
 
 interface NamedDepthInterval {
@@ -867,7 +966,7 @@ export function validatePredictionFormationScope(
 // 预检缓存（plan §12.1）：按 文件 SHA-256 + 配置摘要 + 预检/Schema 版本 持久化到磁盘 JSON。
 // 文件修改/标注保存（改 <id>.xlsx）/Schema 升级 → 文件哈希或版本变化 → 自动失效（不命中）。
 const PREFLIGHT_CACHE_DIR = path.join(ML_ROOT, 'preflight-cache');
-const PRECHECK_SCHEMA_VERSION = 2;
+const PRECHECK_SCHEMA_VERSION = 4;
 // 缓存条目没有引用关系，只能靠时间淘汰：默认保留 14 天，每 32 次写入顺带清扫一次过期文件，
 // 避免 preflight-cache / formation-cache 目录随组合数无限增长。
 const PREFLIGHT_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -897,15 +996,27 @@ export function preflightTraining(
   project: string,
   datasetIds: number[],
   rawConfig: unknown,
+  options: { dataOnly?: boolean } = {},
 ): MlPreflightResult {
   const config = normalizeMlConfig(rawConfig);
+  const dataOnly = options.dataOnly === true;
   const errors: string[] = [];
   const warnings: string[] = [];
   const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
   if (!project.trim()) errors.push('项目不能为空');
-  if (ids.length < 2) errors.push('LOWOCV 至少选择 2 口已完成标注井');
+  if (ids.length < 2) errors.push('至少选择 2 口已完成标注井');
   if (!config.formationGroup) errors.push('必须选择一个地层组');
+  if (!dataOnly && config.trainingMode === 'manual_split') {
+    const validationIds = new Set(config.validationDatasetIds);
+    if (validationIds.size === 0) errors.push('手动划分模式至少选择 1 口验证井');
+    if ([...validationIds].some((id) => !ids.includes(id))) errors.push('验证井必须来自当前选择的训练井');
+    if (validationIds.size >= ids.length) errors.push('训练集至少需要保留 1 口井');
+  }
   const rows = selectDatasetRows(ids, { project, completedOnly: true });
+  if (!dataOnly && config.trainingMode === 'manual_split') {
+    const coordinateResult = readTrainingCoordinates(project, ids);
+    errors.push(...coordinateResult.errors);
+  }
   if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
 
   // 缓存键：文件内容哈希 + 配置摘要 + Schema 版本 + 项目。
@@ -926,7 +1037,7 @@ export function preflightTraining(
   // The cached result includes config and is later persisted verbatim into the job.
   // Key every normalized field so no training setting can be replaced by a stale result.
   const configSummary = JSON.stringify(config);
-  const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${project}|${fileHashes.join(',')}|${configSummary}`;
+  const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${dataOnly ? 'data-only' : 'full'}|${project}|${fileHashes.join(',')}|${configSummary}`;
   const keyHash = createHash('sha256').update(keyMaterial).digest('hex');
   const cacheFile = path.join(PREFLIGHT_CACHE_DIR, `${keyHash}.json`);
   if (fs.existsSync(cacheFile)) {
@@ -947,10 +1058,19 @@ export function preflightTraining(
     .filter((name, index, all) => all.indexOf(name) !== index);
   if (duplicateWellNames.length) errors.push(`选择中存在重复井号：${[...new Set(duplicateWellNames)].join('、')}`);
   const allLabels = new Set(wells.flatMap((well) => well.labels));
-  for (const well of wells) {
-    const trainLabels = new Set(wells.filter((x) => x.datasetId !== well.datasetId).flatMap((x) => x.labels));
-    const missing = well.labels.filter((label) => !trainLabels.has(label));
-    if (missing.length) errors.push(`${well.wellName} 含其他训练井未覆盖的微相：${missing.join('、')}`);
+  const validationIds = new Set(config.validationDatasetIds);
+  const trainingIds = ids.filter((id) => !validationIds.has(id));
+  if (!dataOnly && config.trainingMode === 'cross_validation') {
+    for (const well of wells) {
+      const trainLabels = new Set(wells.filter((x) => x.datasetId !== well.datasetId).flatMap((x) => x.labels));
+      const missing = well.labels.filter((label) => !trainLabels.has(label));
+      if (missing.length) errors.push(`${well.wellName} 含其他训练井未覆盖的微相：${missing.join('、')}`);
+    }
+  } else if (!dataOnly) {
+    const trainLabels = new Set(wells.filter((x) => !validationIds.has(x.datasetId)).flatMap((x) => x.labels));
+    const validationLabels = new Set(wells.filter((x) => validationIds.has(x.datasetId)).flatMap((x) => x.labels));
+    const missing = [...validationLabels].filter((label) => !trainLabels.has(label));
+    if (missing.length) errors.push(`验证集包含训练集未覆盖的微相：${missing.join('、')}`);
   }
   const result: MlPreflightResult = {
     ok: errors.length === 0,
@@ -959,6 +1079,8 @@ export function preflightTraining(
     warnings,
     wells,
     labelNames: [...allLabels].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    trainingDatasetIds: trainingIds,
+    validationDatasetIds: [...validationIds],
   };
   try {
     fs.mkdirSync(PREFLIGHT_CACHE_DIR, { recursive: true });

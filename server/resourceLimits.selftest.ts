@@ -10,6 +10,8 @@ import {
 
 const base = {
   formationGroup: 'G',
+  trainingMode: 'cross_validation' as const,
+  validationDatasetIds: [] as number[],
   modelName: 'cnn',
   numFeats: ['GR'],
   epochs: 1,
