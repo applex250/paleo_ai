@@ -10,13 +10,13 @@ import type { AuthUser } from '../types';
 
 /**
  * 应用外壳布局。
- * - 桌面端固定侧栏：展开 256px (w-64) / 收起约 80px (w-20)。
+ * - 桌面端固定侧栏：展开 240px / 收起 80px，符合 UI 规范工作台布局。
  * - 收起状态由 Layout 持有并下发给 Sidebar；主内容区左外边距同步切换，
  *   避免被 fixed 侧栏遮挡。
  * - 保留顶部状态栏、搜索、通知、用户（修改密码/登出）入口。
  */
 const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLogout }) => {
-  const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1024);
+  const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1366);
   const location = useLocation();
   const isPlatformHome = location.pathname === '/';
   const toast = useToast();
@@ -61,11 +61,11 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
       {/* 主内容区：左外边距随侧栏宽度同步 */}
       <div
         className={`flex-1 min-w-0 flex flex-col transition-[margin] duration-200 ease-out ${
-          collapsed ? 'ml-20' : 'ml-64'
+          collapsed ? 'ml-20' : 'ml-[240px]'
         }`}
       >
         {/* 顶部状态栏 */}
-        <div className="h-8 bg-oil-ink text-stone-300 px-8 hidden lg:flex items-center justify-between text-[11px]">
+        <div className="h-8 bg-oil-banner text-blue-50 px-8 hidden lg:flex items-center justify-between text-[11px]">
           <span className="flex items-center gap-2">
             <Radio size={12} className="text-oil-gold" /> 油气数据智能标注与模型作业平台 · 系统运行正常
           </span>
@@ -73,8 +73,8 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
         </div>
 
         {/* 顶部操作栏 */}
-        <header className="h-[72px] bg-white border-b-4 border-oil-red sticky top-0 z-20 px-4 sm:px-6 lg:px-8 flex items-center justify-end sm:justify-between gap-4 shadow-sm">
-          <div className="hidden sm:flex items-center bg-[#f5f3f0] border border-oil-border rounded-sm px-4 py-2.5 w-full max-w-96">
+        <header className="h-16 bg-white border-b border-oil-border sticky top-0 z-20 px-4 sm:px-6 lg:px-8 flex items-center justify-end sm:justify-between gap-4 shadow-sm">
+          <div className="hidden sm:flex items-center bg-[#F5F5F5] border border-oil-border rounded px-4 py-2 w-full max-w-96">
             <Search size={18} className="text-slate-400 mr-2" />
             <input
               type="text"

@@ -530,7 +530,7 @@ const Training: React.FC = () => {
                         type="checkbox"
                         checked={selectedIds.includes(dataset.id)}
                         onChange={() => setSelectedIds((current) => current.includes(dataset.id) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id])}
-                        className="accent-[#c90000]"
+                        className="accent-[#0066CC]"
                       />
                       <Database size={15} className="text-slate-400" />
                       <span className="text-sm text-slate-700 flex-1">{dataset.name}</span>
@@ -601,7 +601,7 @@ const Training: React.FC = () => {
                       <span className="text-[11px] text-slate-500">红色=验证集 · 灰色=训练集 · 虚线表示重叠井位展开</span>
                     </div>
                     <svg viewBox={`0 0 ${WELL_MAP_WIDTH} ${WELL_MAP_HEIGHT}`} className="w-full h-72 bg-white border border-slate-200" role="img" aria-label="所选训练井井位俯视图">
-                      <rect x={WELL_MAP_PADDING} y={WELL_MAP_PADDING} width={WELL_MAP_WIDTH - WELL_MAP_PADDING * 2} height={WELL_MAP_HEIGHT - WELL_MAP_PADDING * 2} fill="#fafaf9" stroke="#e7e2dc" />
+                      <rect x={WELL_MAP_PADDING} y={WELL_MAP_PADDING} width={WELL_MAP_WIDTH - WELL_MAP_PADDING * 2} height={WELL_MAP_HEIGHT - WELL_MAP_PADDING * 2} fill="#F5F5F5" stroke="#CCCCCC" />
                       {layout.points.map((point) => {
                         const isValidation = validationIds.has(point.datasetId);
                         const moved = point.baseX !== point.displayX || point.baseY !== point.displayY;
@@ -617,7 +617,7 @@ const Training: React.FC = () => {
                               onClick={() => toggle(point.datasetId)}
                               onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(point.datasetId); } }}
                             >
-                              <circle r="10" fill={isValidation ? '#f40404' : '#94a3b8'} stroke={isValidation ? '#7f1d1d' : '#334155'} strokeWidth="2" />
+                              <circle r="10" fill={isValidation ? '#0066CC' : '#94a3b8'} stroke={isValidation ? '#003399' : '#334155'} strokeWidth="2" />
                               <text textAnchor="middle" dy="3.5" fontSize="9" fontWeight="700" fill="white">{point.index}</text>
                             </g>
                           </g>
@@ -819,7 +819,7 @@ const Training: React.FC = () => {
                       <LineChart data={epochSeries}>
                         <XAxis dataKey="key" hide /><YAxis width={36} tick={{ fontSize: 10 }} />
                         <Tooltip /><Line type="monotone" dataKey="trainLoss" stroke="#374151" dot={false} />
-                        <Line type="monotone" dataKey="valLoss" stroke="#c90000" dot={false} />
+                        <Line type="monotone" dataKey="valLoss" stroke="#0066CC" dot={false} />
                       </LineChart>
                     </ResponsiveContainer>
                   </div>

@@ -89,9 +89,9 @@ const Home: React.FC = () => {
   };
 
   return (
-    <div className="home-site overflow-hidden bg-white text-[#282828]">
+    <div className="home-site overflow-hidden bg-white text-oil-ink">
       <section
-        className="relative h-[620px] overflow-hidden bg-[#1f1f1f]"
+        className="relative h-[620px] overflow-hidden bg-oil-deep"
         aria-roledescription="轮播图"
         aria-label="平台介绍"
         onMouseEnter={() => setPaused(true)}
@@ -175,7 +175,7 @@ const Home: React.FC = () => {
       </section>
 
       <section className="mt-7 grid grid-cols-2 bg-white">
-        <div className="oil-log-grid relative flex min-h-[330px] items-center justify-center border-y border-[#e7e2dc] px-12 py-14">
+        <div className="oil-log-grid relative flex min-h-[330px] items-center justify-center border-y border-oil-border px-12 py-14">
           <div className="max-w-[405px]">
             <h2 className="text-[44px] font-bold leading-[1.25] text-black">平台核心能力</h2>
             <p className="mt-5 text-base font-medium leading-8 text-[#6c6c6c]">
@@ -226,7 +226,7 @@ const Home: React.FC = () => {
             <img src="/oil-assets/cnooc-full-logo.png" alt="中国海油" className="h-[92px] w-full max-w-[430px] object-contain" />
           </div>
           <div className="flex min-h-[170px] flex-col items-center justify-center px-8 text-center">
-            <p className="mb-7 text-base font-bold text-[#282828]">项目乙方 / 研发与技术支持单位</p>
+            <p className="mb-7 text-base font-bold text-oil-ink">项目乙方 / 研发与技术支持单位</p>
             <img src="/oil-assets/cdut-logo.jpg" alt="成都理工大学" className="h-[92px] w-full max-w-[430px] object-contain" />
           </div>
         </div>
@@ -260,7 +260,7 @@ const Home: React.FC = () => {
         </div>
       </section>
 
-      <footer className="bg-[#1f1f1f] py-20 text-white">
+      <footer className="bg-oil-deep py-20 text-white">
         <div className="mx-auto grid max-w-[1120px] grid-cols-[1.5fr_1fr_1fr] gap-16 px-10">
           <div>
             <img src="/oil-assets/nav-logo.png" alt="中国海油" className="h-14 w-auto object-contain" />
@@ -279,7 +279,7 @@ const Home: React.FC = () => {
         </div>
       </footer>
 
-      <div className="bg-[#282828] py-8 text-[#777]">
+      <div className="bg-[#003399] py-8 text-blue-200">
         <div className="mx-auto max-w-[1120px] px-10 text-sm">中国海油油气数据智能标注与模型作业平台</div>
       </div>
     </div>

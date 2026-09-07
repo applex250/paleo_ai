@@ -488,7 +488,7 @@ const Serving: React.FC = () => {
               </label>
               {deployedModels.length === 0 && (
                 <label className="flex items-center gap-2 mt-2 text-xs text-slate-500">
-                  <input type="checkbox" checked={showAllModels} onChange={(e) => setShowAllModels(e.target.checked)} className="accent-[#c90000]" />
+                  <input type="checkbox" checked={showAllModels} onChange={(e) => setShowAllModels(e.target.checked)} className="accent-[#0066CC]" />
                   显示全部模型
                 </label>
               )}
@@ -523,7 +523,7 @@ const Serving: React.FC = () => {
             <div className="border border-oil-border max-h-64 overflow-y-auto divide-y divide-slate-100">
               {datasets.map((dataset) => dataset.id != null && (
                 <div key={dataset.id} className="flex items-center gap-3 px-3 py-2.5 hover:bg-stone-50 transition-colors">
-                  <input type="checkbox" checked={datasetIds.includes(dataset.id)} onChange={() => setDatasetIds((current) => current.includes(dataset.id!) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id!])} className="accent-[#c90000]" />
+                  <input type="checkbox" checked={datasetIds.includes(dataset.id)} onChange={() => setDatasetIds((current) => current.includes(dataset.id!) ? current.filter((id) => id !== dataset.id) : [...current, dataset.id!])} className="accent-[#0066CC]" />
                   <Database size={15} className="shrink-0 text-slate-400" />
                   <span className="flex-1 min-w-0 truncate text-sm text-slate-700" title={dataset.name}>{dataset.name}</span>
                   <span className="text-xs text-slate-400">{dataset.project || '未分组'}</span>
@@ -688,7 +688,7 @@ const Serving: React.FC = () => {
               <div key={job.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-colors hover:bg-stone-50/60">
                 <div className="flex gap-4 items-start min-w-0">
                   {terminal(job.status) ? (
-                    <input type="checkbox" checked={selectedIds.has(job.id)} onChange={() => toggleSelect(job.id)} className="mt-3 accent-[#c90000]" aria-label={`选择 ${job.name}`} />
+                    <input type="checkbox" checked={selectedIds.has(job.id)} onChange={() => toggleSelect(job.id)} className="mt-3 accent-[#0066CC]" aria-label={`选择 ${job.name}`} />
                   ) : (
                     <span className="mt-3 w-[13px] shrink-0" aria-hidden="true" />
                   )}
@@ -849,11 +849,11 @@ const Serving: React.FC = () => {
                     <div className="mt-2 h-48 border border-oil-border p-2">
                       <ResponsiveContainer width="100%" height="100%">
                         <BarChart data={classCountsData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#ece7e0" vertical={false} />
-                          <XAxis dataKey="name" tick={{ fontSize: 10 }} tickLine={false} axisLine={{ stroke: '#e7e2dc' }} />
+                          <CartesianGrid strokeDasharray="3 3" stroke="#EEEEEE" vertical={false} />
+                          <XAxis dataKey="name" tick={{ fontSize: 10 }} tickLine={false} axisLine={{ stroke: '#CCCCCC' }} />
                           <YAxis width={36} tick={{ fontSize: 10 }} tickLine={false} axisLine={false} />
-                          <Tooltip cursor={{ fill: 'rgba(244,4,4,.06)' }} />
-                          <Bar dataKey="count" fill="#c90000" maxBarSize={36} />
+                          <Tooltip cursor={{ fill: 'rgba(0,102,204,.06)' }} />
+                          <Bar dataKey="count" fill="#0066CC" maxBarSize={36} radius={[4, 4, 0, 0]} />
                         </BarChart>
                       </ResponsiveContainer>
                     </div>

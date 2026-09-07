@@ -53,8 +53,8 @@ export interface CurveDividerProps {
 
 /** 测井曲线分隔线：GR（金）+ RT（红/墨）双曲线 + 深度刻度基线。 */
 export const CurveDivider: React.FC<CurveDividerProps> = ({ variant = 'brand', className }) => {
-  const grColor = variant === 'brand' ? '#ffb800' : 'rgba(40,40,40,.30)';
-  const rtColor = variant === 'brand' ? '#f40404' : 'rgba(40,40,40,.45)';
+  const grColor = variant === 'brand' ? '#66AAFF' : 'rgba(51,51,51,.30)';
+  const rtColor = variant === 'brand' ? '#0066CC' : 'rgba(51,51,51,.45)';
   return (
     <div aria-hidden="true" className={`relative select-none ${className ?? ''}`}>
       <svg viewBox="0 0 1200 64" preserveAspectRatio="none" className="block h-16 w-full">

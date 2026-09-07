@@ -59,7 +59,7 @@ const TrackHeaderDropdown: React.FC<Props> = ({ anchor, primary, allCurves, seco
                   type="checkbox"
                   checked={on}
                   onChange={() => (on ? onRemove(primary, c.name) : onAdd(primary, c.name))}
-                  className="accent-[#f40404]"
+                  className="accent-[#0066CC]"
                 />
                 <span
                   className="inline-block w-3 h-3 rounded-sm border border-slate-300 flex-shrink-0"

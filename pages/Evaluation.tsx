@@ -195,7 +195,7 @@ const Evaluation: React.FC = () => {
                     <PolarGrid stroke="#d6d3d1" />
                     <PolarAngleAxis dataKey="subject" tick={{ fill: '#57534e', fontSize: 11 }} />
                     <PolarRadiusAxis domain={[0, 1]} tickCount={5} tick={{ fontSize: 9 }} />
-                    <Radar dataKey="value" stroke="#c90000" fill="#c90000" fillOpacity={0.18} />
+                    <Radar dataKey="value" stroke="#0066CC" fill="#0066CC" fillOpacity={0.18} />
                     <Tooltip formatter={(value: number) => value.toFixed(4)} />
                   </RadarChart>
                 </ResponsiveContainer>

@@ -177,15 +177,15 @@ const Monitoring: React.FC = () => {
                 <AreaChart data={chartData}>
                   <defs>
                     <linearGradient id="apiCallsGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#f40404" stopOpacity={0.25} />
-                      <stop offset="100%" stopColor="#f40404" stopOpacity={0} />
+                      <stop offset="0%" stopColor="#0066CC" stopOpacity={0.25} />
+                      <stop offset="100%" stopColor="#0066CC" stopOpacity={0} />
                     </linearGradient>
                     <linearGradient id="apiErrorsGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#ffb800" stopOpacity={0.25} />
-                      <stop offset="100%" stopColor="#ffb800" stopOpacity={0} />
+                      <stop offset="0%" stopColor="#CC0033" stopOpacity={0.25} />
+                      <stop offset="100%" stopColor="#CC0033" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e7e2dc" />
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#CCCCCC" />
                   <XAxis dataKey="label" axisLine={false} tickLine={false} minTickGap={28} tick={{ fill: '#78716c', fontSize: 12 }} />
                   <YAxis axisLine={false} tickLine={false} allowDecimals={false} tick={{ fill: '#78716c', fontSize: 12 }} />
                   <Tooltip
@@ -193,10 +193,10 @@ const Monitoring: React.FC = () => {
                       const point = payload?.[0]?.payload as { fullLabel?: string } | undefined;
                       return point?.fullLabel ?? String(label);
                     }}
-                    contentStyle={{ borderRadius: 0, border: '1px solid #e7e2dc', boxShadow: '0 8px 20px rgba(0,0,0,.1)' }}
+                    contentStyle={{ borderRadius: 8, border: '1px solid #CCCCCC', boxShadow: '0 8px 20px rgba(0,51,153,.12)' }}
                   />
-                  <Area type="monotone" dataKey="calls" stroke="#f40404" strokeWidth={3} fill="url(#apiCallsGrad)" name="调用量" />
-                  <Area type="monotone" dataKey="errors" stroke="#ffb800" strokeWidth={3} fill="url(#apiErrorsGrad)" name="失败量" />
+                  <Area type="monotone" dataKey="calls" stroke="#0066CC" strokeWidth={3} fill="url(#apiCallsGrad)" name="调用量" />
+                  <Area type="monotone" dataKey="errors" stroke="#CC0033" strokeWidth={3} fill="url(#apiErrorsGrad)" name="失败量" />
                 </AreaChart>
               </ResponsiveContainer>
             )}
@@ -217,11 +217,11 @@ const Monitoring: React.FC = () => {
                 <AreaChart data={chartData}>
                   <defs>
                     <linearGradient id="apiLatencyGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#ffb800" stopOpacity={0.25} />
-                      <stop offset="100%" stopColor="#ffb800" stopOpacity={0} />
+                      <stop offset="0%" stopColor="#FF6600" stopOpacity={0.25} />
+                      <stop offset="100%" stopColor="#FF6600" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e7e2dc" />
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#CCCCCC" />
                   <XAxis dataKey="label" axisLine={false} tickLine={false} minTickGap={28} tick={{ fill: '#78716c', fontSize: 12 }} />
                   <YAxis axisLine={false} tickLine={false} tick={{ fill: '#78716c', fontSize: 12 }} />
                   <Tooltip
@@ -229,9 +229,9 @@ const Monitoring: React.FC = () => {
                       const point = payload?.[0]?.payload as { fullLabel?: string } | undefined;
                       return point?.fullLabel ?? String(label);
                     }}
-                    contentStyle={{ borderRadius: 0, border: '1px solid #e7e2dc', boxShadow: '0 8px 20px rgba(0,0,0,.1)' }}
+                    contentStyle={{ borderRadius: 8, border: '1px solid #CCCCCC', boxShadow: '0 8px 20px rgba(0,51,153,.12)' }}
                   />
-                  <Area type="monotone" dataKey="avgLatencyMs" stroke="#ffb800" strokeWidth={3} fill="url(#apiLatencyGrad)" name="平均延迟 (ms)" />
+                  <Area type="monotone" dataKey="avgLatencyMs" stroke="#FF6600" strokeWidth={3} fill="url(#apiLatencyGrad)" name="平均延迟 (ms)" />
                 </AreaChart>
               </ResponsiveContainer>
             )}

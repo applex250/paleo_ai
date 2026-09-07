@@ -130,7 +130,7 @@ const CurveRow: React.FC<RowProps> = ({ curve, checked, range, onToggle, onRange
   return (
     <div className="px-3 py-1 hover:bg-slate-50">
       <div className="flex items-center gap-2 text-xs">
-        <input type="checkbox" checked={checked} onChange={onToggle} className="accent-[#f40404]" />
+        <input type="checkbox" checked={checked} onChange={onToggle} className="accent-[#0066CC]" />
         <span
           className="inline-block w-3 h-3 rounded-sm flex-shrink-0 border border-slate-300"
           style={{ background: curve.color }}

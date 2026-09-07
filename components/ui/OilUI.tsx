@@ -2,7 +2,7 @@ import React from 'react';
 import type { LucideIcon } from 'lucide-react';
 
 /**
- * 岩相古地理AI智能服务 · 共享 UI 组件
+ * 岩相古地理 AI 智能服务 · 共享 UI 组件
  * -------------------------------------------------------------------------
  * 集中导出可复用、类型安全、零额外依赖的组件：
  *   - PageHeader      页面标题区（主标题 + 副标题 + 右侧操作槽）
@@ -13,8 +13,8 @@ import type { LucideIcon } from 'lucide-react';
  * （PageHeader / SurfaceCard / PrimaryButton / StatusBadge 为本轮验收的四类，
  *  SecondaryButton 一并提供以承接下一阶段的「主/次」按钮语义。）
  *
- * 所有样式基于 styles/oil-theme.css 中的 oil-* 工具类与 Tailwind 工具类，
- * 不引入任何第三方依赖。
+ * 颜色、尺寸和圆角遵循勘探开发一体化协同研究平台 UI 规范；所有样式
+ * 基于 styles/oil-theme.css 中的令牌，不引入任何第三方依赖。
  */
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -22,7 +22,7 @@ import type { LucideIcon } from 'lucide-react';
 // ───────────────────────────────────────────────────────────────────────────
 /** 输入框 / 下拉框统一外观（直角、细边、红色聚焦环）。 */
 export const oilInputClass =
-  'w-full rounded-sm border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-oil-red focus:ring-2 focus:ring-oil-red/10';
+  'min-h-10 w-full rounded border border-oil-border bg-white px-3 py-2 text-sm text-slate-800 outline-none transition-colors placeholder:text-slate-400 hover:border-oil-red focus:border-oil-red focus:ring-2 focus:ring-oil-red/15 disabled:bg-[#EEEEEE] disabled:text-slate-400';
 
 // ───────────────────────────────────────────────────────────────────────────
 // PageHeader
@@ -74,7 +74,7 @@ export interface SurfaceCardProps {
   padded?: boolean;
 }
 
-/** 白底卡片容器：细边、轻阴影、红边小节标题。 */
+/** 白底卡片容器：细边、轻阴影、品牌蓝小节标题。 */
 export const SurfaceCard: React.FC<SurfaceCardProps> = ({
   title,
   description,
@@ -110,15 +110,15 @@ type ButtonSize = 'sm' | 'md';
 type ButtonTone = 'primary' | 'danger';
 
 const buttonSizeClass: Record<ButtonSize, string> = {
-  sm: 'px-3 py-1.5 text-sm',
-  md: 'px-4 py-2.5 text-sm',
+  sm: 'h-8 px-3 text-sm',
+  md: 'h-10 px-4 text-sm',
 };
 
 const buttonToneClass: Record<ButtonTone, string> = {
-  // primary：标准品牌红（oil-primary 已含 hover/focus/disabled）
+  // primary：标准品牌蓝（oil-primary 已含 hover/focus/disabled）
   primary: 'oil-primary',
-  // danger：同品牌红，额外加红色描边以语义化「破坏性主操作」
-  danger: 'oil-primary border border-[#c90000]',
+  // danger：使用规范的警报红，避免与常规确认操作混淆。
+  danger: 'border border-[#CC0033] bg-[#CC0033] text-white hover:border-[#990022] hover:bg-[#990022] focus-visible:outline-[#CC0033] disabled:border-[#FF9999] disabled:bg-[#FF9999]',
 };
 
 export interface PrimaryButtonProps
@@ -132,7 +132,7 @@ export interface PrimaryButtonProps
 }
 
 /**
- * 主操作按钮（红）。默认 type="button" 避免误触发表单提交，
+ * 主操作按钮（品牌蓝）。默认 type="button" 避免误触发表单提交，
  * 转发 ref 并透传全部原生 button 属性（onClick / disabled / aria-* 等）。
  */
 export const PrimaryButton = React.forwardRef<HTMLButtonElement, PrimaryButtonProps>(
@@ -162,7 +162,7 @@ export interface SecondaryButtonProps
 }
 
 /**
- * 次操作按钮（白底 / 细边 / 深色文字）。用于与 PrimaryButton 并列的非主操作，
+ * 次操作按钮（白底 / 蓝色细边 / 品牌蓝文字）。用于与 PrimaryButton 并列的非主操作，
  * 例如「取消」「重置」「导出」。转发 ref，透传全部原生 button 属性。
  */
 export const SecondaryButton = React.forwardRef<HTMLButtonElement, SecondaryButtonProps>(
@@ -170,7 +170,7 @@ export const SecondaryButton = React.forwardRef<HTMLButtonElement, SecondaryButt
     <button
       ref={ref}
       type={type}
-      className={`inline-flex items-center justify-center gap-2 font-medium rounded-sm border border-oil-border bg-white text-oil-ink transition-colors hover:bg-[#faf9f7] disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${buttonSizeClass[size]} ${className ?? ''}`}
+      className={`inline-flex items-center justify-center gap-2 rounded border border-oil-red bg-white font-medium text-oil-red transition-colors hover:bg-[#EAF3FF] disabled:border-[#BBDDFF] disabled:text-[#BBDDFF] disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${buttonSizeClass[size]} ${className ?? ''}`}
       {...rest}
     >
       {Icon ? <Icon size={16} /> : null}
@@ -186,11 +186,11 @@ SecondaryButton.displayName = 'SecondaryButton';
 export type BadgeTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 
 const badgeToneClass: Record<BadgeTone, string> = {
-  neutral: 'bg-slate-100 text-slate-600',
-  info: 'bg-blue-50 text-blue-700',
-  success: 'bg-green-100 text-green-800',
-  warning: 'bg-yellow-100 text-yellow-800',
-  danger: 'bg-oil-red text-white',
+  neutral: 'bg-[#F0F0F0] text-[#666666]',
+  info: 'bg-[#EAF3FF] text-[#0066CC]',
+  success: 'bg-[#E6FAF5] text-[#007A5A]',
+  warning: 'bg-[#FFF4E5] text-[#AA6600]',
+  danger: 'bg-[#FFF0F2] text-[#CC0033]',
 };
 
 export interface StatusBadgeProps {
@@ -209,7 +209,7 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({
   className,
 }) => (
   <span
-    className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium ${badgeToneClass[tone]} ${className ?? ''}`}
+    className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ${badgeToneClass[tone]} ${className ?? ''}`}
   >
     {children}
   </span>

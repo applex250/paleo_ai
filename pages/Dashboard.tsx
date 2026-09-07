@@ -44,16 +44,16 @@ const Dashboard: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* 页头带：墨黑底 + 图幅网格 + 深度标尺 */}
-      <section className="relative overflow-hidden bg-oil-deep oil-log-grid-dark px-8 py-6 flex items-center">
+      <section className="relative overflow-hidden bg-oil-banner oil-log-grid-dark px-8 py-6 flex items-center">
         <DepthRuler className="absolute left-4 top-0 bottom-0" color="rgba(255,184,0,.45)" />
-        <div className="absolute top-0 left-0 h-full w-1 bg-[#ffb800]" />
+        <div className="absolute top-0 left-0 h-full w-1 bg-[#0066CC]" />
         <div className="relative text-white pl-6">
-          <p className="text-[11px] tracking-[.22em] text-[#ffb800] mb-1.5">FIELD OPERATIONS</p>
+          <p className="text-[11px] tracking-[.22em] text-[#66AAFF] mb-1.5">FIELD OPERATIONS</p>
           <h1 className="text-2xl font-bold">油气智能作业总览</h1>
           <p className="mt-1.5 text-stone-400 text-xs">统一掌控数据资产、专业标注、模型训练与在线服务。</p>
         </div>
         <div className="relative ml-auto text-right text-xs text-stone-400">
-          <span className="inline-flex items-center gap-2 border border-white/15 px-3 py-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#ffb800]" />实时运行中</span>
+          <span className="inline-flex items-center gap-2 border border-white/15 px-3 py-1.5"><span className="w-1.5 h-1.5 rounded-full bg-[#33CCCC]" />实时运行中</span>
           <p className="mt-2 oil-num">更新时间：{overview ? formatLoadedTime(overview.loadedAt) : '—'}</p>
         </div>
       </section>
@@ -73,7 +73,7 @@ const Dashboard: React.FC = () => {
               <div className="flex justify-between items-start">
                 <div>
                   <p className="text-xs text-stone-500 font-medium">{title as string}</p>
-                  <p className="text-2xl font-bold text-[#282828] mt-2 oil-num">{loading && !overview ? '—' : (value as string)}</p>
+                  <p className="text-2xl font-bold text-oil-ink mt-2 oil-num">{loading && !overview ? '—' : (value as string)}</p>
                   <p className="text-[11px] text-stone-400 mt-1.5">{loading && !overview ? '加载中…' : (sub as string)}</p>
                 </div>
                 <div className="text-stone-400 bg-[#f5f3f0] p-2 h-fit"><MetricIcon size={18} /></div>
@@ -87,7 +87,7 @@ const Dashboard: React.FC = () => {
                   <div className="flex justify-between items-start">
                     <div>
                       <p className="text-xs text-stone-500 font-medium">…</p>
-                      <p className="text-2xl font-bold text-[#282828] mt-2 oil-num">—</p>
+                      <p className="text-2xl font-bold text-oil-ink mt-2 oil-num">—</p>
                       <p className="text-[11px] text-stone-400 mt-1.5">加载中…</p>
                     </div>
                     <div className="text-stone-400 bg-[#f5f3f0] p-2 h-fit"><Icon size={18} /></div>
@@ -110,20 +110,20 @@ const Dashboard: React.FC = () => {
                 <AreaChart data={overview.trend7d}>
                   <defs>
                     <linearGradient id="oilTraining" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#ffb800" stopOpacity={.25} />
-                      <stop offset="100%" stopColor="#ffb800" stopOpacity={0} />
+                      <stop offset="0%" stopColor="#FF6600" stopOpacity={.25} />
+                      <stop offset="100%" stopColor="#FF6600" stopOpacity={0} />
                     </linearGradient>
                     <linearGradient id="oilPrediction" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#f40404" stopOpacity={.25} />
-                      <stop offset="100%" stopColor="#f40404" stopOpacity={0} />
+                      <stop offset="0%" stopColor="#0066CC" stopOpacity={.25} />
+                      <stop offset="100%" stopColor="#0066CC" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e7e2dc" />
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#CCCCCC" />
                   <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#78716c', fontSize: 12 }} />
                   <YAxis axisLine={false} tickLine={false} tick={{ fill: '#78716c', fontSize: 12 }} allowDecimals={false} />
-                  <Tooltip contentStyle={{ borderRadius: 0, border: '1px solid #e7e2dc', boxShadow: '0 8px 20px rgba(0,0,0,.1)' }} />
-                  <Area type="monotone" dataKey="training" stroke="#ffb800" strokeWidth={3} fill="url(#oilTraining)" name="训练任务" />
-                  <Area type="monotone" dataKey="prediction" stroke="#f40404" strokeWidth={3} fill="url(#oilPrediction)" name="预测任务" />
+                  <Tooltip contentStyle={{ borderRadius: 8, border: '1px solid #CCCCCC', boxShadow: '0 8px 20px rgba(0,51,153,.12)' }} />
+                  <Area type="monotone" dataKey="training" stroke="#FF6600" strokeWidth={3} fill="url(#oilTraining)" name="训练任务" />
+                  <Area type="monotone" dataKey="prediction" stroke="#0066CC" strokeWidth={3} fill="url(#oilPrediction)" name="预测任务" />
                 </AreaChart>
               </ResponsiveContainer>
             ) : (
@@ -139,11 +139,11 @@ const Dashboard: React.FC = () => {
             {overview ? (
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={overview.statusDist}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e7e2dc" />
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#CCCCCC" />
                   <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fill: '#78716c', fontSize: 11 }} />
                   <YAxis axisLine={false} tickLine={false} tick={{ fill: '#78716c', fontSize: 11 }} allowDecimals={false} />
-                  <Tooltip cursor={{ fill: '#fff6dd' }} contentStyle={{ borderRadius: 0, border: '1px solid #e7e2dc' }} />
-                  <Bar dataKey="count" name="任务数" fill="#ffb800" radius={[0, 0, 0, 0]} />
+                  <Tooltip cursor={{ fill: '#EAF3FF' }} contentStyle={{ borderRadius: 8, border: '1px solid #CCCCCC' }} />
+                  <Bar dataKey="count" name="任务数" fill="#0066CC" radius={[4, 4, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>
             ) : (
@@ -156,16 +156,16 @@ const Dashboard: React.FC = () => {
       <section className="oil-surface p-7">
         <div className="flex justify-between items-center mb-5">
           <div><h2 className="oil-section-title">近期作业动态</h2><p className="text-xs text-stone-400 mt-2">最新提交的训练与预测任务</p></div>
-          <Link to="/training" className="text-sm text-[#f40404] font-medium flex items-center gap-1">查看全部 <ArrowUpRight size={16} /></Link>
+          <Link to="/training" className="text-sm text-oil-red font-medium flex items-center gap-1">查看全部 <ArrowUpRight size={16} /></Link>
         </div>
         {overview ? (
-          <div className="grid grid-cols-3 divide-x divide-[#e7e2dc]">
+          <div className="grid grid-cols-3 divide-x divide-oil-border">
             {overview.recent.length === 0 && (
               <p className="text-sm text-stone-400 px-5 first:pl-0">暂无任务记录</p>
             )}
             {overview.recent.map((r) => (
               <div key={`${r.kind}-${r.id}`} className="px-5 first:pl-0">
-                <p className="text-sm font-bold text-[#282828] truncate">{r.name}</p>
+                <p className="text-sm font-bold text-oil-ink truncate">{r.name}</p>
                 <p className="text-xs text-stone-500 mt-2 flex gap-1 items-center">
                   <Clock3 size={13} />
                   <span className="whitespace-nowrap">{r.kind === 'training' ? '训练' : '预测'} · {formatRelativeTime(r.createdAt)} · {r.statusLabel}{r.kind === 'training' ? ` · 进度 ${r.progress}%` : ''}</span>

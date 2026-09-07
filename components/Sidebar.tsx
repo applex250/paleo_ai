@@ -20,7 +20,7 @@ const navItems = [
 ];
 
 export interface SidebarProps {
-  /** 是否收起（约 80px）；展开为 256px */
+  /** 是否收起（80px）；展开为 240px */
   collapsed: boolean;
   /** 切换收起 / 展开 */
   onToggle: () => void;
@@ -30,7 +30,7 @@ export interface SidebarProps {
 
 /**
  * 桌面端固定侧栏。
- * - 展开宽度 w-64 (256px)，收起宽度 w-20 (约 80px)。
+ * - 展开宽度 240px，收起宽度 80px，符合工作台侧边导航规范。
  * - 两态下均保留：导航图标、当前项高亮、品牌 Logo/缩写、系统设置入口。
  * - 收起时仅显示图标，鼠标悬停可见 title 提示。
  */
@@ -41,27 +41,26 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle, isAdmin }) => {
     <aside
       aria-label="主导航"
       className={`${
-        collapsed ? 'w-20' : 'w-64'
-      } bg-oil-deep text-white h-screen flex flex-col fixed left-0 top-0 overflow-y-auto overflow-x-hidden z-30 border-r border-black transition-[width] duration-200 ease-out`}
+        collapsed ? 'w-20' : 'w-[240px]'
+      } bg-white text-oil-ink h-screen flex flex-col fixed left-0 top-0 overflow-y-auto overflow-x-hidden z-30 border-r border-oil-border transition-[width] duration-200 ease-out`}
     >
       {/* 品牌 / Logo */}
       <Link
         to="/"
         aria-label="返回平台首页"
         title="返回平台首页"
-        className={`h-[104px] flex items-center gap-3 border-b-4 border-oil-gold bg-oil-red ${
+        className={`h-16 flex items-center gap-3 border-b border-[#BBDDFF] bg-oil-red-soft ${
           collapsed ? 'justify-center px-2' : 'px-5'
-        } transition-colors hover:bg-oil-red-dark focus-visible:outline focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-oil-gold`}
+        } transition-colors hover:bg-[#D8EAFF] focus-visible:outline focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-oil-red`}
       >
         <img
-          src="/oil-assets/cnooc-logo.png"
-          alt="中国海油"
-          className="w-11 h-11 object-contain bg-white rounded-sm p-1 shrink-0"
+          src="/oil-assets/logo.png"
+          alt="岩相古地理AI智能服务"
+          className="w-10 h-10 object-contain rounded-sm p-1 shrink-0"
         />
         {collapsed ? null : (
           <div className="min-w-0">
-            <span className="block font-bold text-base tracking-tight">岩相古地理AI智能服务</span>
-            <span className="text-[10px] text-red-100 tracking-[.14em]">AI Intelligent Service</span>
+            <span className="block font-bold text-sm tracking-tight text-oil-red-dark">岩相古地理AI智能服务</span>
           </div>
         )}
       </Link>
@@ -73,7 +72,7 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle, isAdmin }) => {
         aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
         aria-expanded={!collapsed}
         title={collapsed ? '展开侧栏' : '收起侧栏'}
-        className={`mx-3 mt-3 mb-1 flex items-center gap-3 py-2 text-stone-300 hover:text-white hover:bg-oil-deep rounded-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-gold ${
+        className={`mx-3 mt-3 mb-1 flex items-center gap-3 py-2 text-slate-500 hover:text-oil-red hover:bg-oil-red-soft rounded transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-red ${
           collapsed ? 'justify-center px-0' : 'px-4'
         }`}
       >
@@ -84,7 +83,7 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle, isAdmin }) => {
       {/* 导航 */}
       <nav className="flex-1 p-3 space-y-1" aria-label="功能导航">
         {!collapsed ? (
-          <p className="px-4 pt-2 pb-1 text-[10px] tracking-[.18em] text-stone-500">作业导航</p>
+          <p className="px-4 pt-2 pb-1 text-[10px] tracking-[.18em] text-slate-400">作业导航</p>
         ) : null}
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -95,12 +94,12 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle, isAdmin }) => {
               end
               title={collapsed ? item.name : undefined}
               className={({ isActive }) =>
-                `flex items-center gap-3 py-3 transition-colors ${
+                `flex items-center gap-3 py-3 transition-colors rounded ${
                   collapsed ? 'justify-center px-0' : 'px-4'
                 } ${
                   isActive
-                    ? 'bg-oil-red text-white shadow-lg shadow-red-950/40 rounded-sm border-l-4 border-oil-gold'
-                    : 'text-stone-400 hover:bg-oil-deep hover:text-white rounded-sm'
+                    ? 'bg-oil-red text-white shadow-sm shadow-blue-900/20'
+                    : 'text-slate-600 hover:bg-oil-red-soft hover:text-oil-red'
                 }`
               }
             >
@@ -113,17 +112,17 @@ const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle, isAdmin }) => {
 
       {/* 系统设置入口（仅管理员）：用户 / 邀请码 / 项目成员管理 */}
       {isAdmin ? (
-        <div className="p-3 border-t border-stone-700">
+        <div className="p-3 border-t border-oil-border">
           <NavLink
             to="/settings"
             title={collapsed ? '系统设置' : undefined}
             className={({ isActive }) =>
-              `flex items-center gap-3 py-3 w-full rounded-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-gold ${
+              `flex items-center gap-3 py-3 w-full rounded transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-red ${
                 collapsed ? 'justify-center px-0' : 'px-4'
               } ${
                 isActive
-                  ? 'bg-oil-red text-white border-l-4 border-oil-gold'
-                  : 'text-stone-400 hover:bg-oil-deep hover:text-white'
+                  ? 'bg-oil-red text-white'
+                  : 'text-slate-600 hover:bg-oil-red-soft hover:text-oil-red'
               }`
             }
           >

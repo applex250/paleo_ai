@@ -11,25 +11,24 @@ module.exports = {
     extend: {
       colors: {
         /**
-         * 油气平台「红 / 黄 / 黑」品牌调色板（权威令牌）。
-         * 新代码与共享组件请优先使用 bg-oil-red / text-oil-gold / bg-oil-deep 等。
-         *
-         * 注意：刻意【不】重映射 Tailwind 默认 blue / indigo 调色板 ——
-         * 浅蓝信息提示、状态徽章、图表色与测井工具的语义色需保持原意，
-         * 仅在 styles/oil-theme.css 中对「主操作 CTA」类做有限的兼容覆盖。
+         * 勘探开发一体化协同研究平台 UI 规范的品牌令牌。
+         * 保留 oil-* 名称以兼容历史页面；其中 oil-red 是历史别名，实际为
+         * 规范品牌蓝 #0066CC。新页面仍应优先使用语义组件而非颜色名称。
          */
         oil: {
-          paper: '#f4f2ef',
+          paper: '#F5F5F5',
           surface: '#ffffff',
-          border: '#e7e2dc',
-          ink: '#282828',
-          deep: '#1f1f1f',
-          red: '#f40404',
-          'red-dark': '#c90000',
-          'red-soft': '#fff0f0',
-          'red-line': '#f2b4b4',
-          gold: '#ffb800',
-          'gold-soft': '#fff6dd',
+          border: '#CCCCCC',
+          ink: '#333333',
+          deep: '#003399',
+          // 信息横幅专用：比深蓝更通透，避免大面积背景显得压抑。
+          banner: '#146EC4',
+          red: '#0066CC',
+          'red-dark': '#003399',
+          'red-soft': '#EAF3FF',
+          'red-line': '#66AAFF',
+          gold: '#FFCC00',
+          'gold-soft': '#FFF7D6',
         },
       },
     },
