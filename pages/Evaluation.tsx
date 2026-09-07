@@ -105,12 +105,22 @@ const Evaluation: React.FC = () => {
       ?? model?.manifest?.config?.formationGroup
       ?? '历史全井',
   );
+  const trainingMode = String(
+    model?.metrics?.evaluationMode
+      ?? model?.manifest?.config?.training_mode
+      ?? model?.manifest?.config?.trainingMode
+      ?? 'cross_validation',
+  );
+  const manualSplit = trainingMode === 'manual_split';
+  const validationWells = Array.isArray(model?.manifest?.dataSummary?.validationWells)
+    ? model?.manifest?.dataSummary?.validationWells.map(String)
+    : [];
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="LOWOCV 模型评估"
-        subtitle="指标由平台统一计算；每一折严格以一口井作为验证集。"
+        title="单井模型评估"
+        subtitle={manualSplit ? '指标由平台统一计算；使用创建任务时点选的验证井评估。' : '指标由平台统一计算；每一折严格以一口井作为验证集。'}
         actions={
           <select
             className="bg-white border border-oil-border rounded-sm px-4 py-2 text-sm min-w-72"
@@ -133,7 +143,9 @@ const Evaluation: React.FC = () => {
       ) : (
         <>
           <div className="border-l-4 border-oil-red bg-white px-5 py-3 text-sm text-slate-700">
-            评估范围：<strong>{formationGroup}</strong>；每折仅使用该范围内的数据进行留一井验证。
+            评估范围：<strong>{formationGroup}</strong>；{manualSplit
+              ? <>按手动划分的验证集评估{validationWells.length ? `（${validationWells.join('、')}）` : ''}。</>
+              : '每折仅使用该范围内的数据进行留一井验证。'}
           </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-oil-border border border-oil-border">
             {[
@@ -149,7 +161,10 @@ const Evaluation: React.FC = () => {
             ))}
           </div>
 
-          <SurfaceCard title="LOWOCV 均值 / 标准差" description="按留一井验证折统计，标准差采用总体标准差口径。">
+          <SurfaceCard
+            title={manualSplit ? '手动验证集指标' : 'LOWOCV 均值 / 标准差'}
+            description={manualSplit ? '按创建任务时点选的验证井汇总统计。' : '按留一井验证折统计，标准差采用总体标准差口径。'}
+          >
             <div className="overflow-auto">
               <table className="w-full min-w-[560px] text-sm">
                 <thead>
@@ -173,7 +188,7 @@ const Evaluation: React.FC = () => {
           </SurfaceCard>
 
           <div className="grid grid-cols-1 xl:grid-cols-[0.75fr_1.25fr] gap-6">
-            <SurfaceCard title="综合指标" description="各验证井指标的宏平均。">
+            <SurfaceCard title="综合指标" description={manualSplit ? '点选验证集的汇总指标。' : '各验证井指标的宏平均。'}>
               <div className="h-80">
                 <ResponsiveContainer width="100%" height="100%">
                   <RadarChart data={radar} outerRadius="72%">
@@ -187,7 +202,7 @@ const Evaluation: React.FC = () => {
               </div>
             </SurfaceCard>
 
-            <SurfaceCard title="逐井验证结果" description={`共 ${folds.length} 折；模型 ${model.modelName}。`}>
+            <SurfaceCard title={manualSplit ? '验证集评估结果' : '逐井验证结果'} description={`${manualSplit ? '共 1 个点选验证集' : `共 ${folds.length} 折`}；模型 ${model.modelName}。`}>
               <div className="overflow-auto max-h-80">
                 <table className="w-full text-sm">
                   <thead className="sticky top-0 bg-white"><tr className="border-b border-oil-border text-left text-xs text-slate-400"><th className="py-2">Fold / 验证井</th><th>Accuracy</th><th>Macro F1</th><th>Macro IoU</th><th>Best Epoch</th></tr></thead>
@@ -205,7 +220,7 @@ const Evaluation: React.FC = () => {
             </SurfaceCard>
           </div>
 
-          <SurfaceCard title="聚合混淆矩阵" description="将全部留一井验证结果按标签名称聚合；行是真值，列是预测。">
+          <SurfaceCard title="聚合混淆矩阵" description={manualSplit ? '将点选验证集结果按标签名称聚合；行是真值，列是预测。' : '将全部留一井验证结果按标签名称聚合；行是真值，列是预测。'}>
             {labels.length === 0 ? <p className="text-sm text-slate-400">模型包未包含标签名称。</p> : (
               <div className="overflow-auto pb-2">
                 <div
@@ -235,7 +250,7 @@ const Evaluation: React.FC = () => {
             )}
           </SurfaceCard>
 
-          <SurfaceCard title="逐类指标" description="基于全部留一井验证结果的聚合混淆矩阵计算。">
+          <SurfaceCard title="逐类指标" description={manualSplit ? '基于点选验证集的聚合混淆矩阵计算。' : '基于全部留一井验证结果的聚合混淆矩阵计算。'}>
             {classMetrics.length === 0 ? <p className="text-sm text-slate-400">模型包未包含标签名称。</p> : (
               <div className="overflow-auto">
                 <table className="w-full min-w-[680px] text-sm">
