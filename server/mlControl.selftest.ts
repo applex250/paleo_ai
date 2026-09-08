@@ -121,6 +121,40 @@ try {
   const sseText = Buffer.from(sseChunk?.value ?? []).toString('utf8');
   assert.match(sseText, /event: ml-event/);
   assert.match(sseText, /训练任务已创建/);
+
+  const initialDetail = await call('/api/training/jobs/' + immutableJob);
+  assert.equal(initialDetail.response.status, 200);
+  assert.equal(initialDetail.data.events.length, 1, '详情应一次带回初始事件');
+  assert.equal(initialDetail.data.lastEventId, initialDetail.data.events[0].id);
+
+  const insertHistoricalEvent = db.prepare(
+    'INSERT INTO ml_job_events (job_id, kind, event_json, created_at) VALUES (?, ?, ?, ?)',
+  );
+  for (let index = 0; index < 170; index++) {
+    insertHistoricalEvent.run(
+      immutableJob,
+      'training',
+      JSON.stringify({ stage: 'cross_validation', message: `history-${index}` }),
+      new Date().toISOString(),
+    );
+  }
+  const historyDetail = await call('/api/training/jobs/' + immutableJob);
+  assert.equal(historyDetail.data.events.length, 160, '详情只返回最近 160 条事件');
+  assert.equal(historyDetail.data.events[0].message, 'history-10');
+  assert.equal(historyDetail.data.events.at(-1).message, 'history-169');
+  assert.equal(historyDetail.data.lastEventId, historyDetail.data.events.at(-1).id);
+
+  const resumedAbort = new AbortController();
+  const resumed = await fetch(base + '/api/training/jobs/' + immutableJob + '/events', {
+    headers: { 'Last-Event-ID': String(historyDetail.data.lastEventId - 1) },
+    signal: resumedAbort.signal,
+  });
+  const resumedChunk = await resumed.body?.getReader().read();
+  resumedAbort.abort();
+  const resumedText = Buffer.from(resumedChunk?.value ?? []).toString('utf8');
+  assert.match(resumedText, /history-169/, 'SSE 重连应从 Last-Event-ID 之后续传');
+  assert.doesNotMatch(resumedText, /history-168/, 'SSE 重连不得重复旧事件');
+
   const immutableRows = db.prepare(
     'SELECT dataset_id AS datasetId, file_hash AS fileHash, snapshot_file AS snapshotFile FROM training_job_datasets WHERE job_id=? ORDER BY dataset_id',
   ).all(immutableJob) as Array<{ datasetId: number; fileHash: string; snapshotFile: string }>;

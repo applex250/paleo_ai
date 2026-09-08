@@ -37,6 +37,7 @@ import {
   type FormationGroupOption,
   type MlConfig,
   type TrainingCoordinate,
+  type TrainingEvent,
   type PreflightResult,
   type TrainingJob,
   type TrainingMetric,
@@ -54,6 +55,24 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { usePolling } from '../services/usePolling';
 
 const terminalStatuses = new Set(['completed', 'failed', 'canceled']);
+
+const statusLabels: Record<string, string> = {
+  queued: '排队中',
+  preprocessing: '预处理中',
+  cross_validation: '交叉验证中',
+  final_training: '全量重训中',
+  registering: '注册中',
+  completed: '已完成',
+  failed: '失败',
+  canceling: '取消中',
+  canceled: '已取消',
+};
+
+const statusFromStage = (stage?: string): string | undefined => {
+  if (!stage) return undefined;
+  if (stage === 'starting') return 'preprocessing';
+  return statusLabels[stage] ? stage : undefined;
+};
 
 const statusTone = (status: string): BadgeTone => {
   if (status === 'completed') return 'success';
@@ -182,7 +201,7 @@ const Training: React.FC = () => {
   const [selectedJobId, setSelectedJobId] = useState('');
   const [selectedJob, setSelectedJob] = useState<TrainingJob | null>(null);
   const [metrics, setMetrics] = useState<TrainingMetric[]>([]);
-  const [logs, setLogs] = useState<Array<{ id: number; message?: string; stage?: string }>>([]);
+  const [logs, setLogs] = useState<TrainingEvent[]>([]);
 
   const loadJobs = useCallback(async () => {
     try {
@@ -425,13 +444,6 @@ const Training: React.FC = () => {
     }
   };
 
-  const loadDetail = useCallback(async (id: string) => {
-    if (!id) return;
-    const detail = await fetchTrainingJob(id);
-    setSelectedJob(detail.job);
-    setMetrics(detail.metrics);
-  }, []);
-
   useEffect(() => {
     if (!selectedJobId) {
       setSelectedJob(null);
@@ -439,20 +451,96 @@ const Training: React.FC = () => {
       setLogs([]);
       return;
     }
-    loadDetail(selectedJobId).catch(() => undefined);
-    const source = new EventSource(`/api/training/jobs/${encodeURIComponent(selectedJobId)}/events`);
-    source.addEventListener('ml-event', (event) => {
-      const data = JSON.parse((event as MessageEvent).data) as {
-        id: number;
-        message?: string;
-        stage?: string;
-      };
-      setLogs((current) => [...current.filter((item) => item.id !== data.id), data].slice(-160));
-      loadDetail(selectedJobId).catch(() => undefined);
-      loadJobs().catch(() => undefined);
-    });
-    return () => source.close();
-  }, [loadDetail, loadJobs, selectedJobId]);
+    const id = selectedJobId;
+    const controller = new AbortController();
+    let disposed = false;
+    let source: EventSource | null = null;
+    let finalRefreshStarted = false;
+
+    setSelectedJob(null);
+    setMetrics([]);
+    setLogs([]);
+
+    const applyDetail = (detail: Awaited<ReturnType<typeof fetchTrainingJob>>): void => {
+      setSelectedJob(detail.job);
+      setMetrics(detail.metrics);
+      setLogs(detail.events ?? []);
+      setJobs((current) => current.map((job) => job.id === id ? { ...job, ...detail.job } : job));
+    };
+
+    const refreshFinalDetail = async (): Promise<void> => {
+      if (finalRefreshStarted) return;
+      finalRefreshStarted = true;
+      try {
+        const detail = await fetchTrainingJob(id, controller.signal);
+        if (!disposed) applyDetail(detail);
+      } catch (e) {
+        if (!disposed && !(e instanceof DOMException && e.name === 'AbortError')) {
+          setError(e instanceof Error ? e.message : '训练任务详情加载失败');
+        }
+      }
+    };
+
+    const start = async (): Promise<void> => {
+      try {
+        const detail = await fetchTrainingJob(id, controller.signal);
+        if (disposed) return;
+        applyDetail(detail);
+        if (terminalStatuses.has(detail.job.status)) return;
+
+        source = new EventSource(
+          `/api/training/jobs/${encodeURIComponent(id)}/events?after=${detail.lastEventId ?? 0}`,
+        );
+        source.addEventListener('ml-event', (event) => {
+          if (disposed) return;
+          const data = JSON.parse((event as MessageEvent).data) as TrainingEvent;
+          const nextStatus = statusFromStage(data.stage);
+          const patchJob = (job: TrainingJob): TrainingJob => ({
+            ...job,
+            ...(data.stage ? { stage: data.stage } : {}),
+            ...(typeof data.progress === 'number' ? { progress: data.progress } : {}),
+            ...(data.message ? { latestMessage: data.message } : {}),
+            ...(data.modelVersionId ? { modelVersionId: data.modelVersionId } : {}),
+            ...(nextStatus ? { status: nextStatus, statusLabel: statusLabels[nextStatus] } : {}),
+          });
+          setLogs((current) => [...current.filter((item) => item.id !== data.id), data].slice(-160));
+          setSelectedJob((current) => current?.id === id ? patchJob(current) : current);
+          setJobs((current) => current.map((job) => job.id === id ? patchJob(job) : job));
+
+          if (data.metric && typeof data.metric === 'object') {
+            const metric = data.metric;
+            const liveMetric: TrainingMetric = {
+              id: -data.id,
+              scope: String(metric.scope ?? 'metric'),
+              ...(metric.foldIndex == null ? {} : { foldIndex: Number(metric.foldIndex) }),
+              ...(metric.wellName == null ? {} : { wellName: String(metric.wellName) }),
+              ...(metric.epoch == null ? {} : { epoch: Number(metric.epoch) }),
+              createdAt: data.createdAt ?? new Date().toISOString(),
+              metrics: metric,
+            };
+            setMetrics((current) => [...current.filter((item) => item.id !== liveMetric.id), liveMetric]);
+          }
+
+          if (nextStatus && terminalStatuses.has(nextStatus)) {
+            source?.close();
+            source = null;
+            void refreshFinalDetail();
+          }
+        });
+      } catch (e) {
+        if (!disposed && !(e instanceof DOMException && e.name === 'AbortError')) {
+          setError(e instanceof Error ? e.message : '训练任务详情加载失败');
+        }
+      }
+    };
+
+    void start();
+    return () => {
+      disposed = true;
+      controller.abort();
+      source?.close();
+    };
+  }, [selectedJobId]);
 
   const epochSeries = useMemo(
     () =>

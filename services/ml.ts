@@ -125,6 +125,28 @@ export interface TrainingMetric {
   metrics: Record<string, any>;
 }
 
+export interface TrainingEvent {
+  id: number;
+  kind?: 'training' | 'prediction';
+  createdAt?: string;
+  stage?: string;
+  progress?: number;
+  message?: string;
+  modelVersionId?: string;
+  metric?: Record<string, any>;
+}
+
+export interface TrainingJobDetail {
+  job: TrainingJob;
+  datasets: any[];
+  metrics: TrainingMetric[];
+  events: TrainingEvent[];
+  lastEventId: number;
+  metricsTotal: number;
+  metricsLimit: number;
+  metricsOffset: number;
+}
+
 export interface RegisteredModel {
   id: string;
   name: string;
@@ -264,8 +286,9 @@ export const fetchTrainingJobs = async (params?: { limit?: number }): Promise<Tr
 
 export const fetchTrainingJob = async (
   id: string,
-): Promise<{ job: TrainingJob; datasets: any[]; metrics: TrainingMetric[] }> =>
-  json(await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}`));
+  signal?: AbortSignal,
+): Promise<TrainingJobDetail> =>
+  json(await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}`, { signal }));
 
 export const cancelTrainingJob = async (id: string): Promise<void> => {
   await json(await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }));

@@ -291,35 +291,62 @@ function predictionJobRow(id: string): Record<string, unknown> | null {
   };
 }
 
+interface JobEventRow {
+  id: number;
+  kind: string;
+  eventJson: string;
+  createdAt: string;
+}
+
+const publicJobEvent = (row: JobEventRow): Record<string, unknown> => ({
+  id: row.id,
+  kind: row.kind,
+  createdAt: row.createdAt,
+  ...parseJson(row.eventJson, {}),
+});
+
+const recentJobEvents = (jobId: string, limit = 160): JobEventRow[] => (
+  db
+    .prepare(
+      `SELECT id, kind, event_json AS eventJson, created_at AS createdAt
+       FROM (
+         SELECT id, kind, event_json, created_at
+         FROM ml_job_events WHERE job_id = ? ORDER BY id DESC LIMIT ?
+       ) ORDER BY id ASC`,
+    )
+    .all(jobId, limit) as unknown as JobEventRow[]
+);
+
 function streamEvents(req: Request, res: Response, jobId: string): void {
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
-  let lastId = Number(req.query.after ?? 0) || 0;
+  const queryAfter = Math.max(0, Math.trunc(Number(req.query.after ?? 0)) || 0);
+  const headerAfter = Math.max(0, Math.trunc(Number(req.get('Last-Event-ID') ?? 0)) || 0);
+  let lastId = Math.max(queryAfter, headerAfter);
+  const writeRows = (rows: JobEventRow[]): void => {
+    for (const row of rows) {
+      lastId = row.id;
+      res.write(`id: ${row.id}\n`);
+      res.write(`event: ml-event\n`);
+      res.write(`data: ${JSON.stringify(publicJobEvent(row))}\n\n`);
+    }
+  };
   const send = (): void => {
     const rows = db
       .prepare(
         `SELECT id, kind, event_json AS eventJson, created_at AS createdAt
          FROM ml_job_events WHERE job_id = ? AND id > ? ORDER BY id ASC LIMIT 500`,
       )
-      .all(jobId, lastId) as Array<{
-      id: number;
-      kind: string;
-      eventJson: string;
-      createdAt: string;
-    }>;
-    for (const row of rows) {
-      lastId = row.id;
-      res.write(`id: ${row.id}\n`);
-      res.write(`event: ml-event\n`);
-      res.write(
-        `data: ${JSON.stringify({ id: row.id, kind: row.kind, createdAt: row.createdAt, ...parseJson(row.eventJson, {}) })}\n\n`,
-      );
-    }
+      .all(jobId, lastId) as unknown as JobEventRow[];
+    writeRows(rows);
   };
-  send();
+  // 无游标的消费者（例如推理详情）只回放最近事件；带游标的训练详情仅接收增量。
+  if (lastId === 0) writeRows(recentJobEvents(jobId));
+  else send();
   // plan §13.2.4：事件驱动——insertEvent 经 notifyJobEvent 唤醒本连接的 send()，
   // 不再每秒独立查 SQLite；heartbeat 仅维持链路（25s，不查库）。
   const unsubscribe = subscribeJobEvents(jobId, send);
@@ -537,9 +564,21 @@ export const trainingRouter = (): Router => {
         .prepare('SELECT COUNT(*) AS n FROM training_metrics WHERE job_id = ?')
         .get(req.params.id) as { n: number }
     ).n;
+    const eventRows = recentJobEvents(req.params.id);
+    const events = eventRows.map(publicJobEvent);
+    const lastEventId = eventRows.at(-1)?.id ?? 0;
     const jobDetail = publicTrainingJob(row);
     if (!scope.admin) delete (jobDetail as Record<string, unknown>).traceback; // §9.3.6 traceback 仅管理员
-    return res.json({ job: jobDetail, datasets, metrics, metricsTotal, metricsLimit: mLimit, metricsOffset: mOffset });
+    return res.json({
+      job: jobDetail,
+      datasets,
+      metrics,
+      events,
+      lastEventId,
+      metricsTotal,
+      metricsLimit: mLimit,
+      metricsOffset: mOffset,
+    });
   });
 
   router.post('/jobs/:id/cancel', (req, res) => {
