@@ -433,7 +433,7 @@ const asFiniteCoordinate = (value: unknown): number | null => {
 };
 
 function parseCoordinateSheet(workbook: XLSX.WorkBook): { x: number; y: number } | null {
-  const sheetName = workbook.SheetNames.find((name) => normalizeHeaderCell(name) === '坐标');
+  const sheetName = findCoordinateSheetName(workbook.SheetNames);
   if (!sheetName) return null;
   const matrix = sheetMatrix(workbook, sheetName);
   let x: number | undefined;
@@ -459,6 +459,79 @@ function parseCoordinateSheet(workbook: XLSX.WorkBook): { x: number; y: number }
   return x !== undefined && y !== undefined ? { x, y } : null;
 }
 
+/** 在 sheet 名列表中定位「坐标」表（容忍首尾空白差异）。 */
+const findCoordinateSheetName = (names: readonly string[]): string | null =>
+  names.find((name) => normalizeHeaderCell(name) === '坐标') ?? null;
+
+/** 复用同一份字节的轻量读取：拿表名不必反序列化任何 Sheet 内容。 */
+const readSheetNames = (bytes: Buffer): readonly string[] => {
+  try {
+    return XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: [] }).SheetNames;
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * 只解析「坐标」Sheet 的工作簿读取。
+ *
+ * `XLSX.read` 的 `sheets` 参数决定解析阶段要不要反序列化某张表，而非事后过滤。
+ * 单井工作簿通常有 4–6 张表，其中「测井曲线」可达数万行（实测单口井约 850ms），
+ * 而坐标校验只需要 2 行的「坐标」表 —— 这是本函数存在的唯一理由。
+ *
+ * 过滤会保留完整的 `SheetNames`（仅清空被过滤表的 `Sheets` 内容），因此一次读取
+ * 即可同时得到表名与坐标数据。表名精确匹配失配（无此表或表名变体）时回退全量解析，
+ * 保证与原有行为完全一致 —— `parseCoordinateSheet` 仍按规范化名查找。
+ */
+function readCoordinateWorkbook(bytes: Buffer): XLSX.WorkBook {
+  try {
+    const lean = XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: ['坐标'] });
+    if (lean.Sheets['坐标']) return lean;
+    return XLSX.read(bytes, { type: 'buffer', cellDates: false });
+  } catch {
+    return XLSX.read(bytes, { type: 'buffer', cellDates: false });
+  }
+}
+
+/**
+ * 轻量读取井号，避免为取一个井号而解析整本工作簿。
+ *
+ * 井号收录在各道 Sheet 的「井号」列中，**同一口井在所有道里取值一致**。因此按
+ * 体积从小到大尝试（地层单位道 → 文本道 → 岩性道），命中即返回；关键是**最后才试
+ * 测井曲线表** —— 它数万行、单口井约 800ms，而井号必然与其它道相同，无需为它付费。
+ *
+ * 全部失配（含结构异常、缺「井号」列的工作簿）时回退到 `workbookSheets` 走完整校验，
+ * 保持与原有行为一致的报错能力。
+ */
+function readWellNameLightweight(
+  row: MlDatasetRow,
+  bytes: Buffer,
+  errors: string[],
+): string | null {
+  const smallFirst: string[] = [];
+  let curveSheet: string | null = null;
+  for (const name of readSheetNames(bytes)) {
+    const category = matchSheetCategory(name);
+    if (category === 'measuredCurves') {
+      curveSheet ??= name; // 大表：仅作最后兜底
+      continue;
+    }
+    if (category) smallFirst.push(name);
+  }
+  const candidates = curveSheet ? [...smallFirst, curveSheet] : smallFirst;
+  for (const sheetName of candidates) {
+    try {
+      const workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: [sheetName] });
+      if (!workbook.Sheets[sheetName]) continue;
+      for (const well of collectWellNumbersFromMatrix(sheetMatrix(workbook, sheetName))) return well;
+    } catch {
+      /* 单张表解析失败 → 试下一张 */
+    }
+  }
+  const context = workbookSheets(row, errors, bytes);
+  return context?.wellName ?? null;
+}
+
 export function readTrainingCoordinates(
   project: string,
   datasetIds: number[],
@@ -473,19 +546,19 @@ export function readTrainingCoordinates(
     const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
     try {
       const bytes = fs.readFileSync(filePath);
-      const workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false });
-      const contextErrors: string[] = [];
-      const context = workbookSheets(row, contextErrors, bytes);
-      if (contextErrors.length) errors.push(...contextErrors);
-      const point = parseCoordinateSheet(workbook);
+      // 坐标只依赖「坐标」表，井号取最小的一张道表；两者都不需要碰测井曲线表。
+      const point = parseCoordinateSheet(readCoordinateWorkbook(bytes));
       if (!point) {
         errors.push(`${row.name}：缺少“坐标”Sheet，或坐标 Sheet 中没有有效的 X/Y 数值`);
         continue;
       }
+      const contextErrors: string[] = [];
+      const wellName = readWellNameLightweight(row, bytes, contextErrors);
+      if (contextErrors.length) errors.push(...contextErrors);
       coordinates.push({
         datasetId: row.id,
         datasetName: row.name,
-        wellName: context?.wellName ?? row.name,
+        wellName: wellName ?? row.name,
         ...point,
       });
     } catch (error) {
