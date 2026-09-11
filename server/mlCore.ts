@@ -644,7 +644,13 @@ function workbookSheets(
   // 可选：调用方已读入的文件字节。传入时跳过磁盘读取（哈希与解析共用同一次 read，
   // 消除大文件的重复全量读）；不传时行为与原先完全一致。
   buf?: Buffer,
-): { workbook: XLSX.WorkBook; actualSheets: Map<RequiredSheetCategory, string>; wellName: string } | null {
+): {
+  workbook: XLSX.WorkBook;
+  actualSheets: Map<RequiredSheetCategory, string>;
+  /** 表名 → 已转换矩阵。同一份工作簿内每张表只转换一次，供调用方直接复用。 */
+  matrices: Map<string, unknown[][]>;
+  wellName: string;
+} | null {
   let bytes: Buffer | null = buf ?? null;
   if (!bytes) {
     const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
@@ -666,6 +672,18 @@ function workbookSheets(
     errors.push(`${row.name}：无法读取 XLSX（${String(error)}）`);
     return null;
   }
+  // sheet_to_json 对「测井曲线」（数万行）单次约 90–110ms。本函数原先对同一张表重复转换
+  // （表头校验一次、收集井号一次），调用方 inspectWorkbook 再转一次 —— 单井合计 11 次，
+  // 其中「测井曲线」被转 3 次。改为经 matrixOf 取用，单井降为 4 次（每表一次）。
+  const matrices = new Map<string, unknown[][]>();
+  const matrixOf = (name: string): unknown[][] => {
+    let matrix = matrices.get(name);
+    if (!matrix) {
+      matrix = sheetMatrix(workbook, name);
+      matrices.set(name, matrix);
+    }
+    return matrix;
+  };
   const classified = classifySheetNames(workbook.SheetNames);
   const actualSheets = new Map<RequiredSheetCategory, string>();
   for (const category of REQUIRED_SHEET_CATEGORIES) {
@@ -675,7 +693,7 @@ function workbookSheets(
       continue;
     }
     actualSheets.set(category, matches[0]);
-    const matrix = sheetMatrix(workbook, matches[0]);
+    const matrix = matrixOf(matches[0]);
     const headerSet = new Set(normalizeHeaders(matrix[0]));
     const missing = ML_REQUIRED_HEADERS[category].filter((header) => !headerSet.has(header));
     if (missing.length) errors.push(`${row.name}/${matches[0]}：缺少表头 ${missing.join('、')}`);
@@ -683,12 +701,12 @@ function workbookSheets(
   if (actualSheets.size !== REQUIRED_SHEET_CATEGORIES.length) return null;
   const allWells = new Set<string>();
   for (const sheetName of actualSheets.values()) {
-    for (const well of collectWellNumbersFromMatrix(sheetMatrix(workbook, sheetName))) allWells.add(well);
+    for (const well of collectWellNumbersFromMatrix(matrixOf(sheetName))) allWells.add(well);
   }
   if (allWells.size !== 1) {
     errors.push(`${row.name}：工作簿必须且只能包含一口井，检测到 ${[...allWells].join('、') || '0 口'}`);
   }
-  return { workbook, actualSheets, wellName: [...allWells][0] ?? row.name };
+  return { workbook, actualSheets, matrices, wellName: [...allWells][0] ?? row.name };
 }
 
 function inspectWorkbook(
@@ -700,10 +718,13 @@ function inspectWorkbook(
 ): WellPreflightSummary | null {
   const context = workbookSheets(row, errors, buf);
   if (!context) return null;
-  const { workbook, actualSheets, wellName } = context;
+  const { actualSheets, wellName, matrices } = context;
+  // 复用 workbookSheets 已转换好的矩阵（每表仅一次 sheet_to_json）。
+  // actualSheets 中的表必然已在 matrices 内，兜底分支仅为防御。
+  const matrixOf = (name: string): unknown[][] => matrices.get(name) ?? sheetMatrix(context.workbook, name);
 
   const formationSheet = actualSheets.get('formation') as string;
-  const formationIntervals = parseNamedIntervals(sheetMatrix(workbook, formationSheet), '组', '层号');
+  const formationIntervals = parseNamedIntervals(matrixOf(formationSheet), '组', '层号');
   const selectedIntervals = formationIntervals
     .filter((interval) => interval.name === config.formationGroup)
     .map(({ top, bottom }) => ({ top, bottom }));
@@ -712,10 +733,10 @@ function inspectWorkbook(
   }
 
   const textSheet = actualSheets.get('text') as string;
-  const faciesIntervals = parseNamedIntervals(sheetMatrix(workbook, textSheet), '微相', '文本');
+  const faciesIntervals = parseNamedIntervals(matrixOf(textSheet), '微相', '文本');
 
   const curveSheet = actualSheets.get('measuredCurves') as string;
-  const curveMatrix = sheetMatrix(workbook, curveSheet);
+  const curveMatrix = matrixOf(curveSheet);
   const curveHeaders = normalizeHeaders(curveMatrix[0]);
   const depthIndex = curveHeaders.indexOf('深度');
   const featureIndexes = config.numFeats.map((feature) => [feature, curveHeaders.indexOf(feature)] as const);
@@ -1039,7 +1060,8 @@ export function validatePredictionFormationScope(
 // 预检缓存（plan §12.1）：按 文件 SHA-256 + 配置摘要 + 预检/Schema 版本 持久化到磁盘 JSON。
 // 文件修改/标注保存（改 <id>.xlsx）/Schema 升级 → 文件哈希或版本变化 → 自动失效（不命中）。
 const PREFLIGHT_CACHE_DIR = path.join(ML_ROOT, 'preflight-cache');
-const PRECHECK_SCHEMA_VERSION = 4;
+// 5：缓存键由「整个 config」收窄为 preflightCacheKeyOf 的数据子集（旧键语义不同，直接换代）。
+const PRECHECK_SCHEMA_VERSION = 5;
 // 缓存条目没有引用关系，只能靠时间淘汰：默认保留 14 天，每 32 次写入顺带清扫一次过期文件，
 // 避免 preflight-cache / formation-cache 目录随组合数无限增长。
 const PREFLIGHT_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -1064,6 +1086,33 @@ const evictStaleCacheDir = (dir: string, ttlMs: number): void => {
 };
 const evictStalePreflightCache = (): void =>
   evictStaleCacheDir(PREFLIGHT_CACHE_DIR, PREFLIGHT_CACHE_TTL_MS);
+
+/**
+ * 预检缓存键所用的配置子集 —— 只含**预检真正读取**的字段。
+ *
+ * 预检结果由这些字段完全决定：
+ * - `formationGroup` / `numFeats` / `window` / `stride` → 逐井 `WellPreflightSummary`
+ * - `trainingMode` / `validationDatasetIds` → 微相覆盖校验与训练/验证集划分
+ * - `dataOnly` → 是否跳过上述覆盖校验
+ *
+ * 其余字段（`modelName`/`epochs`/`lr`/`weightDecay`/`batchSize`/`seed`/`device`/
+ * `useLithSegFeatures`/`useClassWeights`/`lossMode`/`lambdaMap`/`lambdaCons`/
+ * `reproducibilityMode`/`ampDtype`）只影响训练阶段，与预检无关。原先键整个 `config`，
+ * 导致改一个 `epochs` 也要把全部工作簿重解析一遍（19 口井实测约 16s）。
+ *
+ * ⚠️ 数组字段按原顺序入键（不排序）：`numFeats` 的顺序决定报错文案顺序，
+ * `validationDatasetIds` 的顺序决定结果里该字段的顺序，排序会改变输出。
+ */
+const preflightCacheKeyOf = (config: MlTrainConfig, dataOnly: boolean): string =>
+  JSON.stringify([
+    dataOnly,
+    config.formationGroup,
+    config.trainingMode,
+    config.validationDatasetIds,
+    config.numFeats,
+    config.window,
+    config.stride,
+  ]);
 
 export function preflightTraining(
   project: string,
@@ -1107,15 +1156,16 @@ export function preflightTraining(
       }
     })
     .sort();
-  // The cached result includes config and is later persisted verbatim into the job.
-  // Key every normalized field so no training setting can be replaced by a stale result.
-  const configSummary = JSON.stringify(config);
-  const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${dataOnly ? 'data-only' : 'full'}|${project}|${fileHashes.join(',')}|${configSummary}`;
+  // 键只取预检真正读取的配置子集（见 preflightCacheKeyOf）：改模型超参不再击穿缓存。
+  const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${project}|${fileHashes.join(',')}|${preflightCacheKeyOf(config, dataOnly)}`;
   const keyHash = createHash('sha256').update(keyMaterial).digest('hex');
   const cacheFile = path.join(PREFLIGHT_CACHE_DIR, `${keyHash}.json`);
   if (fs.existsSync(cacheFile)) {
     try {
-      return JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as MlPreflightResult;
+      const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as MlPreflightResult;
+      // 键不含超参，缓存里的 config 可能是旧值 → 必须换成本次的。
+      // 该结果会被原样持久化进训练任务（ml.ts 用 preflight.config），不能留下旧超参。
+      return { ...cached, config };
     } catch {
       /* 损坏的缓存条目 → 落到重新计算 */
     }

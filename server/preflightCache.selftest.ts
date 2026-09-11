@@ -2,6 +2,12 @@
  * 阶段八预检缓存自测（plan §12.1/§12.3）：相同输入第二次命中磁盘缓存（提速），
  * 结果与首次一致；源文件变更 → 哈希变 → 自动失效重算。
  *
+ * 另覆盖缓存键的边界（§PRECHECK_SCHEMA_VERSION 5）：
+ * - 数据相关字段（formationGroup / numFeats / window / stride / trainingMode /
+ *   validationDatasetIds）变更 → 必须新建缓存条目；
+ * - 运行期设置（device / reproducibilityMode / ampDtype 等）变更 → 复用缓存，
+ *   但返回结果里的 config 必须换成本次的（该结果会被持久化进训练任务）。
+ *
  * 运行：npm run test:preflight   （隔离 DATA_DIR，不接触 data01/）
  */
 import assert from 'node:assert/strict';
@@ -119,6 +125,9 @@ try {
   );
 
   // 源文件变更 → 哈希变 → 自动失效重算（缓存文件数应增加）
+  // 运行期设置（device / reproducibilityMode / ampDtype）不参与预检计算，因此**不**击穿缓存。
+  // 但结果里的 config 必须换成本次的 —— 该结果会被原样持久化进训练任务
+  // （ml.ts 的 createTrainingJob 用 preflight.config），留下旧超参就会把任务写错。
   const beforeRuntimeVariant = fs.readdirSync(cacheDir).length;
   const fastResult = preflightTraining('PROJ', ids, {
     ...config,
@@ -129,9 +138,18 @@ try {
   const afterRuntimeVariant = fs.readdirSync(cacheDir).length;
   assert.equal(fastResult.config.reproducibilityMode, 'fast', 'fast mode must not reuse a strict cache result');
   assert.equal(fastResult.config.ampDtype, 'bf16', 'AMP dtype must not be overwritten by a cached config');
+  assert.equal(
+    afterRuntimeVariant,
+    beforeRuntimeVariant,
+    '运行期设置不参与预检计算，不应新建缓存条目（缓存键只覆盖数据相关字段）',
+  );
+
+  // 反过来：数据相关字段（window）必须仍然产生独立缓存条目，否则会把旧结果当新结果用。
+  const beforeDataVariant = fs.readdirSync(cacheDir).length;
+  preflightTraining('PROJ', ids, { ...config, window: 32 });
   assert.ok(
-    afterRuntimeVariant > beforeRuntimeVariant,
-    'runtime mode or AMP changes must use a distinct preflight cache key',
+    fs.readdirSync(cacheDir).length > beforeDataVariant,
+    '数据相关字段（window）变更必须使用独立的缓存键',
   );
 
   fs.appendFileSync(path.join(process.env.DATA_DIR!, 'danjing', `${a.id}.xlsx`), Buffer.from('x'));
