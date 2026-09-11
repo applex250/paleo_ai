@@ -52,10 +52,22 @@ server {
         proxy_pass http://127.0.0.1:2999;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        client_max_body_size 200m;           # 与后端 express.raw limit 一致
+        client_max_body_size 50m;            # 与后端 MAX_UPLOAD_MB（默认 50）一致
+    }
+
+    # SEG-Y 体数据单独放宽（后端 SEGY_MAX_MB 默认 2048），走流式上传不经内存缓冲
+    location = /api/datasets/dizhen {
+        limit_req zone=api burst=5 nodelay;
+        client_max_body_size 2048m;
+        proxy_pass http://127.0.0.1:2999;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_request_buffering off;
     }
 }
 ```
+
+> 调整 `MAX_UPLOAD_MB` / `SEGY_MAX_MB` 时，Nginx 侧需同步修改，否则会先被 Nginx 拦下返回 413。
 
 ## 四、硬件建议
 

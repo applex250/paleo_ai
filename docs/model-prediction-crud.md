@@ -1,3 +1,6 @@
+> **状态：已实施完成（2026-09 复核）**
+> 实现见 `server/ml.ts` 的 `modelRouter` / `predictionRouter` 与 `server/mlCore.ts`。
+
 # 模型与推理结果全生命周期管理（CRUD）
 
 > 本文档对应 `docs/model-prediction-crud-plan.md` 的实施结果，描述新增端点、删除守卫顺序、前端交互，以及与既有保留策略（retention）清理的关系。

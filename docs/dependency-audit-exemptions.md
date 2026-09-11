@@ -1,3 +1,6 @@
+> **状态：有效（2026-09 复核）**
+> 本文描述的豁免理由与缓解措施仍然适用；如依赖版本或缓解手段变更，请同步更新。
+
 # 依赖审计豁免说明（plan §8.2）
 
 > 配套 CI 中的 `npm audit --omit=dev --registry=https://registry.npmjs.org`。

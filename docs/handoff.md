@@ -2,6 +2,8 @@
 
 > 接手者（Codex 等）请先读本文，再读 `docs/welllog-cursor-readout.md`（光标读出框的可见曲线集合与性能）。
 > 本期工作已提交并推送：`fcc611e feat(welllog): 单井井剖面可视化（预览）` + `3cea2e3 feat(auth): 预置 user1~user5`。
+>
+> **2026-09 复核**：第 6 节第 1 项「编辑抽屉」**已完成**——`welllog/components/WellLogEditor.tsx` 已接入 `pages/Annotation.tsx`，具备编辑锁 / 心跳 / 自动保存 / 区间增删改与 `finish` 回写。其余待完善项仍有效。本文其余部分已同步校正。
 
 ---
 
@@ -15,10 +17,10 @@
 
 | 项 | 值 / 说明 |
 |---|---|
-| 前端 | React 18（package.json）/ 实际 importmap CDN 为 React 19；TypeScript（strict）；Vite 5；Tailwind 3 |
-| 后端 | Express :3000；`node:sqlite`（`DatabaseSync`）；写串行队列 `server/queue.ts` 的 `enqueue` |
+| 前端 | React 18 + TypeScript（strict）；Vite 5；Tailwind 3（**本地 PostCSS 构建链**，非 CDN） |
+| 后端 | Express **:2999**；`node:sqlite`（`DatabaseSync`）；写串行队列 `server/queue.ts` 的 `enqueue` |
 | 依赖 | **零新前端依赖**——用项目已有的 `xlsx`(SheetJS)、`lucide-react`；**不引入 ECharts/D3**，渲染用纯 React + SVG |
-| importmap | `index.html` 的 importmap 锁了 react19/react-router7/recharts3（与 package.json 的 18/6/2 不一致，已知问题）；`xlsx` 不在 importmap，靠 Vite 从 node_modules 打包 |
+| importmap | 已移除。`index.html` 不再有 importmap，React/Recharts 等一律走 `node_modules` + Vite 打包（旧版 CDN 与 package.json 版本冲突的问题已不存在） |
 | **安全** | `data01/` **已 gitignore**（内含 `metadata.db` 密码哈希 + 大 xlsx + sessions），**绝勿提交**；预置密码 `changeme123`/`12345` 仅占位 |
 
 ## 3. 功能点（预览抽屉现状）
@@ -50,14 +52,21 @@ welllog/
 ├── transform.ts             # SheetJS 矩阵→WellLogData（预览/编辑共用）；测井白名单+离散数值列；
 │                            #   非曲线仅岩性/组/段/微相/亚相/相；hasTrackData/resolveTrackItems
 ├── transform.selftest.ts    # transform 收敛自测（npx tsx welllog/transform.selftest.ts）
+├── intervalEdits.ts         # 区间编辑纯逻辑：岩性/微相区间的增删改校验与规范化
+├── intervalEdits.selftest.ts
+├── microPhaseRecommendations.ts  # 亚相→微相推荐
+├── faciesColors.selftest.ts
 ├── useWellLogData.ts        # hook：apiFetch→XLSX.read→transform；按 fileId 模块级缓存
 ├── patterns.ts              # import.meta.glob('?raw') 取 18 个 SVG→dataURL（<image> 注入，规避命名空间）
 ├── patterns/*.svg           # 18 个岩性纹样（复制自 geo-viz-engine）
 └── components/
-    ├── WellLogViewer.tsx        # 对外容器 + 工具栏；持有 range/selected/curveRanges/secondaries/menu/cursor
+    ├── WellLogViewer.tsx        # 只读预览容器 + 工具栏；持有 range/selected/curveRanges/secondaries/menu/cursor
+    ├── WellLogEditor.tsx        # ★ 可编辑版：锁/心跳/自动保存/区间增删改/finish（接入 Annotation 的 editing 分支）
     ├── WellLogCanvas.tsx        # 布局(固定深度列+横向滚动)+交互(滚轮/拖拽/十字光标/onCursor)
     ├── CurveSelectionPanel.tsx  # 右侧面板：勾选 + 范围行内编辑
     ├── TrackHeaderDropdown.tsx  # 列头 ➕ 的副曲线下拉（HTML 浮层）
+    ├── IntervalEditDialog.tsx       # 单区间编辑弹窗
+    ├── IntervalBlockEditDialog.tsx  # 区间块编辑弹窗
     ├── CursorReadout.tsx        # 光标数值读出框
     └── tracks/
         ├── types.ts             # TrackProps（含 curveRange?/onOpenCurveMenu?）
@@ -96,7 +105,12 @@ GeoViz 是 **Python/PySide6 桌面应用**，其 web 渲染器（ECharts）**源
 
 按优先级：
 
-1. **编辑抽屉仍是占位**：`pages/Annotation.tsx` 的 `editing` 分支主体是 `TODO: xlsx 解析表格组件`（预览已接 `WellLogViewer`，编辑未接）。→ 可把 `WellLogViewer` 复用成**可编辑版**（双向改曲线值 + 经编辑锁 `lock/save/finish/exit` 回写 `<id>.xlsx`）。这是最大的一块未完成。
+1. ✅ **编辑抽屉已完成**（原最大缺口）：`welllog/components/WellLogEditor.tsx`（约 935 行）已接入 `pages/Annotation.tsx` 的 `editing` 分支。能力：
+   - 经 `useAnnotationLock` 持有编辑锁 + `useActivityTracker` 活动检测 + 心跳续期；只读降级（`lock.readOnly`）时禁止写操作；
+   - 岩性 / 沉积微相区间的增、删、改（`IntervalEditDialog` / `IntervalBlockEditDialog` + `welllog/intervalEdits.ts`）；
+   - **自动保存 + 手动保存**：`save()` 只 POST create/delete 的 JSON 增量（绝不上传 xlsx/base64），由服务端持锁队列内的 worker 幂等写回 `<id>.xlsx`；
+   - `finish` 提交推进状态机到「已完成」，`exit` 释放锁。
+   → 后续可做：曲线值级双向编辑（当前区间为主）、track 拖拽排序。
 2. **跨类型曲线叠加的量纲冲突**：同道共享主曲线量程时，把 RT(对数,0.1–2000) 叠进 GR(0–150) 道会让 RT 贴边/出界。→ 可加「每曲线独立量程」或「按曲线自身量程分道」选项。
 3. **display_range 用原始 min/max**（与 GeoViz 一致）；未知曲线走数据 min/max。→ 可加「分位稳健量程（5–95%）」开关。
 4. **列头 chip 是 SVG 行式**（非 flex-wrap）：副曲线多时截断 `+N`，下拉里看全量。→ 想要更丰富布局可换 `foreignObject`（注意命名空间/裁剪）。
@@ -110,14 +124,14 @@ GeoViz 是 **Python/PySide6 桌面应用**，其 web 渲染器（ECharts）**源
 
 ```bash
 npm install              # 首次
-npm run dev:all          # web :5173 + api :3000（concurrently）
+npm run dev:all          # web :5173 + api :2999（concurrently）
 npm run build            # tsc + vite build（验证编译）
 npm run typecheck:server # 后端 tsc
 ```
 
 - 登录：`admin / changeme123` 或 `user1~user5 / 12345`。
 - 路径：数据标注 → 单井数据 → 某行「预览」。
-- **端口占用**（常见坑）：`netstat -ano | grep -E ':3000|:5173' | grep LISTENING` → `taskkill //PID <pid> //F`。
+- **端口占用**（常见坑）：`netstat -ano | grep -E ':2999|:5173' | grep LISTENING` → `taskkill //PID <pid> //F`。
 - 数据在 `data01/danjing/*.xlsx`（样本井 HZ19-1-1A，4 份相同副本）。
 
 ## 8. 单井 Excel 数据格式（新导入约定）

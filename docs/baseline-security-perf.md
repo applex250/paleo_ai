@@ -1,3 +1,6 @@
+> **状态：历史基线快照（2026-09 复核）**
+> 记录的是执行优化**之前**的性能与安全现状，用于前后对照，**不代表当前状态**。当前内置边界见 `deployment-hardening.md`。
+
 # 安全与性能优化 —— 起始基线（§3）
 
 > 记录时间：执行 `security-performance-optimization-plan.md` 之前的现状。

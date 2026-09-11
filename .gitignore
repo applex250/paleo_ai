@@ -32,6 +32,10 @@ ml/runs_smoke/
 ml/data/
 
 
+# AI 助手工作目录（会话记忆等本地产物），勿提交
+.workbuddy-ai/
+.workbuddy/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
