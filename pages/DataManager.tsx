@@ -63,7 +63,9 @@ const DataManager: React.FC = () => {
       const data = await res.json();
       setFiles(Array.isArray(data.files) ? data.files : []);
     } catch {
+      // 静默置空会让用户误以为「没有数据」；明确提示是加载失败。
       setFiles([]);
+      flash({ type: 'error', text: '数据列表加载失败，请点击「刷新」重试。' });
     } finally {
       setLoading(false);
     }
@@ -139,7 +141,7 @@ const DataManager: React.FC = () => {
     }
     let ok = 0;
     const failures: string[] = [];
-    for (const file of Array.from(list)) {
+    const uploadOne = async (file: File): Promise<void> => {
       try {
         const qs = new URLSearchParams({ filename: file.name, project });
         const res = await apiFetch(`/api/datasets/${key}?${qs.toString()}`, {
@@ -162,7 +164,21 @@ const DataManager: React.FC = () => {
         const reason = err instanceof Error && err.message ? err.message : '网络或请求异常';
         failures.push(`「${file.name}」：${reason}`);
       }
-    }
+    };
+    // 并发上传池：后端并发上传上限为 4（MAX_CONCURRENT_UPLOADS），前端用 3 并发
+    // 留余量。旧实现逐个 await，20 个文件的导入耗时≈各文件之和；并发后≈最长 3 路。
+    const files = Array.from(list);
+    let next = 0;
+    const runners = Array.from(
+      { length: Math.min(3, files.length) },
+      async () => {
+        while (next < files.length) {
+          const file = files[next++];
+          await uploadOne(file);
+        }
+      },
+    );
+    await Promise.all(runners);
     e.target.value = '';
     setPendingProject(null);
     await fetchFiles();

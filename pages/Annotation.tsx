@@ -89,7 +89,9 @@ const Annotation: React.FC = () => {
       const data = await res.json();
       setFiles(Array.isArray(data.files) ? data.files : []);
     } catch {
+      // 静默置空会被误读为「暂无可标注数据」；明确提示加载失败。
       setFiles([]);
+      flash({ type: 'error', text: '标注列表加载失败，请点击「刷新」重试。' });
     } finally {
       setLoading(false);
     }

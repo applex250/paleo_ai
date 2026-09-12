@@ -480,6 +480,49 @@ const WellLogCanvas: React.FC<Props> = ({
 
   // 十字光标 + 深度读数；区间模式下叠加框选带（中间与右侧同一交互层）
   // 列宽拖拽中跳过，避免与热区冲突
+  // pointermove 事件频率可达 120Hz+：同步 setState（十字线 + 父级 CursorReadout）
+  // 会让整棵 SVG 树每秒重渲染百余次。把 cursorY/selectBand/onCursor 的更新合并进
+  // 单个 rAF——每帧至多一次重渲染；框选端点仍同步写 ref，pointerup 读到最新值。
+  const cursorRafRef = useRef<number | null>(null);
+  const pendingCursorRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
+  const applyCursorFrame = useCallback((): void => {
+    cursorRafRef.current = null;
+    const last = pendingCursorRef.current;
+    if (!last) return;
+    const svg = pickSvg();
+    if (!svg) return;
+    const localY = clientToSvgY(svg, last.clientY);
+    if (localY == null) {
+      setCursorY(null);
+      onCursorLeave?.();
+      return;
+    }
+    const clampedY = Math.max(contentY, Math.min(contentY + contentH, localY));
+    const inContent = localY >= contentY && localY <= contentY + contentH;
+    setCursorY(inContent || selectRef.current ? clampedY : null);
+    if (inContent || selectRef.current) {
+      const depth = yToDepth(clampedY, rangeRef.current[0], rangeRef.current[1], contentY, contentH);
+      onCursor?.(depth, last.clientX, last.clientY);
+    } else {
+      onCursorLeave?.();
+    }
+    const sel = selectRef.current;
+    if (sel) setSelectBand({ y0: sel.startY, y1: sel.endY });
+  }, [contentY, contentH, onCursor, onCursorLeave]);
+
+  const scheduleCursorFrame = useCallback((): void => {
+    if (cursorRafRef.current != null) return;
+    cursorRafRef.current = requestAnimationFrame(applyCursorFrame);
+  }, [applyCursorFrame]);
+
+  useEffect(
+    () => () => {
+      if (cursorRafRef.current != null) cancelAnimationFrame(cursorRafRef.current);
+    },
+    [],
+  );
+
   const onPointerDown = (e: React.PointerEvent): void => {
     if (resizing || resizeSessionRef.current) return;
     if (!intervalSelectMode || e.button !== 0) return;
@@ -495,28 +538,17 @@ const WellLogCanvas: React.FC<Props> = ({
 
   const onPointerMove = (e: React.PointerEvent): void => {
     if (resizing || resizeSessionRef.current) return;
-    const svg = pickSvg();
-    if (!svg) return;
-    const localY = clientToSvgY(svg, e.clientY);
-    if (localY == null) {
-      setCursorY(null);
-      onCursorLeave?.();
-      return;
-    }
-    const clampedY = Math.max(contentY, Math.min(contentY + contentH, localY));
-    const inContent = localY >= contentY && localY <= contentY + contentH;
-    setCursorY(inContent || selectRef.current ? clampedY : null);
-    if (inContent || selectRef.current) {
-      const depth = yToDepth(clampedY, range[0], range[1], contentY, contentH);
-      onCursor?.(depth, e.clientX, e.clientY);
-    } else {
-      onCursorLeave?.();
-    }
+    // 框选端点同步写 ref（pointerup 立即可读最新值）；视觉状态更新合并进 rAF。
     const sel = selectRef.current;
     if (sel) {
-      sel.endY = clampedY;
-      setSelectBand({ y0: sel.startY, y1: clampedY });
+      const svg = pickSvg();
+      if (svg) {
+        const localY = clientToSvgY(svg, e.clientY);
+        if (localY != null) sel.endY = Math.max(contentY, Math.min(contentY + contentH, localY));
+      }
     }
+    pendingCursorRef.current = { clientX: e.clientX, clientY: e.clientY };
+    scheduleCursorFrame();
   };
 
   const finishSelect = (): void => {
@@ -718,6 +750,7 @@ const WellLogCanvas: React.FC<Props> = ({
         onPointerCancel={onPointerCancel}
         onPointerLeave={() => {
           if (!selectRef.current && !resizeSessionRef.current) {
+            pendingCursorRef.current = null; // 丢弃已排队帧，避免离开后十字线闪回
             setCursorY(null);
             onCursorLeave?.();
           }
@@ -773,4 +806,7 @@ const WellLogCanvas: React.FC<Props> = ({
   );
 };
 
-export default WellLogCanvas;
+// React.memo：编辑器因十字光标读数（CursorReadout）/工具栏状态等重渲染时，
+// Canvas 的 props（data/tracks/range/回调均为稳定引用）不变则跳过整棵 SVG 树的协调。
+// 各轨道组件已自带 React.memo，本层 memo 阻断的是父级状态变化引起的无谓重渲染。
+export default React.memo(WellLogCanvas);

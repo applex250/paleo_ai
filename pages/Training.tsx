@@ -286,17 +286,21 @@ const Training: React.FC = () => {
     } : current);
     if (!project || selectedIds.length < 2) return () => { canceled = true; };
     setGroupsLoading(true);
-    fetchFormationGroups({ project, datasetIds: selectedIds })
-      .then((groups) => {
-        if (!canceled) setFormationGroups(groups);
-      })
-      .catch((e) => {
-        if (!canceled) setError(e instanceof Error ? e.message : '地层组加载失败');
-      })
-      .finally(() => {
-        if (!canceled) setGroupsLoading(false);
-      });
-    return () => { canceled = true; };
+    // 250ms 防抖：连续勾选/取消多口井时合并为一次 formation-groups 请求
+    //（服务端有内容缓存，但请求本身与下拉刷新仍可省）。
+    const debounce = window.setTimeout(() => {
+      fetchFormationGroups({ project, datasetIds: selectedIds })
+        .then((groups) => {
+          if (!canceled) setFormationGroups(groups);
+        })
+        .catch((e) => {
+          if (!canceled) setError(e instanceof Error ? e.message : '地层组加载失败');
+        })
+        .finally(() => {
+          if (!canceled) setGroupsLoading(false);
+        });
+    }, 250);
+    return () => { canceled = true; window.clearTimeout(debounce); };
   }, [project, selectedIds]);
 
   const patchConfig = <K extends keyof MlConfig>(key: K, value: MlConfig[K]) => {
