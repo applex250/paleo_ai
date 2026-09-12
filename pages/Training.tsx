@@ -36,6 +36,7 @@ import {
   type EligibleDataset,
   type FormationGroupOption,
   type MlConfig,
+  type PreflightMode,
   type TrainingCoordinate,
   type TrainingEvent,
   type PreflightResult,
@@ -103,6 +104,15 @@ const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, 
 );
 
 const inputClass = oilInputClass;
+
+// 预检瀑布阶段的展示名（与服务端 PREFLIGHT_STAGE_LABEL 对应）。
+const PREFLIGHT_STAGE_LABEL: Record<string, string> = {
+  config: '配置与状态',
+  files: '文件读取',
+  structure: '轻量结构',
+  curves: '曲线逐行校验',
+  done: '完成',
+};
 
 const WELL_MAP_WIDTH = 960;
 const WELL_MAP_HEIGHT = 560;
@@ -191,6 +201,16 @@ const Training: React.FC = () => {
   const [name, setName] = useState('');
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
   const [dataPreflightPassed, setDataPreflightPassed] = useState(false);
+  // 预检模式：strict = 全量（默认）；fast = 跳过曲线逐行校验（由训练 Worker 兜底）。
+  // 记住上次选择，切换后需重新预验（结果按模式不同）。
+  const [preflightMode, setPreflightMode] = useState<PreflightMode>(() =>
+    window.localStorage.getItem('training-preflight-mode') === 'fast' ? 'fast' : 'strict');
+  const switchPreflightMode = (mode: PreflightMode) => {
+    setPreflightMode(mode);
+    window.localStorage.setItem('training-preflight-mode', mode);
+    setPreflight(null);
+    setDataPreflightPassed(false);
+  };
   const [coordinates, setCoordinates] = useState<TrainingCoordinate[]>([]);
   const [coordinatesLoading, setCoordinatesLoading] = useState(false);
   const [modeLoading, setModeLoading] = useState<MlConfig['trainingMode'] | null>(null);
@@ -323,6 +343,7 @@ const Training: React.FC = () => {
         datasetIds: selectedIds,
         config: currentConfig,
         dataOnly: true,
+        preflightMode,
       });
       // 用户在预验请求期间切换了项目或勾选井时，不能把旧结果写回新选择。
       if (requestVersion !== selectionVersion.current) return null;
@@ -412,7 +433,7 @@ const Training: React.FC = () => {
     setBusy(true);
     setError('');
     try {
-      const result = await preflightTraining({ project, datasetIds: selectedIds, config, dataOnly: false });
+        const result = await preflightTraining({ project, datasetIds: selectedIds, config, dataOnly: false, preflightMode });
       setPreflight(result);
       return result;
     } catch (e) {
@@ -431,7 +452,7 @@ const Training: React.FC = () => {
     if (!checked?.ok) return;
     setBusy(true);
     try {
-      const created = await createTrainingJob({ name, project, datasetIds: selectedIds, config });
+      const created = await createTrainingJob({ name, project, datasetIds: selectedIds, config, preflightMode });
       setName('');
       setPreflight(null);
       setDataPreflightPassed(false);
@@ -797,7 +818,18 @@ const Training: React.FC = () => {
                   })}
                 </div>
               </Field>
-              <div className="flex justify-end gap-3 pt-2">
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <label className="mr-auto flex items-center gap-2 text-xs text-slate-500" title="严格：提交前完成全部校验（含曲线逐行检查）。快速：只做轻量结构检查，曲线级问题在任务启动后由训练端校验并报错，提交更快。">
+                  预检模式
+                  <select
+                    className="text-xs border border-oil-border px-2 py-1 bg-white"
+                    value={preflightMode}
+                    onChange={(e) => switchPreflightMode(e.target.value as PreflightMode)}
+                  >
+                    <option value="strict">严格（提交前全量校验）</option>
+                    <option value="fast">快速（曲线校验交给训练端）</option>
+                  </select>
+                </label>
                 <SecondaryButton onClick={() => { void runPreflight(); }} disabled={busy || selectedIds.length < 2 || !config.formationGroup} icon={FlaskConical}>数据预验</SecondaryButton>
                 <PrimaryButton onClick={submitJob} disabled={busy || selectedIds.length < 2 || !config.formationGroup || !dataPreflightPassed} icon={Play}>
                   {busy ? '处理中…' : !dataPreflightPassed ? '请先数据预验' : '创建训练任务'}
@@ -812,17 +844,33 @@ const Training: React.FC = () => {
             <div className="flex items-center gap-2 font-medium text-sm">
               {preflight.ok ? <CheckCircle2 size={17} className="text-emerald-700" /> : <AlertTriangle size={17} className="text-red-700" />}
               {preflight.ok ? `预检通过：${preflight.wells.length} 口井，${preflight.labelNames?.length ?? 0} 类微相` : '预检未通过'}
+              <span className="text-xs font-normal text-slate-400">
+                {preflight.mode === 'fast' ? '快速模式' : '严格模式'}
+              </span>
             </div>
             {preflight.ok && <p className="text-xs mt-1.5 text-slate-600">目标组：{preflight.config?.formationGroup} · 训练方式：{config?.trainingMode === 'manual_split' ? '手动训练集 / 验证集' : '默认交叉验证'}</p>}
             {preflight.ok && config?.trainingMode === 'manual_split' && <p className="text-xs mt-1 text-slate-600">训练集 {selectedIds.length - config.validationDatasetIds.length} 口 · 验证集 {config.validationDatasetIds.length} 口</p>}
+            {preflight.ok && preflight.mode === 'fast' && (
+              <p className="text-xs mt-1 text-amber-700">
+                快速模式：已通过轻量校验；曲线逐行检查将在任务启动后由训练端执行，如有问题任务会在预处理完成后立即失败并给出原因。
+              </p>
+            )}
             {preflight.ok && preflight.wells.map((well) => (
               <p key={well.datasetId} className="text-xs mt-1 text-slate-600">
-                • {well.wellName}：{well.depthMin.toFixed(3)}–{well.depthMax.toFixed(3)} m，{well.selectedRows} 点，{well.windowCount} 个窗口
+                • {well.wellName}：
+                {well.depthMin != null && well.depthMax != null && well.selectedRows != null && well.windowCount != null
+                  ? `${well.depthMin.toFixed(3)}–${well.depthMax.toFixed(3)} m，${well.selectedRows} 点，${well.windowCount} 个窗口`
+                  : '深度 / 窗口统计未计算（快速模式不扫描曲线表）'}
               </p>
             ))}
             {[...preflight.errors, ...preflight.warnings].map((message) => (
               <p key={message} className="text-xs mt-1.5 text-slate-600">• {message}</p>
             ))}
+            {!preflight.ok && preflight.stage && preflight.stage !== 'done' && (
+              <p className="text-xs mt-2 text-slate-400">
+                拦截于「{PREFLIGHT_STAGE_LABEL[preflight.stage] ?? preflight.stage}」阶段：修复以上问题并重新预检后，将自动继续后续阶段的检查。
+              </p>
+            )}
           </div>
         )}
       </SurfaceCard>

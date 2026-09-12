@@ -23,8 +23,10 @@ process.env.DATA_DIR = path.join(tempRoot, 'data01');
 const { db, importDanjing, closeDb } = await import('./db');
 const { normalizeMlConfig, preflightTraining, sha256File } = await import('./mlCore');
 
-function workbookBytes(well: string): Buffer {
-  const curves: unknown[][] = [['井号', '深度', 'TVD', 'TVDSS', 'GR']];
+function workbookBytes(well: string, options: { missingGr?: boolean } = {}): Buffer {
+  const curves: unknown[][] = [
+    options.missingGr ? ['井号', '深度', 'TVD', 'TVDSS'] : ['井号', '深度', 'TVD', 'TVDSS', 'GR'],
+  ];
   for (let i = 0; i < 64; i++) {
     const d = 2000 + i * 0.125;
     curves.push([well, d, d, d - 100, 60 + i]);
@@ -151,6 +153,42 @@ try {
     fs.readdirSync(cacheDir).length > beforeDataVariant,
     '数据相关字段（window）变更必须使用独立的缓存键',
   );
+
+  // ---- 分级预检的缓存条目按模式隔离/复用 ----
+  // 1) strict 在 curves 阶段失败 → 条目不得服务 fast 请求（fast 本不查曲线）；
+  const badCurve = importDanjing(workbookBytes('PA3', { missingGr: true }), 'PA3', 'PROJ');
+  db.prepare('UPDATE danjing_dataset SET status=3 WHERE id=?').run(badCurve.id);
+  const badIds = [a.id, badCurve.id];
+  const strictCurveFail = preflightTraining('PROJ', badIds, config);
+  assert.equal(strictCurveFail.ok, false);
+  assert.equal(strictCurveFail.stage, 'curves', '缺 GR 列应拦截于曲线逐行校验');
+  const fastOnSameKey = preflightTraining('PROJ', badIds, config, { mode: 'fast' });
+  assert.equal(fastOnSameKey.ok, true, 'fast 不得复用 curves 失败的严格条目，应重算并放行曲线问题');
+  assert.equal(fastOnSameKey.mode, 'fast');
+  // 2) fast-ok 条目（同键覆盖后）不得服务 strict 请求 → strict 重算再次在 curves 失败。
+  const strictAfterFast = preflightTraining('PROJ', badIds, config);
+  assert.equal(strictAfterFast.ok, false, 'strict 不得复用 fast 条目（缺曲线级结果）');
+  assert.equal(strictAfterFast.stage, 'curves');
+  // 3) strict 失败于 structure 阶段的条目对 fast 是合法结果（S0–S2 两模式检查集合相同）：
+  //    返回同样的 structure 错误，而非曲线级差异。缺「文本道」过不了导入校验，
+  //    与 mlCore.selftest 相同：先正常导入，再直接改写存储文件删掉该表。
+  const noText = importDanjing(workbookBytes('PA4'), 'PA4', 'PROJ');
+  db.prepare('UPDATE danjing_dataset SET status=3 WHERE id=?').run(noText.id);
+  const noTextWorkbook = XLSX.read(workbookBytes('PA4'), { type: 'buffer' });
+  const textSheetName = noTextWorkbook.SheetNames.find((name) => name.startsWith('文本道')) as string;
+  noTextWorkbook.SheetNames = noTextWorkbook.SheetNames.filter((name) => name !== textSheetName);
+  delete noTextWorkbook.Sheets[textSheetName];
+  fs.writeFileSync(
+    path.join(process.env.DATA_DIR!, 'danjing', `${noText.id}.xlsx`),
+    Buffer.from(XLSX.write(noTextWorkbook, { type: 'buffer', bookType: 'xlsx' })),
+  );
+  const structureIds = [a.id, noText.id];
+  const strictStructureFail = preflightTraining('PROJ', structureIds, config);
+  assert.equal(strictStructureFail.stage, 'structure', '缺文本道应拦截于轻量结构');
+  const fastStructureSame = preflightTraining('PROJ', structureIds, config, { mode: 'fast' });
+  assert.equal(fastStructureSame.ok, false);
+  assert.equal(fastStructureSame.stage, 'structure');
+  assert.deepEqual(fastStructureSame.errors, strictStructureFail.errors, 'structure 级错误对两模式完全一致');
 
   fs.appendFileSync(path.join(process.env.DATA_DIR!, 'danjing', `${a.id}.xlsx`), Buffer.from('x'));
   const before = fs.readdirSync(cacheDir).length;

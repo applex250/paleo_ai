@@ -153,6 +153,8 @@ interface CreateTrainingInput {
   project: string;
   config: MlTrainConfig;
   labelMap: Record<string, number>;
+  /** 提交时使用的预检模式（strict/fast），随任务持久化，重试沿用。 */
+  preflightMode: 'strict' | 'fast';
   createdBy: number;
   datasets: Array<
     MlDatasetRow & { wellName: string; snapshotFile: string; fileHash: string }
@@ -167,15 +169,16 @@ function persistTrainingJob(input: CreateTrainingInput, workspace: string, id: s
   try {
     db.prepare(
       `INSERT INTO training_jobs
-       (id, name, project, config_json, label_map_json, status, stage, progress, latest_message,
+       (id, name, project, config_json, label_map_json, preflight_mode, status, stage, progress, latest_message,
         created_by, created_at, updated_at, workspace, retry_of, attempt)
-       VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0, '等待 GPU Worker', ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, '等待 GPU Worker', ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.name,
       input.project,
       JSON.stringify(input.config),
       JSON.stringify(input.labelMap),
+      input.preflightMode,
       input.createdBy,
       createdAt,
       createdAt,
@@ -216,8 +219,9 @@ function createTrainingJob(
   datasetIds: number[],
   rawConfig: unknown,
   createdBy: number,
+  preflightMode: 'strict' | 'fast' = 'strict',
 ): { id: string; preflight: MlPreflightResult } {
-  const preflight = preflightTraining(project, datasetIds, rawConfig);
+  const preflight = preflightTraining(project, datasetIds, rawConfig, { mode: preflightMode });
   if (!preflight.ok) return { id: '', preflight };
   const rows = selectDatasetRows(datasetIds, { project, completedOnly: true });
   const id = randomUUID();
@@ -234,6 +238,7 @@ function createTrainingJob(
       project,
       config: preflight.config,
       labelMap: Object.fromEntries(preflight.labelNames.map((label, index) => [label, index])),
+      preflightMode,
       createdBy,
       datasets: datasets.map((dataset) => ({
         ...dataset,
@@ -268,6 +273,7 @@ function trainingJobRow(id: string): Record<string, unknown> | null {
               finished_at AS finishedAt, cancel_requested AS cancelRequested,
               attempt, retry_of AS retryOf, error, workspace,
               label_map_json AS labelMapJson,
+              preflight_mode AS preflightMode,
               model_version_id AS modelVersionId
        FROM training_jobs WHERE id = ?`,
     )
@@ -473,6 +479,7 @@ export const trainingRouter = (): Router => {
         : [];
       const result = preflightTraining(project, datasetIds, req.body?.config, {
         dataOnly: req.body?.dataOnly === true,
+        mode: req.body?.preflightMode === 'fast' ? 'fast' : 'strict',
       });
       return res.status(result.ok ? 200 : 400).json(result);
     } catch (error) {
@@ -502,6 +509,7 @@ export const trainingRouter = (): Router => {
         datasetIds,
         req.body?.config,
         req.user?.id as number,
+        req.body?.preflightMode === 'fast' ? 'fast' : 'strict',
       );
       if (!created.preflight.ok) return res.status(400).json(created.preflight);
       // 只有任务真正创建成功才覆盖该账号的上一次设置；预检不会改变持久化记录。
@@ -522,6 +530,7 @@ export const trainingRouter = (): Router => {
                 j.progress, j.latest_message AS latestMessage, j.created_at AS createdAt,
                 j.started_at AS startedAt, j.finished_at AS finishedAt, j.attempt,
                 j.retry_of AS retryOf, j.error, j.model_version_id AS modelVersionId,
+                j.preflight_mode AS preflightMode,
                 COUNT(d.dataset_id) AS datasetCount
          FROM training_jobs j
          LEFT JOIN training_job_datasets d ON d.job_id = j.id
@@ -687,6 +696,9 @@ export const trainingRouter = (): Router => {
         project: String(original.project),
         config: originalConfig,
         labelMap: parseJson(String(original.labelMapJson ?? '{}'), {}),
+        // 重试沿用原任务的预检模式：原任务以 fast 提交（曲线校验由 Worker 兜底），
+        // 重试不应突然升级为 strict 把用户挡在提交外。
+        preflightMode: original.preflightMode === 'fast' ? 'fast' : 'strict',
         createdBy: Number(original.createdBy),
         datasets,
         retryOf: req.params.id,

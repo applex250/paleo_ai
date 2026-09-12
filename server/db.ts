@@ -177,6 +177,7 @@ db.exec(`
     project           TEXT NOT NULL,
     config_json       TEXT NOT NULL,
     label_map_json    TEXT NOT NULL DEFAULT '{}',
+    preflight_mode    TEXT NOT NULL DEFAULT 'strict',
     status            TEXT NOT NULL,
     stage             TEXT NOT NULL,
     progress          REAL NOT NULL DEFAULT 0,
@@ -341,6 +342,10 @@ const migrateMlTrainingColumns = (): void => {
   const cols = db.prepare('PRAGMA table_info(training_jobs)').all() as Array<{ name: string }>;
   if (!cols.some((column) => column.name === 'label_map_json')) {
     db.exec(`ALTER TABLE training_jobs ADD COLUMN label_map_json TEXT NOT NULL DEFAULT '{}'`);
+  }
+  // 分级预检（strict/fast）：任务创建时记录预检模式，重试沿用。旧行默认 strict。
+  if (!cols.some((column) => column.name === 'preflight_mode')) {
+    db.exec(`ALTER TABLE training_jobs ADD COLUMN preflight_mode TEXT NOT NULL DEFAULT 'strict'`);
   }
 };
 

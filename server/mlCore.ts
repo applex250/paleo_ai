@@ -369,14 +369,15 @@ export interface WellPreflightSummary {
   datasetId: number;
   datasetName: string;
   wellName: string;
-  rows: number;
-  depthMin: number;
-  depthMax: number;
-  depthStepMedian: number;
+  /** 以下曲线统计依赖「测井曲线」整表扫描；快速模式（fast）不解析曲线表 → 为 null，由 Worker 端校验兜底。 */
+  rows: number | null;
+  depthMin: number | null;
+  depthMax: number | null;
+  depthStepMedian: number | null;
   formationGroup: string;
   intervals: Array<{ top: number; bottom: number }>;
-  selectedRows: number;
-  windowCount: number;
+  selectedRows: number | null;
+  windowCount: number | null;
   labels: string[];
 }
 
@@ -400,8 +401,29 @@ export interface FormationGroupsResult {
   errors: string[];
 }
 
+/**
+ * 预检模式：strict = S0–S3 全量（现状语义）；fast = 只跑 S0–S2，曲线级问题
+ * 由 Worker 端 Python 校验（预处理后毫秒级、本来就要跑）兜底，不在提交时拦截。
+ */
+export type PreflightMode = 'strict' | 'fast';
+
+/** 预检瀑布阶段：失败时记录被拦截的级别（ok=true 时为 'done'）。 */
+export type PreflightStage = 'config' | 'files' | 'structure' | 'curves' | 'done';
+
+export const PREFLIGHT_STAGE_LABEL: Record<PreflightStage, string> = {
+  config: '配置与状态',
+  files: '文件读取',
+  structure: '轻量结构',
+  curves: '曲线逐行校验',
+  done: '完成',
+};
+
 export interface MlPreflightResult {
   ok: boolean;
+  /** 本次请求使用的模式（缓存命中时为请求模式，条目按模式隔离/复用）。 */
+  mode: PreflightMode;
+  /** ok=false → 被拦截的阶段；ok=true → 'done'。 */
+  stage: PreflightStage;
   config: MlTrainConfig;
   errors: string[];
   warnings: string[];
@@ -713,21 +735,88 @@ function workbookSheets(
   return { workbook, actualSheets, matrices, wellName: [...allWells][0] ?? row.name };
 }
 
-function inspectWorkbook(
+/**
+ * S2 轻量结构检查的中间产物：只解析地层/文本/岩性等小表（每张几行～几十行），
+ * 完全不反序列化「测井曲线」大表（数万行、单井 ~100ms+）。formationIntervals /
+ * faciesIntervals / smallWellSet 随结果带出，供 S3 曲线扫描复用，避免重复读取。
+ */
+interface LightWellInspection {
+  datasetId: number;
+  datasetName: string;
+  wellName: string;
+  /** 全部小表收集到的井号集合（S3 合并曲线表井号后复检「一井一文件」）。 */
+  smallWellSet: Set<string>;
+  /** 目标地层组的有序区间（top 升序）。 */
+  selectedIntervals: Array<{ top: number; bottom: number }>;
+  formationIntervals: NamedDepthInterval[];
+  faciesIntervals: NamedDepthInterval[];
+  /** 标签集按「微相区间 ∩ 目标地层组区间 ≠ ∅」近似（真实标签 ⊆ 此集合：
+   * 曲线扫描只会因采样缺口删标签，不会新增），供覆盖检查在解析曲线前先行拦截。 */
+  labels: string[];
+}
+
+/**
+ * S2：轻量结构检查（小表 only）。
+ *
+ * 只解析除「测井曲线」外的必需表：Sheet 分类数量、小表表头、一井一文件、
+ * 目标地层组存在、微相标签集提取。测井曲线的分类计数仅看 Sheet 名（零解析），
+ * 其表头校验与逐行扫描推迟到 S3（strict 模式）或 Worker 端（fast 模式）。
+ *
+ * 过滤读取失败（表名变体等异常文件）时回退整本解析，保证报错能力与旧实现一致。
+ */
+function inspectWellLight(
   row: MlDatasetRow,
   config: MlTrainConfig,
   errors: string[],
-  warnings: string[],
-  buf?: Buffer,
-): WellPreflightSummary | null {
-  const context = workbookSheets(row, errors, buf);
-  if (!context) return null;
-  const { actualSheets, wellName, matrices } = context;
-  // 复用 workbookSheets 已转换好的矩阵（每表仅一次 sheet_to_json）。
-  // actualSheets 中的表必然已在 matrices 内，兜底分支仅为防御。
-  const matrixOf = (name: string): unknown[][] => matrices.get(name) ?? sheetMatrix(context.workbook, name);
+  bytes: Buffer,
+): LightWellInspection | null {
+  const names = readSheetNames(bytes);
+  const classified = classifySheetNames(names);
+  const smallSheets = new Map<Exclude<RequiredSheetCategory, 'measuredCurves'>, string>();
+  let curveSheetName: string | null = null;
+  let categoryComplete = true;
+  for (const category of REQUIRED_SHEET_CATEGORIES) {
+    const matches = classified.byCategory[category] ?? [];
+    if (matches.length !== 1) {
+      errors.push(`${row.name}：${category} 分类 Sheet 数量应为 1，实际为 ${matches.length}`);
+      categoryComplete = false;
+      continue;
+    }
+    if (category === 'measuredCurves') curveSheetName = matches[0];
+    else smallSheets.set(category, matches[0]);
+  }
+  if (!categoryComplete || !curveSheetName) return null;
 
-  const formationSheet = actualSheets.get('formation') as string;
+  const smallNames = [...smallSheets.values()];
+  let workbook: XLSX.WorkBook;
+  try {
+    // sheets 过滤：反序列化阶段跳过曲线大表（保留完整 SheetNames，仅清空其内容）。
+    const lean = XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: smallNames });
+    const usable = [...smallSheets.values()].every((name) => lean.Sheets[name]);
+    workbook = usable ? lean : XLSX.read(bytes, { type: 'buffer', cellDates: false });
+  } catch {
+    workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false });
+  }
+
+  const formationSheet = smallSheets.get('formation') as string;
+  const textSheet = smallSheets.get('text') as string;
+  const wellSheetNames = [...smallSheets.values()];
+  const matrixOf = (name: string): unknown[][] => sheetMatrix(workbook, name);
+  for (const [category, sheetName] of smallSheets) {
+    const headerSet = new Set(normalizeHeaders(matrixOf(sheetName)[0]));
+    const missing = ML_REQUIRED_HEADERS[category].filter((header) => !headerSet.has(header));
+    if (missing.length) errors.push(`${row.name}/${sheetName}：缺少表头 ${missing.join('、')}`);
+  }
+
+  const smallWellSet = new Set<string>();
+  for (const sheetName of wellSheetNames) {
+    for (const well of collectWellNumbersFromMatrix(matrixOf(sheetName))) smallWellSet.add(well);
+  }
+  // 曲线表井号在 S3 复检；fast 模式下若仅曲线表混入他井，Worker 展开时会失败。
+  if (smallWellSet.size !== 1) {
+    errors.push(`${row.name}：工作簿必须且只能包含一口井，检测到 ${[...smallWellSet].join('、') || '0 口'}`);
+  }
+
   const formationIntervals = parseNamedIntervals(matrixOf(formationSheet), '组', '层号');
   const selectedIntervals = formationIntervals
     .filter((interval) => interval.name === config.formationGroup)
@@ -736,12 +825,67 @@ function inspectWorkbook(
     errors.push(`${row.name}：不存在地层组“${config.formationGroup}”`);
   }
 
-  const textSheet = actualSheets.get('text') as string;
   const faciesIntervals = parseNamedIntervals(matrixOf(textSheet), '微相', '文本');
+  const labels = new Set<string>();
+  for (const facies of faciesIntervals) {
+    const overlaps = selectedIntervals.some(
+      ({ top, bottom }) => Math.max(top, facies.top) <= Math.min(bottom, facies.bottom),
+    );
+    if (overlaps) labels.add(facies.name);
+  }
+  if (labels.size === 0 && selectedIntervals.length > 0) {
+    errors.push(`${row.name}：地层组“${config.formationGroup}”没有可训练的“微相”标签`);
+  }
 
-  const curveSheet = actualSheets.get('measuredCurves') as string;
-  const curveMatrix = matrixOf(curveSheet);
+  return {
+    datasetId: row.id,
+    datasetName: row.name,
+    wellName: [...smallWellSet][0] ?? row.name,
+    smallWellSet,
+    selectedIntervals,
+    formationIntervals,
+    faciesIntervals,
+    labels: [...labels].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+  };
+}
+
+/**
+ * S3：曲线逐行校验（strict 模式）。只反序列化「测井曲线」一张表，复用 S2 带出的
+ * 地层/微相区间与井号集合。错误文案与旧 inspectWorkbook 逐字一致。
+ */
+function inspectWellCurves(
+  row: MlDatasetRow,
+  config: MlTrainConfig,
+  light: LightWellInspection,
+  errors: string[],
+  warnings: string[],
+  bytes: Buffer,
+): WellPreflightSummary | null {
+  const names = readSheetNames(bytes);
+  const curveSheet = names.find((name) => matchSheetCategory(name) === 'measuredCurves') ?? null;
+  if (!curveSheet) {
+    errors.push(`${row.name}：measuredCurves 分类 Sheet 数量应为 1，实际为 0`);
+    return null;
+  }
+  let workbook: XLSX.WorkBook;
+  try {
+    const lean = XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: [curveSheet] });
+    workbook = lean.Sheets[curveSheet] ? lean : XLSX.read(bytes, { type: 'buffer', cellDates: false });
+  } catch {
+    workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false });
+  }
+  const curveMatrix = sheetMatrix(workbook, curveSheet);
   const curveHeaders = normalizeHeaders(curveMatrix[0]);
+  const headerSet = new Set(curveHeaders);
+  const missingHeaders = ML_REQUIRED_HEADERS.measuredCurves.filter((header) => !headerSet.has(header));
+  if (missingHeaders.length) {
+    errors.push(`${row.name}/${curveSheet}：缺少表头 ${missingHeaders.join('、')}`);
+  }
+  const allWells = new Set([...light.smallWellSet, ...collectWellNumbersFromMatrix(curveMatrix)]);
+  if (allWells.size !== 1) {
+    errors.push(`${row.name}：工作簿必须且只能包含一口井，检测到 ${[...allWells].join('、') || '0 口'}`);
+  }
+
   const depthIndex = curveHeaders.indexOf('深度');
   const featureIndexes = config.numFeats.map((feature) => [feature, curveHeaders.indexOf(feature)] as const);
   for (const [feature, index] of featureIndexes) {
@@ -749,6 +893,7 @@ function inspectWorkbook(
   }
   if (depthIndex < 0 || featureIndexes.some(([, index]) => index < 0)) return null;
 
+  const { formationIntervals, faciesIntervals, selectedIntervals } = light;
   const scopedDepths: number[] = [];
   const labelledDepths: number[] = [];
   const labels = new Set<string>();
@@ -804,7 +949,7 @@ function inspectWorkbook(
   return {
     datasetId: row.id,
     datasetName: row.name,
-    wellName,
+    wellName: light.wellName,
     rows: labelledDepths.length,
     depthMin: labelledDepths.length ? Math.min(...labelledDepths) : Number.NaN,
     depthMax: labelledDepths.length ? Math.max(...labelledDepths) : Number.NaN,
@@ -1148,8 +1293,8 @@ export function validatePredictionFormationScope(
 // 预检缓存（plan §12.1）：按 文件 SHA-256 + 配置摘要 + 预检/Schema 版本 持久化到磁盘 JSON。
 // 文件修改/标注保存（改 <id>.xlsx）/Schema 升级 → 文件哈希或版本变化 → 自动失效（不命中）。
 const PREFLIGHT_CACHE_DIR = path.join(ML_ROOT, 'preflight-cache');
-// 5：缓存键由「整个 config」收窄为 preflightCacheKeyOf 的数据子集（旧键语义不同，直接换代）。
-const PRECHECK_SCHEMA_VERSION = 5;
+// 6：条目结构变更 —— 增加 mode/stage 字段（strict/fast 分级预检），wells 曲线统计可空。
+const PRECHECK_SCHEMA_VERSION = 6;
 // 缓存条目没有引用关系，只能靠时间淘汰：默认保留 14 天，每 32 次写入顺带清扫一次过期文件，
 // 避免 preflight-cache / formation-cache 目录随组合数无限增长。
 const PREFLIGHT_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -1190,6 +1335,9 @@ const evictStalePreflightCache = (): void =>
  *
  * ⚠️ 数组字段按原顺序入键（不排序）：`numFeats` 的顺序决定报错文案顺序，
  * `validationDatasetIds` 的顺序决定结果里该字段的顺序，排序会改变输出。
+ *
+ * 注意：`mode`（strict/fast）**不入键** —— 两种模式共享同一键位、后写覆盖，
+ * 命中规则见 preflightTraining 内的条目复用判断（严格通过 ⊇ 快速通过）。
  */
 const preflightCacheKeyOf = (config: MlTrainConfig, dataOnly: boolean): string =>
   JSON.stringify([
@@ -1202,47 +1350,88 @@ const preflightCacheKeyOf = (config: MlTrainConfig, dataOnly: boolean): string =
     config.stride,
   ]);
 
+/** 缓存条目能否服务当前请求模式的判断（条目已按内容寻址，数据必然一致）。 */
+const preflightCacheEntryUsable = (
+  entry: MlPreflightResult,
+  mode: PreflightMode,
+): boolean => {
+  if (entry.mode === mode) return true;
+  if (mode === 'fast' && entry.mode === 'strict') {
+    // 严格条目失败于 S0–S2 → 与快速检查完全同集，可直接复用；
+    // 失败于 S3（curves）→ 快速模式本不查曲线，不能把曲线错误喂给快速请求。
+    return entry.ok || entry.stage !== 'curves';
+  }
+  return false; // 快速条目不能服务严格请求（缺曲线级结果）
+};
+
+/**
+ * 训练预检：四级瀑布（便宜 → 昂贵），任一级发现错误立即返回、不再执行后续级别。
+ *
+ * - S0 `config`   配置边界与数据集状态（纯 SQL，零文件 IO）
+ * - S1 `files`    源文件读取 + 哈希 + 预检缓存命中（缓存命中是最快的路径）
+ * - S2 `structure` 轻量结构（只读地层/文本/坐标等小表）：井号、地层组、标签集、
+ *                  微相覆盖检查、手动划分坐标 —— fast 模式到此为止
+ * - S3 `curves`   曲线逐行校验（整表反序列化 + 行扫描）：仅 strict 模式执行
+ *
+ * fast 模式跳过的曲线级检查（空值/窗口数/深度序）由 Worker 端 Python 校验兜底
+ * （预处理后毫秒级、全量严格、本来就要跑），失败时点从「提交被拒」变为
+ * 「任务启动后预处理完成即失败」，训练质量不受影响。
+ */
 export function preflightTraining(
   project: string,
   datasetIds: number[],
   rawConfig: unknown,
-  options: { dataOnly?: boolean } = {},
+  options: { dataOnly?: boolean; mode?: PreflightMode } = {},
 ): MlPreflightResult {
+  const mode: PreflightMode = options.mode === 'fast' ? 'fast' : 'strict';
   const config = normalizeMlConfig(rawConfig);
   const dataOnly = options.dataOnly === true;
   const errors: string[] = [];
   const warnings: string[] = [];
+  const validationIds = new Set(config.validationDatasetIds);
   const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
+  const trainingIds = ids.filter((id) => !validationIds.has(id));
+  const fail = (stage: PreflightStage): MlPreflightResult => ({
+    ok: false,
+    mode,
+    stage,
+    config,
+    errors: [...errors],
+    warnings: [...warnings],
+    wells: [],
+    labelNames: [],
+    trainingDatasetIds: trainingIds,
+    validationDatasetIds: [...validationIds],
+  });
+
+  // ---- S0 配置与状态（零文件 IO）----
   if (!project.trim()) errors.push('项目不能为空');
   if (ids.length < 2) errors.push('至少选择 2 口已完成标注井');
   if (!config.formationGroup) errors.push('必须选择一个地层组');
   if (!dataOnly && config.trainingMode === 'manual_split') {
-    const validationIds = new Set(config.validationDatasetIds);
     if (validationIds.size === 0) errors.push('手动划分模式至少选择 1 口验证井');
     if ([...validationIds].some((id) => !ids.includes(id))) errors.push('验证井必须来自当前选择的训练井');
     if (validationIds.size >= ids.length) errors.push('训练集至少需要保留 1 口井');
   }
   const rows = selectDatasetRows(ids, { project, completedOnly: true });
-  // 读一次文件：哈希、（缓存未命中时的）整本解析与坐标校验共用同一份字节
-  // （原先手动划分模式下坐标校验会再各读一遍全文件）。
-  const rowBuffers = new Map<number, Buffer>();
-  const fileHashes = rows
-    .map((r) => {
-      try {
-        const fp = path.join(DATA_DIR, 'danjing', path.basename(r.storedFile));
-        const buf = fs.readFileSync(fp);
-        rowBuffers.set(r.id, buf);
-        return createHash('sha256').update(buf).digest('hex');
-      } catch {
-        return `missing-${r.id}`;
-      }
-    })
-    .sort();
-  if (!dataOnly && config.trainingMode === 'manual_split') {
-    const coordinateResult = readTrainingCoordinates(project, ids, rowBuffers);
-    errors.push(...coordinateResult.errors);
-  }
   if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
+  if (errors.length) return fail('config');
+
+  // ---- S1 文件读取与缓存 ----
+  // 读一次文件：哈希、（缓存未命中时的）解析共用同一份字节。
+  const rowBuffers = new Map<number, Buffer>();
+  for (const row of rows) {
+    try {
+      const fp = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+      rowBuffers.set(row.id, fs.readFileSync(fp));
+    } catch (error) {
+      errors.push(`${row.name}：${(error as NodeJS.ErrnoException)?.code === 'ENOENT' ? '源文件不存在' : `无法读取 XLSX（${String(error)}）`}`);
+    }
+  }
+  if (errors.length) return fail('files');
+  const fileHashes = rows
+    .map((row) => createHash('sha256').update(rowBuffers.get(row.id)!).digest('hex'))
+    .sort();
   // 键只取预检真正读取的配置子集（见 preflightCacheKeyOf）：改模型超参不再击穿缓存。
   const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${project}|${fileHashes.join(',')}|${preflightCacheKeyOf(config, dataOnly)}`;
   const keyHash = createHash('sha256').update(keyMaterial).digest('hex');
@@ -1250,48 +1439,121 @@ export function preflightTraining(
   if (fs.existsSync(cacheFile)) {
     try {
       const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as MlPreflightResult;
-      // 键不含超参，缓存里的 config 可能是旧值 → 必须换成本次的。
-      // 该结果会被原样持久化进训练任务（ml.ts 用 preflight.config），不能留下旧超参。
-      return { ...cached, config };
+      if (cached && typeof cached.mode === 'string' && typeof cached.stage === 'string' && preflightCacheEntryUsable(cached, mode)) {
+        // 键不含超参，缓存里的 config 可能是旧值 → 必须换成本次的。
+        // 该结果会被原样持久化进训练任务（ml.ts 用 preflight.config），不能留下旧超参。
+        return { ...cached, mode, config };
+      }
     } catch {
       /* 损坏的缓存条目 → 落到重新计算 */
     }
   }
 
-  const wells = config.formationGroup
-    ? rows
-      .map((row) => inspectWorkbook(row, config, errors, warnings, rowBuffers.get(row.id)))
-      .filter((x): x is WellPreflightSummary => Boolean(x))
-    : [];
-  const duplicateWellNames = wells
+  // ---- S2 轻量结构（小表 only；fast 模式的最后一级）----
+  const lights = rows
+    .map((row) => inspectWellLight(row, config, errors, rowBuffers.get(row.id)!))
+    .filter((x): x is LightWellInspection => Boolean(x));
+  const duplicateWellNames = lights
     .map((x) => x.wellName)
     .filter((name, index, all) => all.indexOf(name) !== index);
   if (duplicateWellNames.length) errors.push(`选择中存在重复井号：${[...new Set(duplicateWellNames)].join('、')}`);
-  const allLabels = new Set(wells.flatMap((well) => well.labels));
-  const validationIds = new Set(config.validationDatasetIds);
-  const trainingIds = ids.filter((id) => !validationIds.has(id));
-  if (!dataOnly && config.trainingMode === 'cross_validation') {
-    for (const well of wells) {
-      const trainLabels = new Set(wells.filter((x) => x.datasetId !== well.datasetId).flatMap((x) => x.labels));
-      const missing = well.labels.filter((label) => !trainLabels.has(label));
-      if (missing.length) errors.push(`${well.wellName} 含其他训练井未覆盖的微相：${missing.join('、')}`);
+
+  // 覆盖检查（S2 用小表近似的标签集 ⊇ 曲线扫描的精确标签集，只可能多报不可能漏报；
+  // strict 在 S3 后会用精确标签集复检一次）。
+  const runCoverageChecks = (
+    wellSummaries: Array<{ datasetId: number; wellName: string; labels: string[] }>,
+  ): void => {
+    if (dataOnly) return;
+    if (config.trainingMode === 'cross_validation') {
+      for (const well of wellSummaries) {
+        const trainLabels = new Set(
+          wellSummaries.filter((x) => x.datasetId !== well.datasetId).flatMap((x) => x.labels),
+        );
+        const missing = well.labels.filter((label) => !trainLabels.has(label));
+        if (missing.length) errors.push(`${well.wellName} 含其他训练井未覆盖的微相：${missing.join('、')}`);
+      }
+    } else {
+      const trainLabels = new Set(
+        wellSummaries.filter((x) => !validationIds.has(x.datasetId)).flatMap((x) => x.labels),
+      );
+      const validationLabels = new Set(
+        wellSummaries.filter((x) => validationIds.has(x.datasetId)).flatMap((x) => x.labels),
+      );
+      const missing = [...validationLabels].filter((label) => !trainLabels.has(label));
+      if (missing.length) errors.push(`验证集包含训练集未覆盖的微相：${missing.join('、')}`);
     }
-  } else if (!dataOnly) {
-    const trainLabels = new Set(wells.filter((x) => !validationIds.has(x.datasetId)).flatMap((x) => x.labels));
-    const validationLabels = new Set(wells.filter((x) => validationIds.has(x.datasetId)).flatMap((x) => x.labels));
-    const missing = [...validationLabels].filter((label) => !trainLabels.has(label));
-    if (missing.length) errors.push(`验证集包含训练集未覆盖的微相：${missing.join('、')}`);
+  };
+  runCoverageChecks(lights);
+  if (!dataOnly && config.trainingMode === 'manual_split') {
+    errors.push(...readTrainingCoordinates(project, ids, rowBuffers).errors);
   }
+  if (errors.length) return fail('structure');
+
+  if (mode === 'fast') {
+    // 快速模式结果：曲线统计字段为 null（未解析曲线表），由前端显示占位、Worker 端校验兜底。
+    const wells: WellPreflightSummary[] = lights.map((light) => ({
+      datasetId: light.datasetId,
+      datasetName: light.datasetName,
+      wellName: light.wellName,
+      rows: null,
+      depthMin: null,
+      depthMax: null,
+      depthStepMedian: null,
+      formationGroup: config.formationGroup,
+      intervals: light.selectedIntervals,
+      selectedRows: null,
+      windowCount: null,
+      labels: light.labels,
+    }));
+    const result: MlPreflightResult = {
+      ok: true,
+      mode,
+      stage: 'done',
+      config,
+      errors: [],
+      warnings: [],
+      wells,
+      labelNames: [...new Set(wells.flatMap((well) => well.labels))].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+      trainingDatasetIds: trainingIds,
+      validationDatasetIds: [...validationIds],
+    };
+    writePreflightCache(cacheFile, result);
+    return result;
+  }
+
+  // ---- S3 曲线逐行校验（strict only）----
+  const lightById = new Map(lights.map((light) => [light.datasetId, light]));
+  const wells = rows
+    .map((row) => {
+      const light = lightById.get(row.id);
+      return light
+        ? inspectWellCurves(row, config, light, errors, warnings, rowBuffers.get(row.id)!)
+        : null;
+    })
+    .filter((x): x is WellPreflightSummary => Boolean(x));
+  // 精确标签集复检：S2 的近似集只可能偏大，这里收敛到曲线扫描结果，保证与
+  // 「全量收集所有错误」的旧语义最终一致（同一数据不会因模式不同而漏判）。
+  runCoverageChecks(wells);
+  if (errors.length) return fail('curves');
+
   const result: MlPreflightResult = {
-    ok: errors.length === 0,
+    ok: true,
+    mode,
+    stage: 'done',
     config,
-    errors,
-    warnings,
+    errors: [],
+    warnings: [...warnings],
     wells,
-    labelNames: [...allLabels].sort((a, b) => a.localeCompare(b, 'zh-CN')),
+    labelNames: [...new Set(wells.flatMap((well) => well.labels))].sort((a, b) => a.localeCompare(b, 'zh-CN')),
     trainingDatasetIds: trainingIds,
     validationDatasetIds: [...validationIds],
   };
+  writePreflightCache(cacheFile, result);
+  return result;
+}
+
+/** 失败结果同样缓存（键含文件哈希，数据被修复后自动失效）；写失败不影响预检结果。 */
+function writePreflightCache(cacheFile: string, result: MlPreflightResult): void {
   try {
     fs.mkdirSync(PREFLIGHT_CACHE_DIR, { recursive: true });
     fs.writeFileSync(cacheFile, JSON.stringify(result));
@@ -1300,7 +1562,6 @@ export function preflightTraining(
   } catch {
     /* 缓存写入失败不影响预检结果 */
   }
-  return result;
 }
 
 export function sha256File(filePath: string): string {

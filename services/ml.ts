@@ -38,14 +38,15 @@ export interface PreflightWell {
   datasetId: number;
   datasetName: string;
   wellName: string;
-  rows: number;
-  depthMin: number;
-  depthMax: number;
-  depthStepMedian: number;
+  /** 快速模式（fast）不解析曲线表 → 以下曲线统计为 null，深度/窗口显示占位。 */
+  rows: number | null;
+  depthMin: number | null;
+  depthMax: number | null;
+  depthStepMedian: number | null;
   formationGroup: string;
   intervals: Array<{ top: number; bottom: number }>;
-  selectedRows: number;
-  windowCount: number;
+  selectedRows: number | null;
+  windowCount: number | null;
   labels: string[];
 }
 
@@ -62,8 +63,16 @@ export interface FormationGroupOption {
   }>;
 }
 
+/** 预检模式：strict = 全量（默认）；fast = 跳过曲线逐行校验，由训练 Worker 兜底。 */
+export type PreflightMode = 'strict' | 'fast';
+
+/** 预检瀑布阶段：失败时为被拦截的级别（config/files/structure/curves），成功为 done。 */
+export type PreflightStage = 'config' | 'files' | 'structure' | 'curves' | 'done';
+
 export interface PreflightResult {
   ok: boolean;
+  mode?: PreflightMode;
+  stage?: PreflightStage;
   config?: MlConfig;
   errors: string[];
   warnings: string[];
@@ -250,6 +259,7 @@ export const preflightTraining = async (input: {
   datasetIds: number[];
   config: MlConfig;
   dataOnly?: boolean;
+  preflightMode?: PreflightMode;
 }): Promise<PreflightResult> => {
   const response = await apiFetch('/api/training/preflight', {
     method: 'POST',
@@ -266,6 +276,7 @@ export const createTrainingJob = async (input: {
   project: string;
   datasetIds: number[];
   config: MlConfig;
+  preflightMode?: PreflightMode;
 }): Promise<{ id: string; preflight: PreflightResult }> =>
   json(
     await apiFetch('/api/training/jobs', {

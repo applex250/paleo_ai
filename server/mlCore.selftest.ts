@@ -96,7 +96,7 @@ try {
   assert.equal(valid.ok, true, valid.errors.join('\n'));
   assert.equal(valid.wells[0].wellName, 'W-A');
   assert.equal(valid.wells[0].formationGroup, '测试组');
-  assert.ok(valid.wells[0].windowCount > 0);
+  assert.ok((valid.wells[0].windowCount ?? 0) > 0);
   const coordinates = readTrainingCoordinates('T', [validA, validB]);
   assert.equal(coordinates.errors.length, 0, coordinates.errors.join('\n'));
   assert.deepEqual(coordinates.coordinates.map((item) => [item.x, item.y]), [[100, 200], [110, 210]]);
@@ -167,10 +167,65 @@ try {
 
   const unusualStep = add('W-J', { step: 0.25 });
   const unusualStepResult = preflightTraining('T', [validA, unusualStep], config);
-  assert.equal(unusualStepResult.ok, true, unusualStepResult.errors.join('\\n'));
-  assert.match(unusualStepResult.warnings.join('\\n'), /0.2500m/);
+  assert.equal(unusualStepResult.ok, true, unusualStepResult.errors.join('\n'));
+  assert.match(unusualStepResult.warnings.join('\n'), /0.2500m/);
+
+  // ---- 分级瀑布（strict）：失败必须拦截在正确的阶段，且不再执行后续级别 ----
+  const missingCurveResult = preflightTraining('T', [validA, missingCurve], config);
+  assert.equal(missingCurveResult.stage, 'curves', '曲线列缺失应拦截于曲线逐行校验');
+  const missingGroupResult = preflightTraining('T', [validA, missingGroup], config);
+  assert.equal(missingGroupResult.stage, 'structure', '地层组缺失应拦截于轻量结构');
+  const noLabelResult = preflightTraining('T', [validA, noLabel], config);
+  assert.equal(noLabelResult.stage, 'structure', '无标签应拦截于轻量结构');
+  const badConfigResult = preflightTraining('T', [validA], config);
+  assert.equal(badConfigResult.stage, 'config', '井数不足应拦截于配置与状态');
+  assert.equal(badConfigResult.wells.length, 0, 'S0 失败不应产出任何井摘要');
+
+  // ---- fast 模式：S0–S2 同样拦截；曲线级问题放行给 Worker 兜底 ----
+  const fastReused = preflightTraining('T', [validA, validB], config, { mode: 'fast' });
+  assert.equal(fastReused.ok, true, fastReused.errors.join('\n'));
+  assert.equal(fastReused.mode, 'fast');
+  assert.ok((fastReused.wells[0].windowCount ?? 0) > 0, '严格通过条目可被快速请求复用（信息超集）');
+  // 独立键（window 不同）强制走 fast 的全新计算路径：曲线统计为 null。
+  const fastValid = preflightTraining('T', [validA, validB], { ...config, window: 24 }, { mode: 'fast' });
+  assert.equal(fastValid.ok, true, fastValid.errors.join('\n'));
+  assert.equal(fastValid.mode, 'fast');
+  assert.equal(fastValid.wells[0].wellName, 'W-A');
+  assert.equal(fastValid.wells[0].windowCount, null, 'fast 全新计算不解析曲线表，窗口数应为 null');
+  assert.equal(fastValid.wells[0].depthMin, null);
+  assert.deepEqual(fastValid.labelNames, ['河口坝']);
+  // 曲线级缺陷（缺列/重复深度/乱序）在 fast 下放行 —— 由 Python 端全量校验兜底。
+  // 此前 strict 调用已在同一键缓存了「curves 阶段失败」条目；快速请求不得复用它（隔离规则）。
+  assert.equal(preflightTraining('T', [validA, missingCurve], config, { mode: 'fast' }).ok, true);
+  assert.equal(preflightTraining('T', [validA, duplicateDepth], config, { mode: 'fast' }).ok, true);
+  assert.equal(preflightTraining('T', [validA, descendingDepth], config, { mode: 'fast' }).ok, true);
+  // 结构级与覆盖级缺陷 fast 同样拦截（便宜且决定训练是否有意义）。
+  assert.equal(
+    preflightTraining('T', [validA, missingGroup], config, { mode: 'fast' }).stage,
+    'structure',
+  );
+  assert.equal(
+    preflightTraining('T', [validA, uniqueLabel], config, { mode: 'fast' }).stage,
+    'structure',
+    '覆盖违规应在轻量结构阶段被拦截（标签集来自小表）',
+  );
+  // 手动划分 fast：坐标检查仍执行（坐标表只有 2 行，属轻量级别）。
+  const fastManual = preflightTraining('T', [validA, validB], {
+    ...config,
+    trainingMode: 'manual_split',
+    validationDatasetIds: [validB],
+  }, { mode: 'fast' });
+  assert.equal(fastManual.ok, true, fastManual.errors.join('\n'));
   closeDb();
   console.log('mlCore.selftest: PASS');
 } finally {
-  fs.rmSync(tempRoot, { recursive: true, force: true });
+  // Windows：断言失败时 db 句柄尚未关闭，直接 rmSync 会 EPERM 并掩盖真实错误 → 重试容忍。
+  for (let i = 0; i < 5; i++) {
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
 }
