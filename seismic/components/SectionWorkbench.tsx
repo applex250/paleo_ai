@@ -17,12 +17,42 @@ import type {
   SectionSel,
   SeismicAnnotation,
   SeismicInfo,
-  SeismicPanelData,
 } from '../types';
 import { fetchKmeans, fetchSeismicBin, listSeismicAnnotations } from '../../services/seismic';
+import type { SeismicPanelData } from '../types';
 import MapPanel from './MapPanel';
 import SectionCanvas from './SectionCanvas';
 import Volume3D from './Volume3D';
+
+/**
+ * 有效数据行范围 [r0, r1)（半开，与 ViewWin 同单位）：按行扫描振幅，裁掉首尾
+ * 静噪段（海水量 / 顶部mute 的零振幅在发散色标下显示为大片灰色"空条"）。
+ * 全零面板回退全量。初始视窗与 Fit 都用它，让剖面铺满画布（对齐单井预览观感）。
+ */
+const liveRowRange = (p: SeismicPanelData): [number, number] => {
+  const { data, rows, cols } = p;
+  let maxAbs = 0;
+  for (let i = 0; i < data.length; i++) {
+    const a = Math.abs(data[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  if (maxAbs === 0) return [0, rows];
+  const threshold = maxAbs * 1e-3;
+  const rowMax = (r: number): number => {
+    let m = 0;
+    const base = r * cols;
+    for (let c = 0; c < cols; c++) {
+      const a = Math.abs(data[base + c]);
+      if (a > m) m = a;
+    }
+    return m;
+  };
+  let r0 = 0;
+  let r1 = rows - 1;
+  while (r0 < r1 && rowMax(r0) <= threshold) r0++;
+  while (r1 > r0 && rowMax(r1) <= threshold) r1--;
+  return [r0, Math.min(r1 + 1, rows)];
+};
 
 interface WorkbenchProps {
   filename: string;
@@ -89,8 +119,12 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
       .then((p) => {
         if (!alive) return;
         setPanel(p);
-        // 属性切换不丢缩放：尺寸一致则保留原视窗
-        setWin((w) => (w && w.c1 <= p.cols && w.r1 <= p.rows ? w : { c0: 0, c1: p.cols, r0: 0, r1: p.rows }));
+        // 属性切换不丢缩放：尺寸一致则保留原视窗；新剖面初始铺满有效数据段（裁静噪）
+        setWin((w) => {
+          if (w && w.c1 <= p.cols && w.r1 <= p.rows) return w;
+          const [r0, r1] = liveRowRange(p);
+          return { c0: 0, c1: p.cols, r0, r1 };
+        });
         const hIl = p.headers.get('X-Cols-Il');
         const hXl = p.headers.get('X-Cols-Xl');
         if (hIl && hXl) {
@@ -142,7 +176,15 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
     if (dim3) return;
     const el = boxRef.current;
     if (!el) return;
-    const apply = (): void => setSize({ w: Math.max(el.clientWidth, 300), h: Math.max(el.clientHeight, 200) });
+    // 抖动修复：地板取整保证内容 ≤ 容器（高 DPI 分数像素下 clientWidth 的四舍五入
+    // 会让"精确等大"的内容溢出 0.x px，触发 overflow 滚动条与 RO 的出现/消失振荡）；
+    // 值未变化时不落状态，消除 RO 连发引发的无谓整幅重画。
+    const apply = (): void => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(Math.floor(rect.width), 300);
+      const h = Math.max(Math.floor(rect.height), 200);
+      setSize((s) => (s.w === w && s.h === h ? s : { w, h }));
+    };
     apply();
     const ro = new ResizeObserver(apply);
     ro.observe(el);
@@ -170,7 +212,7 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
 
   if (dim3) {
     return (
-      <div className="flex flex-col h-full min-h-0">
+      <div className="flex-1 flex flex-col min-h-0">
         <div className="flex items-center gap-2 px-3 py-2 border-b border-stone-200 bg-white">
           <div className="flex rounded overflow-hidden border border-stone-300 text-xs">
             <button type="button" className="px-3 py-1.5 bg-white hover:bg-stone-100"
@@ -179,7 +221,7 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
           </div>
           <span className="text-xs text-stone-500 truncate">{filename}</span>
         </div>
-        <div className="flex-1 min-h-0">
+        <div className="flex-1 min-h-0 flex flex-col">
           <Volume3D
             name={filename}
             info={info}
@@ -198,8 +240,10 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
   const segBtn = (active: boolean): string =>
     `px-2.5 py-1 text-xs ${active ? 'bg-oil-red text-white' : 'bg-white hover:bg-stone-100 text-stone-600'}`;
 
+  // 根节点 flex-1：作为抽屉内容区（显式 calc 高度 + flex 容器）的子项拉伸铺满；
+  // 白底兜底，任何内部空隙呈白边而非灰底。
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div className="flex-1 flex flex-col min-h-0 bg-white">
       {/* 工具栏 */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 border-b border-stone-200 bg-white text-xs">
         <div className="flex rounded overflow-hidden border border-stone-300">
@@ -276,7 +320,10 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
         )}
         {panel && win && (
           <button type="button" className="rounded border border-stone-300 px-2.5 py-1 hover:bg-stone-100"
-            onClick={() => setWin({ c0: 0, c1: panel.cols, r0: 0, r1: panel.rows })}>Fit</button>
+            onClick={() => {
+              const [r0, r1] = liveRowRange(panel);
+              setWin({ c0: 0, c1: panel.cols, r0, r1 });
+            }}>Fit</button>
         )}
       </div>
 
@@ -308,8 +355,8 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
       )}
 
       {/* 主区：左平面图 + 右剖面 */}
-      <div className="flex flex-1 min-h-0">
-        <div className="w-[30%] min-w-[280px] max-w-[420px] border-r border-stone-200 bg-stone-50">
+      <div className="flex flex-1 min-h-0 bg-white">
+        <div className="w-[30%] min-w-[280px] max-w-[420px] border-r border-stone-200 bg-stone-50 flex flex-col">
           <MapPanel
             ilines={info.ilines}
             xlines={info.xlines}
@@ -318,7 +365,9 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
             crosshair={crosshair}
           />
         </div>
-        <div className="flex-1 min-w-0 relative overflow-auto bg-white" ref={boxRef}>
+        <div className="flex-1 min-w-0 relative overflow-hidden bg-white" ref={boxRef}>
+          {/* overflow-hidden：画布自适应容器并自带平移/缩放，页面滚动条只会与
+              ResizeObserver 形成出现/消失振荡（窗口模式下不停抖动的根源）。 */}
           {error && <div className="m-4 rounded bg-red-50 text-red-600 text-sm px-3 py-2 border border-red-200">{error}</div>}
           {!error && (!section || !panel || !win) && (
             <div className="flex items-center justify-center h-full text-stone-400 text-sm">

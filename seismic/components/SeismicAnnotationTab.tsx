@@ -210,9 +210,11 @@ const SeismicAnnotationTab: React.FC = () => {
   }, [files]);
 
   // ---------- 标注抽屉（全屏，布局对齐单井编辑抽屉）----------
+  // wrapper 必须是 flex 容器、SectionWorkbench 根用 flex-1 拉伸（同单井 WellLogEditor）：
+  // 工作台内部 h-full 百分比高度在 flex 子项上解析不可靠，会导致抽屉打开后内容塌陷不满屏。
   if (editing && info) {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-50 flex flex-col">
+      <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
         <div className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-4 min-w-0">
             <button
@@ -238,7 +240,9 @@ const SeismicAnnotationTab: React.FC = () => {
             完成标注
           </PrimaryButton>
         </div>
-        <div className="flex-1 min-h-0">
+        {/* 高度锁定 calc(100vh-4rem)：不依赖 flex 链解析，工作台必然铺满到视口底；
+            白底保证任何残余空隙呈白边而非露出抽屉灰底 */}
+        <div className="flex flex-col min-h-0 bg-white" style={{ height: 'calc(100vh - 4rem)' }}>
           <SectionWorkbench key={editing.filename} filename={editing.filename} info={info} />
         </div>
       </div>
@@ -248,7 +252,7 @@ const SeismicAnnotationTab: React.FC = () => {
   // ---------- 预览抽屉（只读）----------
   if (previewing && info) {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-50 flex flex-col">
+      <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
         <div className="h-16 bg-white border-b border-slate-200 px-6 flex items-center gap-4">
           <button
             onClick={() => {
@@ -270,7 +274,7 @@ const SeismicAnnotationTab: React.FC = () => {
             只读
           </span>
         </div>
-        <div className="flex-1 min-h-0">
+        <div className="flex flex-col min-h-0 bg-white" style={{ height: 'calc(100vh - 4rem)' }}>
           <SectionWorkbench key={previewing.filename} filename={previewing.filename} info={info} mode="view" />
         </div>
       </div>
@@ -278,8 +282,10 @@ const SeismicAnnotationTab: React.FC = () => {
   }
 
   // ---------- 列表（与单井标注列表同构）----------
+  // 根节点 mt-6：本组件渲染在 Annotation 页 space-y-6 容器之外（避免其 margin-top
+  // 注入到预览/标注抽屉），与类型切换条的 24px 间距由自身维持。
   return (
-    <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
+    <div className="mt-6 bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
       <div className="p-4 border-b border-slate-100">
         <div className="flex items-center gap-2">
           <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2 min-w-0">

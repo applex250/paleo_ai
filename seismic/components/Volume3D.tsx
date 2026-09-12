@@ -524,7 +524,7 @@ export default function Volume3D({ name, info, initial, pathPts = null }: Volume
   const checkCls = 'accent-oil-gold';
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div className="flex-1 flex flex-col min-h-0">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2 bg-slate-900/60 border-b border-stone-700 text-xs">
         <label className={labelCls}>
           <input type="checkbox" className={checkCls} checked={show.il}

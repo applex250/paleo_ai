@@ -25,9 +25,13 @@ export default function MapPanel({ ilines, xlines, section, setSection, crosshai
   useEffect(() => {
     const el = boxRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() =>
-      setSize({ w: Math.max(el.clientWidth, 260), h: Math.max(el.clientHeight, 260) }),
-    );
+    // 与 SectionWorkbench 相同：地板取整 + 值未变不落状态（防 RO 连发重渲染）。
+    const ro = new ResizeObserver(() => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(Math.floor(rect.width), 260);
+      const h = Math.max(Math.floor(rect.height), 260);
+      setSize((s) => (s.w === w && s.h === h ? s : { w, h }));
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -67,7 +71,7 @@ export default function MapPanel({ ilines, xlines, section, setSection, crosshai
     px >= M.left && py >= M.top && px <= M.left + plotW && py <= M.top + plotH;
 
   return (
-    <div className="relative h-full" ref={boxRef}>
+    <div className="relative flex-1 min-h-0" ref={boxRef}>
       <div className="absolute top-1 right-2 z-10 flex gap-1.5">
         {!draw && (
           <button type="button"

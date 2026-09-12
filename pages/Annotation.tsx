@@ -503,7 +503,11 @@ const Annotation: React.FC = () => {
   }
 
   // ---------- 列表 ----------
+  // 地震数据页签渲染在 space-y-6 容器之外（见文件尾注释）：其预览/标注抽屉是 fixed inset-0
+  // 全屏层，挂在 space-y-* 容器内会被注入 margin-top，抽屉整体下移、顶部露出主页面；
+  // 单井抽屉在组件顶层 return 天然不受影响，此处对齐其结构。
   return (
+    <>
     <div className="space-y-6">
       <PageHeader
         title="数据标注"
@@ -540,9 +544,7 @@ const Annotation: React.FC = () => {
         </div>
       </div>
 
-      {activeType === '地震数据' ? (
-        <SeismicAnnotationTab />
-      ) : activeType === '切片数据' ? (
+      {activeType === '切片数据' ? (
         <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
           <div className="p-12 text-center text-slate-400">
             <LayoutGrid size={40} className="mx-auto mb-3 text-slate-300" />
@@ -550,7 +552,7 @@ const Annotation: React.FC = () => {
             <p className="text-xs mt-1">当前版本支持单井数据与地震数据的标注，切片标注能力将在后续版本接入</p>
           </div>
         </div>
-      ) : (
+      ) : activeType === '单井数据' ? (
       <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
         <div className="p-4 border-b border-slate-100">
           <div className="flex items-center gap-2">
@@ -734,7 +736,7 @@ const Annotation: React.FC = () => {
           </div>
         )}
       </div>
-      )}
+      ) : null}
 
       {/* 删除确认 */}
       {deleteTarget && (
@@ -775,7 +777,12 @@ const Annotation: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+      </div>
+
+      {/* 地震数据页签：与 space-y-6 容器平级。其列表视图根节点自带 mt-6 维持与
+          类型切换条的间距；预览/标注抽屉在此位置不再被容器注入 margin-top。 */}
+      {activeType === '地震数据' && <SeismicAnnotationTab />}
+    </>
   );
 };
 
