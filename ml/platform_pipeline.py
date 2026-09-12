@@ -346,6 +346,13 @@ def _validate_training_frame(
     wells = [str(x) for x in df["井号"].unique()]
     if len(wells) < 2:
         raise ValueError("LOWOCV 至少需要 2 口井")
+    # 每井标签集只计算一次（整列 to_numeric + 一次 groupby），
+    # 替代下方覆盖检查里「每口井对全表重跑一次布尔掩码 + to_numeric」的 O(井数×行数) 重复转换。
+    labels_int = pd.to_numeric(df["微相"]).astype(int)
+    well_label_sets: dict[str, set[int]] = {
+        str(well): set(grp.unique().tolist())
+        for well, grp in labels_int.groupby(df["井号"], sort=False)
+    }
     well_scopes: list[dict[str, Any]] = []
     short: dict[str, int] = {}
     for well, well_frame in df.groupby("井号", sort=False):
@@ -401,10 +408,13 @@ def _validate_training_frame(
             require_train_covers_val=True,
         )
     else:
-        for well, group in df.groupby("井号", sort=False):
-            train_labels = set(pd.to_numeric(df[df["井号"] != well]["微相"]).astype(int).unique())
-            val_labels = set(pd.to_numeric(group["微相"]).astype(int).unique())
-            missing = sorted(val_labels - train_labels)
+        # LOWOCV 覆盖检查：井 w 的标签需被「其余井的并集」覆盖。
+        for well in wells:
+            train_labels: set[int] = set()
+            for other, other_labels in well_label_sets.items():
+                if other != well:
+                    train_labels |= other_labels
+            missing = sorted(well_label_sets[well] - train_labels)
             if missing:
                 raise ValueError(f"井 {well} 含其他训练井未覆盖的标签: {missing}")
     return {
@@ -807,6 +817,12 @@ def _train_fold(
                 "valLoss": float(val_loss),
             },
         )
+    if not best_path.exists():
+        # 所有 epoch 的验证损失均非有限（学习率爆炸/数据异常）→ 没有可加载的最优权重。
+        # 显式报错，避免 FileNotFoundError 掩盖真实原因。
+        raise ValueError(
+            f"Fold {fold_index} 没有产生有限验证损失，未能保存最优模型（bestValLoss={best_loss}）"
+        )
     model.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
     pred, _confidence, truth = _predict_points(model, val_df, artifacts, cfg, device, with_labels=True)
     assert truth is not None
@@ -1110,9 +1126,11 @@ def _write_prediction_workbooks(
             headers = [cell.value for cell in sheet[1]] if sheet.max_row >= 1 else []
             if "井号" not in headers:
                 continue
-            idx = headers.index("井号") + 1
+            # 注意：不得复用外层 enumerate 的 idx——旧代码在这里遮蔽了它，
+            # 导致 fallback 文件名里的序号变成「井号」列号。
+            well_col = headers.index("井号") + 1
             for row in range(2, min(sheet.max_row, 20) + 1):
-                value = sheet.cell(row=row, column=idx).value
+                value = sheet.cell(row=row, column=well_col).value
                 if value and str(value).strip() != "井号":
                     source_wells.add(str(value).strip())
         subset = results[results["井号"].astype(str).isin(source_wells)]

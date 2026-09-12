@@ -535,6 +535,10 @@ function readWellNameLightweight(
 export function readTrainingCoordinates(
   project: string,
   datasetIds: number[],
+  // 可选：调用方已读入的文件字节（按数据集 ID）。传入时跳过磁盘读取——
+  // preflightTraining 在手动划分模式下原本对每口井各读一遍完整文件（一遍算哈希、
+  // 一遍取坐标），大文件下翻倍 I/O。
+  buffers?: ReadonlyMap<number, Buffer>,
 ): { coordinates: TrainingCoordinate[]; errors: string[] } {
   const errors: string[] = [];
   const ids = [...new Set(datasetIds.filter((id) => Number.isInteger(id) && id > 0))];
@@ -543,9 +547,9 @@ export function readTrainingCoordinates(
   if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
   const coordinates: TrainingCoordinate[] = [];
   for (const row of rows) {
-    const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
     try {
-      const bytes = fs.readFileSync(filePath);
+      const preloaded = buffers?.get(row.id);
+      const bytes = preloaded ?? fs.readFileSync(path.join(DATA_DIR, 'danjing', path.basename(row.storedFile)));
       // 坐标只依赖「坐标」表，井号取最小的一张道表；两者都不需要碰测井曲线表。
       const point = parseCoordinateSheet(readCoordinateWorkbook(bytes));
       if (!point) {
@@ -1004,6 +1008,91 @@ export async function listFormationGroups(
   };
 }
 
+// 推理范围校验缓存：推理任务创建对每个输入井整本解析 XLSX（地层区间 + 曲线深度扫描），
+// 结果由「文件内容 + 地层组 + 曲线集 + 窗口」完全决定 → 按内容哈希缓存到磁盘 + 进程内 LRU。
+// 文件被标注保存修改 → 哈希变 → 自动失效。键不含数据集名：缓存的是去掉名前缀的错误片段，
+// 组装时以当前 row.name 重新拼接（与 formation-cache 同一模式）。
+const PREDICTION_SCOPE_CACHE_DIR = path.join(ML_ROOT, 'prediction-scope-cache');
+const PREDICTION_SCOPE_SCHEMA_VERSION = 1;
+const PREDICTION_SCOPE_LRU_MAX = 64;
+let predictionScopeCacheWrites = 0;
+const predictionScopeLru = new Map<string, string[]>(); // cacheKey → 错误片段（插入序即 LRU 序）
+
+const predictionScopeLruGet = (key: string): string[] | undefined => {
+  const hit = predictionScopeLru.get(key);
+  if (hit) {
+    predictionScopeLru.delete(key);
+    predictionScopeLru.set(key, hit);
+  }
+  return hit;
+};
+const predictionScopeLruPut = (key: string, fragments: string[]): void => {
+  predictionScopeLru.delete(key);
+  predictionScopeLru.set(key, fragments);
+  while (predictionScopeLru.size > PREDICTION_SCOPE_LRU_MAX) {
+    const oldest = predictionScopeLru.keys().next().value as string | undefined;
+    if (oldest == null) break;
+    predictionScopeLru.delete(oldest);
+  }
+};
+
+/** miss 时执行一次的实质校验；返回去掉「数据集名」前缀的错误片段。 */
+function computePredictionScopeFragments(
+  row: MlDatasetRow,
+  buf: Buffer,
+  formationGroup: string,
+  numFeats: string[],
+  window: number,
+): string[] {
+  const scratch: string[] = [];
+  const context = workbookSheets(row, scratch, buf);
+  const strip = (msg: string): string => (
+    row.name && msg.startsWith(row.name) ? msg.slice(row.name.length) : msg
+  );
+  const fragments = scratch.map(strip);
+  if (!context) return fragments;
+  // 复用 workbookSheets 已转换的矩阵（每表仅一次 sheet_to_json；旧实现又对
+  // 地层表和曲线表各重复转换了一次，单井多花 ~200ms）。
+  const matrixOf = (name: string): unknown[][] =>
+    context.matrices.get(name) ?? sheetMatrix(context.workbook, name);
+
+  const formationSheet = context.actualSheets.get('formation') as string;
+  const formationIntervals = parseNamedIntervals(matrixOf(formationSheet), '组', '层号');
+  if (!formationIntervals.some((interval) => interval.name === formationGroup)) {
+    fragments.push(`：不存在模型要求的地层组“${formationGroup}”`);
+    return fragments;
+  }
+  const curveSheet = context.actualSheets.get('measuredCurves') as string;
+  const matrix = matrixOf(curveSheet);
+  const headers = normalizeHeaders(matrix[0]);
+  const depthIndex = headers.indexOf('深度');
+  const featureIndexes = numFeats.map((feature) => [feature, headers.indexOf(feature)] as const);
+  const missing = featureIndexes.filter(([, index]) => index < 0).map(([feature]) => feature);
+  if (depthIndex < 0 || missing.length > 0) {
+    fragments.push(`：缺少模型推理曲线 ${missing.join('、') || '深度'}`);
+    return fragments;
+  }
+  const depths: number[] = [];
+  let invalid = 0;
+  for (let index = 1; index < matrix.length; index++) {
+    const values = matrix[index] ?? [];
+    const depth = Number(values[depthIndex]);
+    if (!Number.isFinite(depth) || intervalValueAtDepth(formationIntervals, depth) !== formationGroup) continue;
+    depths.push(depth);
+    if (featureIndexes.some(([, featureIndex]) => {
+      const value = values[featureIndex];
+      return value == null || String(value).trim() === '' || !Number.isFinite(Number(value));
+    })) invalid++;
+  }
+  if (countWindows(depths, window, window) === 0) {
+    fragments.push(`：地层组“${formationGroup}”有效连续深度点不足窗口 ${window}`);
+  }
+  if (invalid > 0) {
+    fragments.push(`：地层组“${formationGroup}”内 ${invalid} 行模型曲线为空或非数值`);
+  }
+  return fragments;
+}
+
 export function validatePredictionFormationScope(
   rows: MlDatasetRow[],
   formationGroup: string,
@@ -1013,46 +1102,45 @@ export function validatePredictionFormationScope(
   if (!formationGroup) return [];
   const errors: string[] = [];
   for (const row of rows) {
-    const context = workbookSheets(row, errors);
-    if (!context) continue;
-    const formationSheet = context.actualSheets.get('formation') as string;
-    const formationIntervals = parseNamedIntervals(
-      sheetMatrix(context.workbook, formationSheet),
-      '组',
-      '层号',
-    );
-    if (!formationIntervals.some((interval) => interval.name === formationGroup)) {
-      errors.push(`${row.name}：不存在模型要求的地层组“${formationGroup}”`);
+    const filePath = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(filePath);
+    } catch {
+      // 与旧路径经 workbookSheets 产生的「源文件不存在」文案一致。
+      errors.push(`${row.name}：源文件不存在`);
       continue;
     }
-    const curveSheet = context.actualSheets.get('measuredCurves') as string;
-    const matrix = sheetMatrix(context.workbook, curveSheet);
-    const headers = normalizeHeaders(matrix[0]);
-    const depthIndex = headers.indexOf('深度');
-    const featureIndexes = numFeats.map((feature) => [feature, headers.indexOf(feature)] as const);
-    const missing = featureIndexes.filter(([, index]) => index < 0).map(([feature]) => feature);
-    if (depthIndex < 0 || missing.length > 0) {
-      errors.push(`${row.name}：缺少模型推理曲线 ${missing.join('、') || '深度'}`);
-      continue;
+    const hash = createHash('sha256').update(buf).digest('hex');
+    const cacheKey = createHash('sha256')
+      .update(JSON.stringify([PREDICTION_SCOPE_SCHEMA_VERSION, hash, formationGroup, numFeats, window]))
+      .digest('hex');
+    let fragments = predictionScopeLruGet(cacheKey);
+    if (!fragments) {
+      try {
+        const raw = JSON.parse(
+          fs.readFileSync(path.join(PREDICTION_SCOPE_CACHE_DIR, `${cacheKey}.json`), 'utf8'),
+        ) as unknown;
+        if (Array.isArray(raw)) fragments = raw.map(String);
+      } catch {
+        /* 损坏条目 → 重算 */
+      }
     }
-    const depths: number[] = [];
-    let invalid = 0;
-    for (let index = 1; index < matrix.length; index++) {
-      const values = matrix[index] ?? [];
-      const depth = Number(values[depthIndex]);
-      if (!Number.isFinite(depth) || intervalValueAtDepth(formationIntervals, depth) !== formationGroup) continue;
-      depths.push(depth);
-      if (featureIndexes.some(([, featureIndex]) => {
-        const value = values[featureIndex];
-        return value == null || String(value).trim() === '' || !Number.isFinite(Number(value));
-      })) invalid++;
+    if (!fragments) {
+      fragments = computePredictionScopeFragments(row, buf, formationGroup, numFeats, window);
+      try {
+        fs.mkdirSync(PREDICTION_SCOPE_CACHE_DIR, { recursive: true });
+        fs.writeFileSync(path.join(PREDICTION_SCOPE_CACHE_DIR, `${cacheKey}.json`), JSON.stringify(fragments));
+        predictionScopeCacheWrites += 1;
+        if (predictionScopeCacheWrites % PREFLIGHT_CACHE_EVICT_EVERY === 0) {
+          evictStaleCacheDir(PREDICTION_SCOPE_CACHE_DIR, PREFLIGHT_CACHE_TTL_MS);
+        }
+      } catch {
+        /* 缓存写入失败不影响结果 */
+      }
     }
-    if (countWindows(depths, window, window) === 0) {
-      errors.push(`${row.name}：地层组“${formationGroup}”有效连续深度点不足窗口 ${window}`);
-    }
-    if (invalid > 0) {
-      errors.push(`${row.name}：地层组“${formationGroup}”内 ${invalid} 行模型曲线为空或非数值`);
-    }
+    predictionScopeLruPut(cacheKey, fragments);
+    for (const fragment of fragments) errors.push(`${row.name}${fragment}`); // 重新拼前缀 → 与旧文案逐字一致
   }
   return errors;
 }
@@ -1135,14 +1223,8 @@ export function preflightTraining(
     if (validationIds.size >= ids.length) errors.push('训练集至少需要保留 1 口井');
   }
   const rows = selectDatasetRows(ids, { project, completedOnly: true });
-  if (!dataOnly && config.trainingMode === 'manual_split') {
-    const coordinateResult = readTrainingCoordinates(project, ids);
-    errors.push(...coordinateResult.errors);
-  }
-  if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
-
-  // 缓存键：文件内容哈希 + 配置摘要 + Schema 版本 + 项目。
-  // 读一次文件：哈希与（缓存未命中时的）整本解析共用同一份字节（原先各读一次）。
+  // 读一次文件：哈希、（缓存未命中时的）整本解析与坐标校验共用同一份字节
+  // （原先手动划分模式下坐标校验会再各读一遍全文件）。
   const rowBuffers = new Map<number, Buffer>();
   const fileHashes = rows
     .map((r) => {
@@ -1156,6 +1238,11 @@ export function preflightTraining(
       }
     })
     .sort();
+  if (!dataOnly && config.trainingMode === 'manual_split') {
+    const coordinateResult = readTrainingCoordinates(project, ids, rowBuffers);
+    errors.push(...coordinateResult.errors);
+  }
+  if (rows.length !== ids.length) errors.push('部分数据不存在、项目不匹配或标注尚未完成');
   // 键只取预检真正读取的配置子集（见 preflightCacheKeyOf）：改模型超参不再击穿缓存。
   const keyMaterial = `${PRECHECK_SCHEMA_VERSION}|${project}|${fileHashes.join(',')}|${preflightCacheKeyOf(config, dataOnly)}`;
   const keyHash = createHash('sha256').update(keyMaterial).digest('hex');
@@ -1226,18 +1313,25 @@ const SNAPSHOT_STORE = path.join(ML_ROOT, 'snapshots');
 
 /** 内容寻址：返回 canonical 路径与 sha256；相同内容命中既有 canonical，不重复复制。 */
 export function ensureCanonicalSnapshot(sourcePath: string): { canonical: string; hash: string } {
+  // 读一次文件：哈希与（miss 时的）canonical 落盘共用同一份字节。
+  const bytes = fs.readFileSync(sourcePath);
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  return { canonical: ensureCanonicalFromHash(hash, bytes), hash };
+}
+
+/** 已持有文件字节与哈希时的 canonical 写入（调用方保证 hash 与 bytes 一致）。 */
+function ensureCanonicalFromHash(hash: string, bytes: Buffer): string {
   fs.mkdirSync(SNAPSHOT_STORE, { recursive: true });
-  const hash = sha256File(sourcePath);
   const canonical = path.join(SNAPSHOT_STORE, `${hash}.xlsx`);
   if (!fs.existsSync(canonical)) {
     // 原子写入：临时文件 → rename（引用建立前 canonical 即已就绪，§12.2.4）。
     const tmp = `${canonical}.${process.pid}.${Date.now()}.tmp`;
-    fs.copyFileSync(sourcePath, tmp);
+    fs.writeFileSync(tmp, bytes);
     try {
       fs.renameSync(tmp, canonical);
     } catch {
-      // 跨进程/并发竞争：rename 失败则回退直接复制，并清理临时文件。
-      if (!fs.existsSync(canonical)) fs.copyFileSync(sourcePath, canonical);
+      // 跨进程/并发竞争：rename 失败则直接写目标，并清理临时文件。
+      if (!fs.existsSync(canonical)) fs.writeFileSync(canonical, bytes);
       try {
         fs.unlinkSync(tmp);
       } catch {
@@ -1245,7 +1339,7 @@ export function ensureCanonicalSnapshot(sourcePath: string): { canonical: string
       }
     }
   }
-  return { canonical, hash };
+  return canonical;
 }
 
 /** 在任务输入目录建立到 canonical 的硬链接；不支持硬链接（跨文件系统）时回退复制。 */
@@ -1316,22 +1410,25 @@ export function migrateLegacySnapshots(): { migrated: number; skipped: number } 
 export function snapshotDatasets(
   rows: MlDatasetRow[],
   inputDir: string,
+  options: { wellNameById?: ReadonlyMap<number, string> } = {},
 ): Array<MlDatasetRow & { wellName: string; snapshotFile: string; fileHash: string }> {
   fs.mkdirSync(inputDir, { recursive: true });
   return rows.map((row) => {
     const source = path.join(DATA_DIR, 'danjing', path.basename(row.storedFile));
-    const { canonical, hash } = ensureCanonicalSnapshot(source); // §12.2 内容寻址去重
+    // 读一次源文件：哈希、canonical 落盘与井号提取共用同一份字节。
+    // 旧实现对每口井整本解析 XLSX 取井号（「测井曲线」数万行，单井约 1s，
+    // 19 口井训练/推理建任务时全部阻塞事件循环）——现在只在没有预检井号时
+    // 走轻量路径（先小表、最后才兜底测井曲线表），或由调用方直接传入井号。
+    const bytes = fs.readFileSync(source);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const canonical = ensureCanonicalFromHash(hash, bytes); // §12.2 内容寻址去重
     const target = path.join(inputDir, `${row.id}.xlsx`);
     linkSnapshot(canonical, target); // 硬链接：0 额外字节；跨 fs 回退复制
-    const workbook = XLSX.read(fs.readFileSync(target), { type: 'buffer', cellDates: false });
-    const wells = new Set<string>();
-    for (const sheetName of workbook.SheetNames) {
-      if (!matchSheetCategory(sheetName)) continue;
-      for (const well of collectWellNumbersFromMatrix(sheetMatrix(workbook, sheetName))) wells.add(well);
-    }
+    const override = options.wellNameById?.get(row.id);
+    const wellName = override ?? readWellNameLightweight(row, bytes, []) ?? row.name;
     return {
       ...row,
-      wellName: [...wells][0] ?? row.name,
+      wellName,
       snapshotFile: target,
       fileHash: hash,
     };

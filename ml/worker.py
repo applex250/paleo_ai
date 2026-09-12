@@ -22,17 +22,40 @@ POLL_SECONDS = float(os.environ.get("ML_POLL_SECONDS", "3"))
 HEARTBEAT_SECONDS = max(0.2, float(os.environ.get("ML_HEARTBEAT_SECONDS", "10")))
 
 
-def request_json(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+def request_json(
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    *,
+    retries: int = 2,
+) -> dict[str, Any]:
+    """调用平台内部接口。
+
+    瞬时网络错误（连接重置/超时等，非 HTTPError）自动重试：emit/heartbeat 的
+    一次网络抖动不该让数小时的训练任务整体失败；各端点也均可安全重放
+    （lease 事务化领租、complete 幂等注册、event 至多重播一条）。
+    HTTPError（4xx/5xx 业务响应）不重试，原样抛给调用方处理。
+    """
     data = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        BASE_URL + path,
-        data=data,
-        method=method,
-        headers={"Content-Type": "application/json", "X-ML-Token": TOKEN},
-    )
-    with urllib.request.urlopen(req, timeout=30) as response:
-        raw = response.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(
+            BASE_URL + path,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json", "X-ML-Token": TOKEN},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                raw = response.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - URLError/timeout/ConnectionError 等瞬时故障
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(min(2.0, 0.5 * (attempt + 1)))
+    raise last_exc  # type: ignore[misc]
 
 
 class JobRuntime:

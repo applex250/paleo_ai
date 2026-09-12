@@ -17,6 +17,7 @@ import {
   readTrainingCoordinates,
   assertQueueCapacity,
   cleanOrphanSnapshots,
+  linkSnapshot,
   selectDatasetRows,
   sha256File,
   snapshotDatasets,
@@ -221,8 +222,12 @@ function createTrainingJob(
   const rows = selectDatasetRows(datasetIds, { project, completedOnly: true });
   const id = randomUUID();
   const workspace = path.join(TRAINING_ROOT, id);
-  const datasets = snapshotDatasets(rows, path.join(workspace, 'input'));
+  // 预检已为每口井解析出井号（preflight.ok ⇒ wells 覆盖全部 rows），
+  // 快照阶段直接复用，无需再为取井号整本解析 XLSX。
   const wellById = new Map(preflight.wells.map((well) => [well.datasetId, well.wellName]));
+  const datasets = snapshotDatasets(rows, path.join(workspace, 'input'), {
+    wellNameById: wellById,
+  });
   persistTrainingJob(
     {
       name: name.trim() || `单井微相训练-${new Date().toISOString().slice(0, 10)}`,
@@ -336,13 +341,18 @@ function streamEvents(req: Request, res: Response, jobId: string): void {
     }
   };
   const send = (): void => {
-    const rows = db
-      .prepare(
-        `SELECT id, kind, event_json AS eventJson, created_at AS createdAt
-         FROM ml_job_events WHERE job_id = ? AND id > ? ORDER BY id ASC LIMIT 500`,
-      )
-      .all(jobId, lastId) as unknown as JobEventRow[];
-    writeRows(rows);
+    // 单次查询上限 500；抽干循环避免积压 >500 时剩余事件被扣留到下一次
+    // notifyJobEvent 才补发（长时间无新事件的场景会表现为「进度卡住」）。
+    for (;;) {
+      const rows = db
+        .prepare(
+          `SELECT id, kind, event_json AS eventJson, created_at AS createdAt
+           FROM ml_job_events WHERE job_id = ? AND id > ? ORDER BY id ASC LIMIT 500`,
+        )
+        .all(jobId, lastId) as unknown as JobEventRow[];
+      writeRows(rows);
+      if (rows.length < 500) break;
+    }
   };
   // 无游标的消费者（例如推理详情）只回放最近事件；带游标的训练详情仅接收增量。
   if (lastId === 0) writeRows(recentJobEvents(jobId));
@@ -481,7 +491,8 @@ export const trainingRouter = (): Router => {
         ? req.body.datasetIds.map(Number)
         : [];
       try {
-        assertQueueCapacity(req.user!.id, project, datasetIds.length); // plan §9.2
+        // 去重后再计数：重复 ID 不应放大「单任务输入数据集数」。
+        assertQueueCapacity(req.user!.id, project, new Set(datasetIds).size); // plan §9.2
       } catch (qe) {
         return res.status(429).json({ error: qe instanceof Error ? qe.message : String(qe) });
       }
@@ -632,16 +643,33 @@ export const trainingRouter = (): Router => {
       fileHash: string;
       snapshotFile: string;
     }>;
+    // 重试同样占用 GPU 队列，必须与新建任务一样过容量检查（plan §9.2），
+    // 否则反复重试可绕过每用户/每项目/全局活跃上限。
+    try {
+      assertQueueCapacity(
+        Number(original.createdBy),
+        String(original.project),
+        sourceDatasets.length,
+      );
+    } catch (qe) {
+      return res.status(429).json({ error: qe instanceof Error ? qe.message : String(qe) });
+    }
     const id = randomUUID();
     const workspace = path.join(TRAINING_ROOT, id);
     const inputDir = path.join(workspace, 'input');
     fs.mkdirSync(inputDir, { recursive: true });
     const datasets = sourceDatasets.map((dataset) => {
-      const snapshotFile = path.join(inputDir, `${dataset.id}.xlsx`);
-      fs.copyFileSync(dataset.snapshotFile, snapshotFile);
-      if (sha256File(snapshotFile) !== dataset.fileHash) {
+      if (!fs.existsSync(dataset.snapshotFile)) {
+        throw new Error(`重试源快照不存在：dataset ${dataset.id}（原任务工作区可能已被清理）`);
+      }
+      // 先校验源快照哈希，再硬链接到新任务输入目录（同 inode，0 复制字节；
+      // 不支持硬链接的文件系统回退复制）。原先「先复制再对副本重新哈希」
+      // 对每个快照多读一遍全文件，重试 19 口井时翻倍耗时。
+      if (sha256File(dataset.snapshotFile) !== dataset.fileHash) {
         throw new Error(`重试快照哈希不一致：dataset ${dataset.id}`);
       }
+      const snapshotFile = path.join(inputDir, `${dataset.id}.xlsx`);
+      linkSnapshot(dataset.snapshotFile, snapshotFile);
       return {
         id: dataset.id,
         name: dataset.wellName,
@@ -1311,6 +1339,18 @@ export const mlInternalRouter = (): Router => {
   router.post('/lease', (req, res) => {
     const workerId = String(req.body?.workerId ?? '').trim();
     if (!workerId) return res.status(400).json({ error: 'workerId required' });
+    // 空闲快速路径：每个 Worker 每 ML_POLL_SECONDS(默认 3s) 轮询一次，绝大多数轮询无任务。
+    // 原实现上来就 BEGIN IMMEDIATE 拿写锁——N 个空闲 Worker 也会持续与前端写请求
+    // （标注保存/心跳/任务状态更新）争抢 SQLite 单写者锁。先无锁探测，确有排队任务
+    // 才进入领租事务；探测与事务间的竞态由事务内的 `AND status='queued'` 条件兜底。
+    const hasQueued =
+      (db
+        .prepare(`SELECT 1 AS x FROM training_jobs WHERE status = 'queued' LIMIT 1`)
+        .get() as { x?: number } | undefined) != null ||
+      (db
+        .prepare(`SELECT 1 AS x FROM prediction_jobs WHERE status = 'queued' LIMIT 1`)
+        .get() as { x?: number } | undefined) != null;
+    if (!hasQueued) return res.json({ job: null });
     begin();
     try {
       const training = db
@@ -1383,9 +1423,12 @@ export const mlInternalRouter = (): Router => {
       const workerId = String(req.body?.workerId ?? '');
       const owned = findOwnedJob(req.params.id, workerId);
       const table = owned.kind === 'training' ? 'training_jobs' : 'prediction_jobs';
-      db.prepare(
+      // 终态保护：Worker 的心跳线程最长可在 complete/fail 之后仍滞留一次请求
+      //（close() 只 join 5s，urlopen 超时 30s）。没有该条件时，迟到心跳会把
+      // 已完成任务覆盖回训练中的 stage/progress。更新 0 行说明租约已失效 → 409。
+      const updated = db.prepare(
         `UPDATE ${table} SET lease_expires_at=?, stage=?, progress=?, updated_at=?
-         WHERE id=? AND worker_id=?`,
+         WHERE id=? AND worker_id=? AND status NOT IN ('completed','failed','canceled')`,
       ).run(
         leaseUntil(),
         String(req.body?.stage ?? owned.row.stage),
@@ -1394,6 +1437,7 @@ export const mlInternalRouter = (): Router => {
         req.params.id,
         workerId,
       );
+      if (updated.changes === 0) throw new Error('任务已结束或租约已失效，心跳不再受理');
       return res.json({ ok: true, cancelRequested: Boolean(owned.row.cancel_requested) });
     } catch (error) {
       return res.status(409).json({ error: String(error) });
@@ -1405,15 +1449,15 @@ export const mlInternalRouter = (): Router => {
       const workerId = String(req.body?.workerId ?? '');
       const owned = findOwnedJob(req.params.id, workerId);
       const stage = String(req.body?.stage ?? owned.row.stage);
-      const status = owned.row.cancel_requested
-        ? 'canceling'
-        : stageStatus(stage, owned.kind);
       const table = owned.kind === 'training' ? 'training_jobs' : 'prediction_jobs';
-      db.prepare(
+      // 终态保护：与 heartbeat 同因。迟到事件若照常执行，会把 completed/failed 任务
+      // 的 status 按 stage 重新写回运行态（模型已注册却被拉回 cross_validation）。
+      const updated = db.prepare(
         `UPDATE ${table} SET status=?, stage=?, progress=?, latest_message=?,
-         lease_expires_at=?, updated_at=? WHERE id=? AND worker_id=?`,
+         lease_expires_at=?, updated_at=?
+         WHERE id=? AND worker_id=? AND status NOT IN ('completed','failed','canceled')`,
       ).run(
-        status,
+        owned.row.cancel_requested ? 'canceling' : stageStatus(stage, owned.kind),
         stage,
         clampProgress(req.body?.progress ?? owned.row.progress),
         String(req.body?.message ?? owned.row.latest_message ?? ''),
@@ -1422,6 +1466,7 @@ export const mlInternalRouter = (): Router => {
         req.params.id,
         workerId,
       );
+      if (updated.changes === 0) throw new Error('任务已结束或租约已失效，事件不再受理');
       const event = { ...req.body };
       delete event.workerId;
       insertEvent(req.params.id, owned.kind, event);

@@ -48,12 +48,6 @@ RESISTIVITY_LOG10_COLS = ("RXO", "RT", "RD", "RS")
 # 噪音判定
 # ============================================================
 
-def _is_noise(x, vmin, vmax) -> bool:
-    if pd.isna(x):
-        return True
-    return (x < vmin) or (x > vmax)
-
-
 def _robust_mad(x: np.ndarray) -> float:
     x = x[np.isfinite(x)]
     if x.size == 0:
@@ -244,7 +238,10 @@ def denoise_one_table(df: pd.DataFrame, log_cols: Sequence[str],
             continue
         vmin, vmax = ranges[col]
         raw = df[col].to_numpy(dtype=float)
-        range_noise = np.array([_is_noise(x, vmin, vmax) for x in raw], dtype=bool)
+        # 越界噪音向量化（与 _is_noise 逐点等价：NaN→噪音；越界→噪音；
+        # 边界为 ±inf 时 inf 不算越界——NaN 参与比较为 False，需显式补 isnan）。
+        # 旧实现对每条曲线数万深度点跑逐点 Python 循环，单井慢数百毫秒。
+        range_noise = np.isnan(raw) | (raw < vmin) | (raw > vmax)
         spike_noise = np.zeros(len(raw), dtype=bool)
         if spike_cfg.get("enable", False) and litho is not None:
             spike_noise = _spike_flags(raw, litho, col, spike_cfg)
