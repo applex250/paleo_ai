@@ -123,8 +123,8 @@ const parseOnMainThread = (buf: ArrayBuffer, name: string): WellLogData => {
 // fileId → 在途加载 Promise：预览与编辑同时挂载同一文件时共享一次下载+解析。
 const inFlight = new Map<number, Promise<WellLogData>>();
 
-const loadWell = async (fileId: number, name: string, signal?: AbortSignal): Promise<WellLogData> => {
-  const res = await apiFetch(`/api/datasets/danjing/file?id=${fileId}`, { signal });
+const loadWell = async (fileId: number, name: string): Promise<WellLogData> => {
+  const res = await apiFetch(`/api/datasets/danjing/file?id=${fileId}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const buf = await res.arrayBuffer();
   // Worker 优先；启动失败（null）才回退主线程。Worker 运行期崩溃由 reject 上抛为错误态。
@@ -156,13 +156,12 @@ export function useWellLogData(fileId: number | null, name?: string): WellLogDat
     }
 
     let cancelled = false;
-    const controller = new AbortController();
     setLoading(true);
     setError(null);
     setData(null);
 
     const existing = inFlight.get(fileId);
-    const load = existing ?? loadWell(fileId, name ?? String(fileId), controller.signal);
+    const load = existing ?? loadWell(fileId, name ?? String(fileId));
     if (!existing) inFlight.set(fileId, load);
 
     load
@@ -181,9 +180,11 @@ export function useWellLogData(fileId: number | null, name?: string): WellLogDat
         if (inFlight.get(fileId) === load) inFlight.delete(fileId);
       });
 
+    // 不 abort 在途下载：in-flight Promise 会被后续挂载复用（StrictMode 双挂载、
+    // 预览/编辑同文件），绑定单次挂载的 signal 会让下一个消费者吃到 AbortError
+    // （「signal is aborted without reason」）。卸载只丢弃本次结果，下载完成后进 LRU 缓存。
     return () => {
       cancelled = true;
-      controller.abort(); // 切换文件时中止仍在途的下载
     };
   }, [fileId, name]);
 
