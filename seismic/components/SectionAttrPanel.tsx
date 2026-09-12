@@ -104,7 +104,7 @@ export default function SectionAttrPanel(props: SectionAttrPanelProps) {
   const selectCls = 'rounded border border-stone-300 bg-white px-1.5 py-1 text-xs w-full';
 
   return (
-    <div className="absolute top-2 right-2 z-20 w-72 max-h-[calc(100%-16px)] overflow-y-auto rounded-lg bg-white/95 backdrop-blur shadow-xl border border-stone-200 p-3 text-left space-y-2">
+    <div className="secattr absolute top-2 right-2 z-20 w-72 max-h-[calc(100%-16px)] overflow-y-auto rounded-lg bg-white/95 backdrop-blur shadow-xl border border-stone-200 p-3 text-left space-y-2">
       <strong className="text-sm text-oil-deep">
         {editing ? `剖面标注 #${editing.id}${editing.status === 'confirmed' ? '（已确认）' : ''}` : `新建剖面标注（${{ point: '点', line: '线', polygon: '面' }[tool]}）`}
       </strong>

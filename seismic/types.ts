@@ -19,7 +19,8 @@ export type SectionSel =
   | { kind: 'path'; points: Array<[number, number]> };
 
 export type ShapeTool = 'point' | 'line' | 'polygon';
-export type CanvasTool = ShapeTool | 'view' | 'roi';
+/** edit=顶点编辑：选中多边形拖顶点，公共边界联动，撤销/重做（仅标注模式）。 */
+export type CanvasTool = ShapeTool | 'view' | 'edit' | 'roi';
 
 /** 剖面标注存储行（GET /api/seismic/annotations）。 */
 export interface SeismicAnnotation {

@@ -275,9 +275,9 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
         )}
         {mode === 'edit' && (
           <div className="flex rounded overflow-hidden border border-stone-300">
-            {(['view', 'point', 'line', 'polygon', 'roi'] as const).map((k) => (
+            {(['view', 'edit', 'point', 'line', 'polygon', 'roi'] as const).map((k) => (
               <button key={k} type="button" className={segBtn(tool === k)} onClick={() => setTool(k)}>
-                {{ view: '查看', point: '点', line: '线', polygon: '面', roi: '完备区' }[k]}
+                {{ view: '查看', edit: '编辑', point: '点', line: '线', polygon: '面', roi: '完备区' }[k]}
               </button>
             ))}
           </div>
