@@ -4,8 +4,8 @@
 import { parentPort } from 'node:worker_threads';
 import path from 'node:path';
 import fs from 'node:fs';
-import { buildCube, CubeReader, sha1File } from './segyCore';
-import { kmeansSection, type KmeansOutcome } from './seismicKmeans';
+import { buildCube, CubeReader, sha1File } from './segyCore.ts';
+import { kmeansSection, type KmeansOutcome } from './seismicKmeans.ts';
 
 export interface ParseMsg {
   type: 'parse';

@@ -2,7 +2,7 @@
 // 移植自 PaleolithoSystem backend/app/cluster.py：特征 = raw/amp/freq/cont 标准化向量，
 // kmeans++ 初始化 + 子采样 6 万点拟合 + 全图分块预测；逐类统计 + 观察属性建议词
 // （高/中/低振幅、高频/中频/低频、连续/较连续/断续），供前端「圈相」预填。
-import { computeAttr } from './seismicAttr';
+import { computeAttr } from './seismicAttr.ts';
 import type { Section2D } from './segyCore';
 
 export interface KmeansSuggest {

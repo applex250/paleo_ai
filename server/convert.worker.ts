@@ -1,5 +1,5 @@
 import { parentPort, threadId } from 'node:worker_threads';
-import { convertCore, type SourceFormat } from './convertCore';
+import { convertCore, type SourceFormat } from './convertCore.ts';
 
 // worker 线程入口（由主线程 runConvert 每次请求 new 一个，跑完 terminate）
 console.log('[worker] started tid', threadId);

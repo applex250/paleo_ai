@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { preflightXlsxZip } from './zipPreflight';
+import { preflightXlsxZip } from './zipPreflight.ts';
 import {
   REQUIRED_SHEET_CATEGORIES,
   OPTIONAL_SHEET_CATEGORIES,
@@ -11,7 +11,7 @@ import {
   missingRequiredHeaders,
   normalizeHeaders,
   type SheetCategory,
-} from '../shared/wellWorkbookSchema';
+} from '../shared/wellWorkbookSchema.ts';
 
 /** 导入源格式（扩展名已在路由层规范化为小写）。 */
 export type SourceFormat = 'xls' | 'xlsx';
