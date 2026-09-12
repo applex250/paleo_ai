@@ -46,3 +46,4 @@ ml/data/
 *.njsproj
 *.sln
 *.sw?
+.tmp-e2e/

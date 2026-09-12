@@ -65,7 +65,9 @@ export default function SectionCanvas(props: SectionCanvasProps) {
   const kmSrc = useMemo(() => (km ? renderLabelsToCanvas(km) : null), [km]);
 
   const plotW = size.w - AXIS_LEFT - 74;
-  const plotH = size.h - AXIS_TOP;
+  // 剖面铺满整个容器高度：横轴（标题+道号刻度）不再占用独立的 40px 预留条，
+  // 改为叠加绘制在剖面上方（半透明白底），对齐单井预览的满幅观感。
+  const plotH = size.h;
   const isPath = sel.kind === 'path';
   const geom = useMemo(() => makePanelGeom(panel, win, plotW, plotH), [panel, win, plotW, plotH]);
   const { colToTrace, traceToCol, rowToMs, msToRow, colToPx, rowToPx, pxToCol, pxToRow } = geom;
@@ -269,20 +271,7 @@ export default function SectionCanvas(props: SectionCanvasProps) {
       : `Xline ${(sel as { pos: number }).pos} — Inline →`;
 
   return (
-    <>
-      <svg className="block" width={size.w} height={AXIS_TOP}>
-        <text x={AXIS_LEFT + 4} y={12} className="fill-stone-500" fontSize={11}>{axisTitle}</text>
-        {traceTicks.map((t) => {
-          const x = AXIS_LEFT + colToPx(traceToCol(t));
-          return x >= AXIS_LEFT && x <= size.w ? (
-            <g key={t}>
-              <line x1={x} y1={AXIS_TOP - 8} x2={x} y2={AXIS_TOP} stroke="#888" />
-              <text x={x} y={AXIS_TOP - 12} textAnchor="middle" className="fill-stone-500" fontSize={10}>{t}</text>
-            </g>
-          ) : null;
-        })}
-      </svg>
-      <div className="flex">
+    <div className="flex">
         <svg className="block shrink-0" width={AXIS_LEFT} height={plotH}>
           {msTicks.map((t) => {
             const y = rowToPx(msToRow(t));
@@ -310,6 +299,20 @@ export default function SectionCanvas(props: SectionCanvasProps) {
               onCrosshair?.(null);
             }}
           />
+          {/* 顶部横轴：叠加在剖面上（半透明白底条），不再预留独立条带 */}
+          <svg className="absolute top-0 left-0 pointer-events-none" width={plotW} height={AXIS_TOP}>
+            <rect x={0} y={0} width={plotW} height={AXIS_TOP - 10} fill="rgba(255,255,255,.86)" />
+            <text x={4} y={12} className="fill-stone-500" fontSize={11}>{axisTitle}</text>
+            {traceTicks.map((t) => {
+              const x = colToPx(traceToCol(t));
+              return x >= 0 && x <= plotW ? (
+                <g key={t}>
+                  <line x1={x} y1={AXIS_TOP - 18} x2={x} y2={AXIS_TOP - 8} stroke="#888" />
+                  <text x={x} y={AXIS_TOP - 21} textAnchor="middle" className="fill-stone-500" fontSize={10}>{t}</text>
+                </g>
+              ) : null;
+            })}
+          </svg>
           <svg className="absolute inset-0 pointer-events-none" width={plotW} height={plotH}>
             {/* 已存完备区 */}
             {shapes.filter((a) => a.kind === 'roi').map((a) => {
@@ -377,9 +380,9 @@ export default function SectionCanvas(props: SectionCanvasProps) {
               </g>
             )}
           </svg>
-          {/* HUD */}
+          {/* HUD（置于横轴叠加条之下，避免遮挡标题/刻度） */}
           {cursor && hudText && (
-            <div className="absolute top-1 left-1 rounded bg-black/55 text-emerald-300 text-[11px] px-2 py-0.5 pointer-events-none whitespace-nowrap">
+            <div className="absolute left-1 top-[44px] rounded bg-black/55 text-emerald-300 text-[11px] px-2 py-0.5 pointer-events-none whitespace-nowrap">
               {hudText}
             </div>
           )}
@@ -415,6 +418,5 @@ export default function SectionCanvas(props: SectionCanvasProps) {
         </div>
         <Colorbar panel={panel} cmap={cmap ?? defaultCmap(panel.signed)} h={plotH} />
       </div>
-    </>
   );
 }
