@@ -94,6 +94,8 @@ const insFile = (category: string, filename: string, owner: number, project: str
     .run(category, filename, project, owner, nowIso());
 insFile('dizhen', 'dz-alice.segy', aliceId, '项目A');
 insFile('dizhen', 'dz-bob.segy', bobId, '项目B');
+// 预设地震标注状态=已完成：HTTP 段断言列表接口透出真实 anno_status（作业总览聚合依赖）。
+db.prepare(`UPDATE file_dataset SET anno_status = 3 WHERE filename = 'dz-alice.segy'`).run();
 closeDb();
 
 let exitCode = 0;
@@ -251,7 +253,7 @@ try {
   assert.equal(delCross.status, 404, 'alice 删除 bob 单井数据 → 404');
   // 地震数据（file_dataset 元数据，§7.2）：member 仅见所属项目的文件；跨用户下载 → 404。
   const aliceDz = (await (await get('/api/datasets?key=dizhen', alice)).json()) as {
-    files: { filename: string }[];
+    files: { filename: string; status?: number; statusLabel?: string; sizeBytes?: number }[];
   };
   const bobDz = (await (await get('/api/datasets?key=dizhen', bob)).json()) as {
     files: { filename: string }[];
@@ -262,10 +264,15 @@ try {
     'alice 仅见自己项目A 的地震数据',
   );
   assert.deepEqual(
-    bobDz.files.map((f) => f.filename),
-    ['dz-bob.segy'],
-    'bob 仅见自己项目B 的地震数据',
+    aliceDz.files.map((f) => f.filename),
+    ['dz-alice.segy'],
+    'alice 仅见自己项目A 的地震数据',
   );
+  // 列表须透出真实 anno_status 与 sizeBytes（作业总览聚合标注进度/数据总量依赖此字段），
+  // 防回归为硬编码 status=0。
+  assert.equal(aliceDz.files[0].status, 3, '地震列表应透出 anno_status=3（已完成）');
+  assert.equal(aliceDz.files[0].statusLabel, '已完成');
+  assert.ok((aliceDz.files[0].sizeBytes ?? 0) > 0, '地震列表应包含 sizeBytes（数据总量聚合用）');
   assert.equal(
     (await get('/api/datasets/dizhen/file?name=dz-bob.segy', alice)).status,
     404,

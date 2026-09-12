@@ -8,8 +8,51 @@ import {
   formatBytes,
   formatRelativeTime,
   formatLoadedTime,
+  type AnnoProgress,
   type DashboardOverview,
 } from '../services/dashboard';
+
+// 标注进度分段（对齐 STATUS_STYLE 的四态语义与配色）
+const ANNO_SEGMENTS: Array<{ key: keyof Omit<AnnoProgress, 'total' | 'doneRate'>; label: string; color: string }> = [
+  { key: 'raw', label: '原始', color: '#CBD5E1' },
+  { key: 'unfinished', label: '未完成', color: '#EAB308' },
+  { key: 'working', label: '工作中', color: '#0066CC' },
+  { key: 'done', label: '已完成', color: '#16A34A' },
+];
+
+const ANNO_TYPES: Array<{ key: 'danjing' | 'dizhen' | 'qiepian'; label: string; note?: string }> = [
+  { key: 'danjing', label: '单井数据' },
+  { key: 'dizhen', label: '地震数据' },
+  { key: 'qiepian', label: '切片数据', note: '切片标注能力尚未接入，全部为原始状态' },
+];
+
+const AnnoProgressColumn: React.FC<{ label: string; note?: string; progress: AnnoProgress }> = ({ label, note, progress }) => (
+  <div className="px-5 first:pl-0">
+    <div className="flex items-baseline justify-between">
+      <p className="text-sm font-bold text-oil-ink">{label}</p>
+      <p className="text-xs text-stone-500">
+        已完成 <span className="font-bold text-oil-ink oil-num">{progress.done}</span>/{progress.total}
+        {progress.total > 0 && <span className="ml-1.5 text-emerald-700 oil-num">{Math.round(progress.doneRate * 100)}%</span>}
+      </p>
+    </div>
+    <div className="mt-3 h-2.5 rounded-full overflow-hidden flex bg-slate-100">
+      {ANNO_SEGMENTS.map((seg) => {
+        const count = progress[seg.key];
+        if (count === 0) return null;
+        return <div key={seg.key} style={{ width: `${(count / Math.max(progress.total, 1)) * 100}%`, backgroundColor: seg.color }} />;
+      })}
+    </div>
+    <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1.5">
+      {ANNO_SEGMENTS.map((seg) => (
+        <span key={seg.key} className="text-xs text-stone-500 flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full" style={{ backgroundColor: seg.color }} />
+          {seg.label} <span className="text-oil-ink oil-num">{progress[seg.key]}</span>
+        </span>
+      ))}
+    </div>
+    {note && <p className="mt-2 text-[11px] text-stone-400">{note}</p>}
+  </div>
+);
 
 const Dashboard: React.FC = () => {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
@@ -35,7 +78,8 @@ const Dashboard: React.FC = () => {
   const metrics = overview
     ? [
         ['活跃任务', String(overview.activeJobs), `训练 ${overview.activeTraining} · 预测 ${overview.activePrediction}`, Activity],
-        ['数据总量', formatBytes(overview.datasetBytes), `${overview.datasetFileCount} 个文件（单井 ${overview.datasetCountByType.danjing} · 地震 ${overview.datasetCountByType.dizhen} · 切片 ${overview.datasetCountByType.qiepian}）`, Database],
+        ['数据总量', formatBytes(overview.datasetBytes),
+          `共 ${overview.datasetFileCount} 个文件（单井 ${overview.datasetCountByType.danjing} · 推理结果 ${overview.datasetResultCount}（${formatBytes(overview.datasetResultBytes)}）· 地震 ${overview.datasetCountByType.dizhen} · 切片 ${overview.datasetCountByType.qiepian}）`, Database],
         ['任务总数', String(overview.totalJobs), `训练 ${overview.totalTraining} · 预测 ${overview.totalPrediction} · 近 7 日新增 ${overview.newJobsLast7Days}`, ListChecks],
         ['已上线模型', String(overview.deployedModels), `共 ${overview.totalModels} 个模型版本`, Layers],
       ]
@@ -151,6 +195,22 @@ const Dashboard: React.FC = () => {
             )}
           </div>
         </article>
+      </section>
+
+      <section className="oil-surface p-7">
+        <div className="flex justify-between items-center mb-6">
+          <div><h2 className="oil-section-title">数据标注进度</h2><p className="text-xs text-stone-400 mt-2">三类数据的标注状态分布（单井四级状态机 · 地震相剖面标注 · 切片）</p></div>
+          <Link to="/annotation" className="text-sm text-oil-red font-medium flex items-center gap-1">去标注 <ArrowUpRight size={16} /></Link>
+        </div>
+        {overview ? (
+          <div className="grid grid-cols-3 divide-x divide-oil-border">
+            {ANNO_TYPES.map(({ key, label, note }) => (
+              <AnnoProgressColumn key={key} label={label} note={note} progress={overview.annoProgress[key]} />
+            ))}
+          </div>
+        ) : (
+          <p className="text-sm text-stone-400">加载中…</p>
+        )}
       </section>
 
       <section className="oil-surface p-7">

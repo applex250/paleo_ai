@@ -18,6 +18,8 @@ export interface DatasetFile {
   name: string;
   sizeText: string;
   sizeBytes?: number;
+  /** 标注状态（0原始/1未完成/2工作中/3已完成）；地震来自 anno_status，切片暂无标注流程。 */
+  status?: number;
 }
 
 export interface RecentActivity {
@@ -44,6 +46,16 @@ export interface StatusBucket {
   count: number;
 }
 
+/** 单个数据类型的标注进度：各状态数量 + 已完成率（无数据时 doneRate 为 0）。 */
+export interface AnnoProgress {
+  total: number;
+  raw: number;
+  unfinished: number;
+  working: number;
+  done: number;
+  doneRate: number;
+}
+
 export interface DashboardOverview {
   loadedAt: string;
   activeJobs: number;
@@ -56,12 +68,33 @@ export interface DashboardOverview {
   datasetBytes: number;
   datasetFileCount: number;
   datasetCountByType: { danjing: number; dizhen: number; qiepian: number };
+  /** 单井「推理结果」数据集（完成的推理任务登记回 danjing 的结果工作簿）数量与体积。 */
+  datasetResultCount: number;
+  datasetResultBytes: number;
+  /** 三类数据的标注进度（单井状态机 / 地震 anno_status / 切片暂无标注恒为原始）。 */
+  annoProgress: { danjing: AnnoProgress; dizhen: AnnoProgress; qiepian: AnnoProgress };
   deployedModels: number;
   totalModels: number;
   trend7d: TrendPoint[];
   statusDist: StatusBucket[];
   recent: RecentActivity[];
 }
+
+const annoProgressOf = (files: DatasetFile[]): AnnoProgress => {
+  const counts = { raw: 0, unfinished: 0, working: 0, done: 0 };
+  for (const f of files) {
+    const s = f.status ?? 0;
+    if (s === 3) counts.done += 1;
+    else if (s === 2) counts.working += 1;
+    else if (s === 1) counts.unfinished += 1;
+    else counts.raw += 1;
+  }
+  return {
+    total: files.length,
+    ...counts,
+    doneRate: files.length ? counts.done / files.length : 0,
+  };
+};
 
 const json = async <T>(response: Response): Promise<T> => {
   const data = (await response.json()) as T & { error?: string; errors?: string[] };
@@ -72,9 +105,11 @@ const json = async <T>(response: Response): Promise<T> => {
   return data;
 };
 
-const fetchDatasets = async (key: string): Promise<DatasetFile[]> => {
+const fetchDatasets = async (key: string, usage?: string): Promise<DatasetFile[]> => {
+  const qs = new URLSearchParams({ key });
+  if (usage) qs.set('usage', usage);
   const data = await json<{ files: DatasetFile[] }>(
-    await apiFetch(`/api/datasets?key=${encodeURIComponent(key)}`),
+    await apiFetch(`/api/datasets?${qs.toString()}`),
   );
   return Array.isArray(data.files) ? data.files : [];
 };
@@ -147,7 +182,9 @@ const buildRecent = (training: TrainingJob[], prediction: PredictionJob[]): Rece
 };
 
 export const fetchDashboardOverview = async (): Promise<DashboardOverview> => {
-  const [trainingRes, predictionRes, danjing, dizhen, qiepian, deployedRes, allModelsRes] =
+  // 单井需拉两份：training（训练语料，标注进度按它统计）+ prediction_result
+  // （完成的推理任务登记回 danjing 的结果工作簿——数据总量必须计入，否则越推理漏得越多）。
+  const [trainingRes, predictionRes, danjing, danjingResults, dizhen, qiepian, deployedRes, allModelsRes] =
     await Promise.all([
       json<{ jobs: TrainingJob[]; total: number }>(
         await apiFetch('/api/training/jobs?limit=500'),
@@ -156,6 +193,7 @@ export const fetchDashboardOverview = async (): Promise<DashboardOverview> => {
         await apiFetch('/api/prediction/jobs?limit=500'),
       ),
       fetchDatasets('danjing'),
+      fetchDatasets('danjing', 'prediction_result'),
       fetchDatasets('dizhen'),
       fetchDatasets('qiepian'),
       json<{ total: number }>(await apiFetch('/api/models?deployed=1&limit=1')),
@@ -171,7 +209,9 @@ export const fetchDashboardOverview = async (): Promise<DashboardOverview> => {
     prediction.filter((j) => now - new Date(j.createdAt).getTime() < sevenDaysMs).length;
   const activeTraining = training.filter((j) => !TERMINAL_STATUSES.has(j.status)).length;
   const activePrediction = prediction.filter((j) => !TERMINAL_STATUSES.has(j.status)).length;
-  const allFiles = [...danjing, ...dizhen, ...qiepian];
+  const datasetResultBytes = danjingResults.reduce((sum, f) => sum + (f.sizeBytes ?? 0), 0);
+  // 总量含推理结果副本；标注进度只按训练语料统计（推理结果由模型生成，非人工标注）。
+  const allFiles = [...danjing, ...danjingResults, ...dizhen, ...qiepian];
 
   return {
     loadedAt: new Date().toISOString(),
@@ -185,6 +225,13 @@ export const fetchDashboardOverview = async (): Promise<DashboardOverview> => {
     datasetBytes: allFiles.reduce((sum, f) => sum + (f.sizeBytes ?? 0), 0),
     datasetFileCount: allFiles.length,
     datasetCountByType: { danjing: danjing.length, dizhen: dizhen.length, qiepian: qiepian.length },
+    datasetResultCount: danjingResults.length,
+    datasetResultBytes,
+    annoProgress: {
+      danjing: annoProgressOf(danjing),
+      dizhen: annoProgressOf(dizhen),
+      qiepian: annoProgressOf(qiepian),
+    },
     deployedModels: deployedRes.total ?? 0,
     totalModels: allModelsRes.total ?? 0,
     trend7d: buildTrend(training, prediction),

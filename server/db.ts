@@ -860,8 +860,11 @@ export interface FileDatasetMeta {
   name: string;
   ext: string;
   sizeText: string;
+  /** 字节数（作业总览聚合数据总量用；与单井 FileMeta 对齐）。 */
+  sizeBytes: number;
   date: string;
-  status: number; // 文件型数据集无标注状态机，统一为 0（原始）
+  /** 标注状态（0原始/1未完成/2工作中/3已完成）：地震走 anno_status 状态机；切片暂无标注流程，恒为 0。 */
+  status: number;
   statusLabel?: string;
   project?: string;
 }
@@ -869,7 +872,8 @@ export interface FileDatasetMeta {
 export const listFileDatasets = (category: string, s: DanjingAccessScope): FileDatasetMeta[] => {
   const { sql, params } = fileScopeSql(s);
   const rows = cachedPrepare(
-    `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt
+    `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt,
+            anno_status AS annoStatus
      FROM file_dataset WHERE category = ?${sql} ORDER BY id DESC`,
   )
     .all(category, ...params) as Array<{
@@ -878,18 +882,23 @@ export const listFileDatasets = (category: string, s: DanjingAccessScope): FileD
     project: string | null;
     sizeBytes: number;
     createdAt: string;
+    annoStatus: number | null;
   }>;
-  return rows.map((r) => ({
-    id: r.id,
-    filename: r.filename,
-    name: r.filename.replace(/\.[^.]+$/, ''),
-    ext: r.filename.includes('.') ? (r.filename.split('.').pop() as string).toLowerCase() : '',
-    sizeText: formatBytes(r.sizeBytes || 0),
-    date: r.createdAt,
-    status: 0,
-    statusLabel: '原始',
-    project: r.project ?? undefined,
-  }));
+  return rows.map((r) => {
+    const status = r.annoStatus ?? 0;
+    return {
+      id: r.id,
+      filename: r.filename,
+      name: r.filename.replace(/\.[^.]+$/, ''),
+      ext: r.filename.includes('.') ? (r.filename.split('.').pop() as string).toLowerCase() : '',
+      sizeText: formatBytes(r.sizeBytes || 0),
+      sizeBytes: r.sizeBytes || 0,
+      date: r.createdAt,
+      status,
+      statusLabel: STATUS_LABEL[status] ?? '原始',
+      project: r.project ?? undefined,
+    };
+  });
 };
 
 /** 返回文件名（若存在且范围内），否则 null（→404，不泄露存在性）。 */
