@@ -698,15 +698,28 @@ export const apiKeyMgmtRouter = (): Router => {
       revokedAt: string | null;
       key: string;
     }>;
-    const stmt24 = db.prepare(
-      'SELECT COUNT(*) AS c FROM api_usage_log WHERE api_key_id = ? AND created_at >= ?',
-    );
-    const stmtAll = db.prepare('SELECT COUNT(*) AS c FROM api_usage_log WHERE api_key_id = ?');
+    // 两次聚合查询替代逐密钥 COUNT（旧实现每个密钥 2 条 SQL；admin 视图含全部用户密钥时放大明显）。
+    const countsAll = new Map<number, number>();
+    for (const r of db
+      .prepare(
+        'SELECT api_key_id AS k, COUNT(*) AS c FROM api_usage_log WHERE api_key_id IS NOT NULL GROUP BY api_key_id',
+      )
+      .all() as Array<{ k: number; c: number }>) {
+      countsAll.set(r.k, r.c);
+    }
+    const counts24 = new Map<number, number>();
+    for (const r of db
+      .prepare(
+        'SELECT api_key_id AS k, COUNT(*) AS c FROM api_usage_log WHERE api_key_id IS NOT NULL AND created_at >= ? GROUP BY api_key_id',
+      )
+      .all(cutoff) as Array<{ k: number; c: number }>) {
+      counts24.set(r.k, r.c);
+    }
     const keys = rows.map((r) => ({
       ...r,
       revoked: Boolean(r.revokedAt),
-      callCount: (stmtAll.get(r.id) as { c: number }).c,
-      callCount24h: (stmt24.get(r.id, cutoff) as { c: number }).c,
+      callCount: countsAll.get(r.id) ?? 0,
+      callCount24h: counts24.get(r.id) ?? 0,
     }));
     return res.json({ keys });
   });

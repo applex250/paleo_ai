@@ -56,15 +56,26 @@ function matrixToSheet(matrix: Matrix): XLSX.WorkSheet {
   return XLSX.utils.aoa_to_sheet(matrix.length ? matrix : [['']]);
 }
 
-/** 从现有 sheet 解析井号；失败则回退 wellName。 */
+/** 从现有 sheet 解析井号；失败则回退 wellName。
+ *  井号在同一口井的所有道里一致——按体积从小到大尝试（小道表几行；「测井曲线」
+ *  数万行、单次 sheet_to_json 约 100ms，只作最后兜底）。矩阵缓存避免同表二次转换。 */
 function resolveWellNo(wb: XLSX.WorkBook, fallback: string): string {
-  const prefer = ['测井曲线', '岩性道', '岩性剖面', '文本道', '微相', '离散曲线'];
+  const prefer = ['岩性道', '岩性剖面', '文本道', '微相', '离散曲线', '测井曲线'];
   const names = [
     ...prefer.filter((n) => wb.SheetNames.includes(n)),
     ...wb.SheetNames.filter((n) => !prefer.includes(n) && n !== OPS_SHEET),
   ];
+  const matrixCache = new Map<string, Matrix>();
+  const matrixOf = (sn: string): Matrix => {
+    let m = matrixCache.get(sn);
+    if (!m) {
+      m = sheetToMatrix(wb.Sheets[sn]);
+      matrixCache.set(sn, m);
+    }
+    return m;
+  };
   for (const sn of names) {
-    const m = sheetToMatrix(wb.Sheets[sn]);
+    const m = matrixOf(sn);
     if (m.length < 2) continue;
     const h = headerOf(m);
     const wIdx = h.indexOf('井号');
@@ -75,7 +86,7 @@ function resolveWellNo(wb: XLSX.WorkBook, fallback: string): string {
     }
   }
   for (const sn of names) {
-    const m = sheetToMatrix(wb.Sheets[sn]);
+    const m = matrixOf(sn);
     if (m.length < 2) continue;
     const v = m[1]?.[0];
     if (v != null && String(v).trim() && String(v).trim() !== '井号') return String(v).trim();
@@ -575,6 +586,10 @@ function applyDelete(wb: XLSX.WorkBook, op: IntervalOpIn): void {
     }
     const wSheet = createRec.writeSheet;
     const wRow = Number(createRec.writeRow);
+    // 跨表路径的搜索目标：create 记录写入的表（与 loc 不同时打开该表）。
+    // 行号漂移后的兜底搜索也必须落在该表上——旧代码误用 loc（类型默认表），
+    // 轻则报「未找到」，重则误删默认表中的同深度同名行。
+    let searchLoc: SheetLoc = loc;
     if (wSheet && Number.isFinite(wRow) && wRow >= 1) {
       if (wSheet !== loc.sheet) {
         // 写在不同 sheet：打开该 sheet
@@ -591,11 +606,10 @@ function applyDelete(wb: XLSX.WorkBook, op: IntervalOpIn): void {
               : h.indexOf('名称');
         if (topIdx < 0 || botIdx < 0 || nameIdx < 0) throw new Error('写入表缺关键列');
         const alt: SheetLoc = { sheet: wSheet, matrix: m, header: h, topIdx, botIdx, nameIdx };
+        searchLoc = alt;
         if (rowMatches(alt, wRow, op.top, op.bottom, name, kind)) {
           deleteRowAt(alt, wRow);
           setSheet(wb, wSheet, alt.matrix);
-          originSheet = wSheet;
-          originRow = wRow;
           recordOp(wb, {
             operationId: op.operationId,
             action: 'delete',
@@ -603,8 +617,8 @@ function applyDelete(wb: XLSX.WorkBook, op: IntervalOpIn): void {
             top: op.top,
             bottom: op.bottom,
             name,
-            originSheet,
-            originRow,
+            originSheet: wSheet,
+            originRow: wRow,
             originOperationId,
           });
           return;
@@ -615,12 +629,13 @@ function applyDelete(wb: XLSX.WorkBook, op: IntervalOpIn): void {
         originRow = wRow;
       }
     }
-    // 行号漂移：按 top/bottom/name 精确搜；多条时取第一条（同名同深重复时优先用 writeRow 已处理）
+    // 行号漂移：在 create 实际写入的表内按 top/bottom/name 精确搜；多条时取第一条
+    //（同名同深重复时优先用 writeRow 已处理）。
     if (rowIdx < 0) {
-      const hits = findMatchingRows(loc, op.top, op.bottom, name, kind);
+      const hits = findMatchingRows(searchLoc, op.top, op.bottom, name, kind);
       if (hits.length === 0) throw new Error('未找到 originOperationId 对应的数据行');
       rowIdx = hits[0];
-      originSheet = loc.sheet;
+      originSheet = searchLoc.sheet;
       originRow = rowIdx;
     }
   } else if (target?.sheet != null && target.sheet !== '' && target.row != null && Number.isFinite(Number(target.row))) {

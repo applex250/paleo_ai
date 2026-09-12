@@ -156,18 +156,24 @@ export const adminRouter = (): Router => {
 
   // POST /api/admin/users/:id/reset-password  { newPassword }
   r.post('/users/:id/reset-password', async (req, res) => {
-    const id = Number(req.params.id);
-    const target = findUserById(id);
-    if (!target) return res.status(404).json({ error: '用户不存在' });
-    const { newPassword } = (req.body ?? {}) as { newPassword?: string };
-    const pErr = validatePassword(String(newPassword ?? ''));
-    if (pErr) return res.status(400).json({ error: pErr });
-    cachedPrepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-      await hashPassword(String(newPassword)),
-      id,
-    );
-    deleteUserSessions(id); // 重置密码后强制全部重新登录
-    return res.json({ ok: true });
+    try {
+      const id = Number(req.params.id);
+      const target = findUserById(id);
+      if (!target) return res.status(404).json({ error: '用户不存在' });
+      const { newPassword } = (req.body ?? {}) as { newPassword?: string };
+      const pErr = validatePassword(String(newPassword ?? ''));
+      if (pErr) return res.status(400).json({ error: pErr });
+      cachedPrepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+        await hashPassword(String(newPassword)),
+        id,
+      );
+      deleteUserSessions(id); // 重置密码后强制全部重新登录
+      return res.json({ ok: true });
+    } catch (e) {
+      // 异步 handler 的 reject 不会被 Express 4 捕获，兜底转 500 防unhandledRejection 退出进程。
+      console.error('[admin] reset-password 异常:', e);
+      return res.status(500).json({ error: '重置密码失败，请稍后重试' });
+    }
   });
 
   // ---- 邀请码 ----

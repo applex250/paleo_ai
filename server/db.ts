@@ -913,6 +913,15 @@ export const addFileDataset = (
   ).run(category, filename, project, createdBy, sizeBytes, new Date().toISOString());
 };
 
+/**
+ * 地震体缓存 reader 的 fd 释放回调（由 seismic.ts 模块加载时注册，避免 db↔seismic
+ * 运行时循环依赖）。Windows 不允许删除被占用文件：删除缓存目录前必须先关 fd。
+ */
+let cubeCacheCloser: ((sha1: string) => void) | null = null;
+export const registerCubeCacheCloser = (fn: (sha1: string) => void): void => {
+  cubeCacheCloser = fn;
+};
+
 /** 删除文件型数据集（范围内）；返回文件名或 null（不存在/无权 →404）。
  *  地震数据删除时级联清理解析记录、剖面标注与体缓存目录（地震相功能 §6）。 */
 export const deleteFileDatasetScoped = (
@@ -932,6 +941,8 @@ export const deleteFileDatasetScoped = (
     for (const c of cubes) {
       if (c.sha1) {
         try {
+          // 先释放 CubeReader 持有的 fd，否则 Windows 上 rmSync 删不掉被占用文件。
+          cubeCacheCloser?.(path.basename(c.sha1));
           fs.rmSync(path.join(DATA_DIR, 'seismic-cache', path.basename(c.sha1)), {
             recursive: true,
             force: true,

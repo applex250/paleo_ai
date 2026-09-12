@@ -191,6 +191,18 @@ app.get('/api/datasets', (req, res) => {
 
 // GET /api/datasets/danjing/:id/summary  —— 服务端解析摘要（plan §13.3）：浏览器预览不下载/解析完整 XLSX。
 // 返回 井号、曲线列、深度范围、行数；鉴权 + RBAC scope 同下载。
+// 两级加速：
+// 1) 内存缓存按 (id, mtime, size) 失效——标注保存/区间写入都会改 mtime，自动失效；
+//    前端每次打开同一文件不再重复整本解析（单文件约 0.5-2s 的同步 CPU）。
+// 2) miss 时精读：`sheets: []` 只拿表名，再仅解析「测井曲线」一张表——摘要不需要其余
+//    四张道表的单元格反序列化（与 mlCore 的坐标/井号轻量读取同一手法）。
+interface DanjingSummaryCacheEntry {
+  key: string;
+  payload: Record<string, unknown>;
+}
+const danjingSummaryLru = new Map<number, DanjingSummaryCacheEntry>(); // datasetId → entry（插入序即 LRU 序）
+const DANJING_SUMMARY_LRU_MAX = 32;
+
 app.get('/api/datasets/danjing/:id/summary', async (req, res) => {
   const idRaw = req.params.id;
   if (!/^\d+$/.test(idRaw)) return send(res, 400, { error: 'invalid id' });
@@ -198,15 +210,38 @@ app.get('/api/datasets/danjing/:id/summary', async (req, res) => {
   const file = getDanjingFileScoped(Number(idRaw), toDanjingAccessScope(scope));
   if (!file) return send(res, 404, { error: '记录不存在' }); // 不存在/无权 → 404
   const fp = path.join(DATA_DIR, 'danjing', path.basename(file));
-  if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) return send(res, 404, { error: '文件不存在' });
+  let statKey: string;
+  try {
+    const st = fs.statSync(fp);
+    if (!st.isFile()) return send(res, 404, { error: '文件不存在' });
+    statKey = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return send(res, 404, { error: '文件不存在' });
+  }
+  const datasetId = Number(idRaw);
+  const cached = danjingSummaryLru.get(datasetId);
+  if (cached && cached.key === statKey) {
+    // 触碰 LRU（移到队尾）
+    danjingSummaryLru.delete(datasetId);
+    danjingSummaryLru.set(datasetId, cached);
+    return send(res, 200, cached.payload);
+  }
   try {
     const XLSX = await import('xlsx');
     // 异步读文件：几十 MB 的 xlsx 同步 readFileSync 会阻塞事件循环，拖慢所有并发请求。
-    // （XLSX.read 解析本身仍为同步 CPU 工作，受预检/体积上限约束。）
-    const wb = XLSX.read(await fs.promises.readFile(fp), { type: 'buffer', cellDates: false });
-    const sheetName = (wb.SheetNames as string[]).find((s) => String(s).includes('测井曲线')) ?? wb.SheetNames[0];
-    const ws = sheetName ? wb.Sheets[sheetName] : null;
-    if (!ws) return send(res, 200, { wellName: null, columns: [], depthMin: null, depthMax: null, rowCount: 0 });
+    //（XLSX.read 解析本身仍为同步 CPU 工作，受预检/体积上限约束。）
+    const bytes = await fs.promises.readFile(fp);
+    const names = XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: [] }).SheetNames as string[];
+    const sheetName =
+      names.find((s) => String(s).includes('测井曲线')) ?? names[0];
+    const wb = sheetName
+      ? XLSX.read(bytes, { type: 'buffer', cellDates: false, sheets: [sheetName] })
+      : null;
+    const ws = wb?.Sheets[sheetName ?? ''] ?? null;
+    if (!ws) {
+      const empty = { wellName: null, columns: [], depthMin: null, depthMax: null, rowCount: 0 };
+      return send(res, 200, empty);
+    }
     const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: false }) as unknown[][];
     const headers = (matrix[0] ?? []).map((h) => String(h ?? '').trim()).filter(Boolean);
     const depthIdx = headers.indexOf('深度');
@@ -229,13 +264,21 @@ app.get('/api/datasets/danjing/:id/summary', async (req, res) => {
       }
       return null;
     })();
-    return send(res, 200, {
+    const payload = {
       wellName,
       columns: headers,
       depthMin,
       depthMax,
       rowCount: Math.max(0, matrix.length - 1),
-    });
+    };
+    danjingSummaryLru.delete(datasetId);
+    danjingSummaryLru.set(datasetId, { key: statKey, payload });
+    while (danjingSummaryLru.size > DANJING_SUMMARY_LRU_MAX) {
+      const oldest = danjingSummaryLru.keys().next().value as number | undefined;
+      if (oldest == null) break;
+      danjingSummaryLru.delete(oldest);
+    }
+    return send(res, 200, payload);
   } catch (e) {
     return send(res, 500, { error: String(e) });
   }
@@ -373,15 +416,40 @@ app.use('/api/auth', authRouter());
 app.use('/api/admin', adminRouter());
 
 // ---- 运维指标（plan §14.4，仅管理员）----
-const dirSizeBytes = (dir: string): number => {
-  if (!fs.existsSync(dir)) return 0;
-  let total = 0;
-  for (const entry of fs.readdirSync(dir)) {
-    const p = path.join(dir, entry);
-    const st = fs.statSync(p);
-    total += st.isDirectory() ? dirSizeBytes(p) : st.size;
+// 目录体积统计：data01 含 GB 级地震体缓存与全部单井 xlsx，同步 readdirSync/statSync
+// 全量遍历会阻塞事件循环数秒（300+ 并发下拖垮所有请求）。改为异步遍历（线程池执行），
+// 并加 30s TTL 缓存——监控页自动刷新（通常 5-10s 一次）不再每次重扫磁盘。
+const DIR_SIZE_TTL_MS = 30_000;
+const dirSizeCache = new Map<string, { at: number; bytes: number; inflight: Promise<number> | null }>();
+const dirSizeBytes = async (dir: string): Promise<number> => {
+  const hit = dirSizeCache.get(dir);
+  if (hit) {
+    if (Date.now() - hit.at < DIR_SIZE_TTL_MS) return hit.bytes;
+    if (hit.inflight) return hit.inflight; // 已有遍历在进行：共享同一次结果
   }
-  return total;
+  const inflight = (async (): Promise<number> => {
+    let total = 0;
+    try {
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      const children: Array<Promise<number>> = [];
+      for (const entry of entries) {
+        const p = path.join(dir, entry.name);
+        if (entry.isDirectory()) children.push(dirSizeBytes(p));
+        else if (entry.isFile()) {
+          children.push(
+            fs.promises.stat(p).then((st) => st.size, () => 0),
+          );
+        }
+      }
+      for (const n of await Promise.all(children)) total += n;
+    } catch {
+      /* 目录不存在/不可读 → 0 */
+    }
+    dirSizeCache.set(dir, { at: Date.now(), bytes: total, inflight: null });
+    return total;
+  })();
+  dirSizeCache.set(dir, { at: hit?.at ?? 0, bytes: hit?.bytes ?? 0, inflight });
+  return inflight;
 };
 const eventLoopLagMs = (): Promise<number> =>
   new Promise((resolve) => {
@@ -398,9 +466,9 @@ app.get('/api/ops/metrics', requireAuth, async (req, res) => {
   const mlDir = path.join(DATA_DIR, 'ml');
   const metrics = {
     diskBytes: {
-      data: dirSizeBytes(DATA_DIR),
-      mlSnapshots: dirSizeBytes(path.join(mlDir, 'snapshots')),
-      preflightCache: dirSizeBytes(path.join(mlDir, 'preflight-cache')),
+      data: await dirSizeBytes(DATA_DIR),
+      mlSnapshots: await dirSizeBytes(path.join(mlDir, 'snapshots')),
+      preflightCache: await dirSizeBytes(path.join(mlDir, 'preflight-cache')),
     },
     queue: { activeTraining: active('training_jobs'), activePrediction: active('prediction_jobs') },
     uploadConcurrency: uploadLimiter.active, // §14.4 当前并发上传数
@@ -442,9 +510,9 @@ app.get('/api/ops/monitoring', requireAuth, async (req, res) => {
   const overview = buildMonitoringOverview(
     {
       diskBytes: {
-        data: dirSizeBytes(DATA_DIR),
-        mlSnapshots: dirSizeBytes(path.join(mlDir, 'snapshots')),
-        preflightCache: dirSizeBytes(path.join(mlDir, 'preflight-cache')),
+        data: await dirSizeBytes(DATA_DIR),
+        mlSnapshots: await dirSizeBytes(path.join(mlDir, 'snapshots')),
+        preflightCache: await dirSizeBytes(path.join(mlDir, 'preflight-cache')),
       },
       uploadConcurrency: uploadLimiter.active,
       taskDurationMs: {
@@ -500,65 +568,71 @@ app.post('/api/ops/retention/cleanup', requireAuth, async (req, res) => {
     return send(res, 403, { error: '仅管理员可执行保留策略清理' });
   }
   const apply = req.query.apply === '1';
-  const { db } = await import('./db');
-  const cands = retentionCandidates(db);
-  if (!apply) {
-    return send(res, 200, {
-      dryRun: true,
-      retentionDays: RETENTION_DAYS,
-      count: cands.length,
-      candidates: cands.map((c) => ({ kind: c.kind, id: c.id, status: c.status, ageDays: c.ageDays })),
-    });
-  }
-  // §14.3 先标记（候选）后删除；逐任务再次校验「仍终态 + 未被模型引用」，防删除活跃/被引用工件。
-  let deleted = 0;
-  let skipped = 0;
-  for (const c of cands) {
-    const row = db.prepare(`SELECT status FROM ${c.table} WHERE id = ?`).get(c.id) as { status?: string } | undefined;
-    if (!row || !['completed', 'failed', 'canceled'].includes(row.status ?? '')) {
-      skipped += 1; // 已变活跃 → 跳过
-      continue;
+  try {
+    const { db } = await import('./db');
+    const cands = retentionCandidates(db);
+    if (!apply) {
+      return send(res, 200, {
+        dryRun: true,
+        retentionDays: RETENTION_DAYS,
+        count: cands.length,
+        candidates: cands.map((c) => ({ kind: c.kind, id: c.id, status: c.status, ageDays: c.ageDays })),
+      });
     }
-    if (c.kind === 'training') {
-      const ref = db.prepare('SELECT 1 AS x FROM model_versions WHERE training_job_id = ?').get(c.id);
-      if (ref) {
-        skipped += 1;
+    // §14.3 先标记（候选）后删除；逐任务再次校验「仍终态 + 未被模型引用」，防删除活跃/被引用工件。
+    let deleted = 0;
+    let skipped = 0;
+    for (const c of cands) {
+      const row = db.prepare(`SELECT status FROM ${c.table} WHERE id = ?`).get(c.id) as { status?: string } | undefined;
+      if (!row || !['completed', 'failed', 'canceled'].includes(row.status ?? '')) {
+        skipped += 1; // 已变活跃 → 跳过
         continue;
       }
-    }
-    db.exec('BEGIN');
-    try {
       if (c.kind === 'training') {
-        db.prepare('DELETE FROM training_metrics WHERE job_id = ?').run(c.id);
-        db.prepare('DELETE FROM training_job_datasets WHERE job_id = ?').run(c.id);
-      } else {
-        db.prepare('DELETE FROM prediction_job_datasets WHERE job_id = ?').run(c.id);
+        const ref = db.prepare('SELECT 1 AS x FROM model_versions WHERE training_job_id = ?').get(c.id);
+        if (ref) {
+          skipped += 1;
+          continue;
+        }
       }
-      db.prepare('DELETE FROM ml_job_events WHERE job_id = ?').run(c.id);
-      db.prepare(`DELETE FROM ${c.table} WHERE id = ?`).run(c.id);
-      db.exec('COMMIT');
-    } catch (e) {
-      db.exec('ROLLBACK');
-      return send(res, 500, { error: `清理 ${c.id} 失败：${String(e)}` });
+      db.exec('BEGIN');
+      try {
+        if (c.kind === 'training') {
+          db.prepare('DELETE FROM training_metrics WHERE job_id = ?').run(c.id);
+          db.prepare('DELETE FROM training_job_datasets WHERE job_id = ?').run(c.id);
+        } else {
+          db.prepare('DELETE FROM prediction_job_datasets WHERE job_id = ?').run(c.id);
+        }
+        db.prepare('DELETE FROM ml_job_events WHERE job_id = ?').run(c.id);
+        db.prepare(`DELETE FROM ${c.table} WHERE id = ?`).run(c.id);
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        return send(res, 500, { error: `清理 ${c.id} 失败：${String(e)}` });
+      }
+      if (c.kind === 'prediction') deletePredictionResultDatasets(c.id);
+      try {
+        fs.rmSync(c.workspace, { recursive: true, force: true });
+      } catch {
+        /* workspace 缺失则忽略 */
+      }
+      deleted += 1;
     }
-    if (c.kind === 'prediction') deletePredictionResultDatasets(c.id);
+    // 清理任务删除后产生的孤儿 canonical 快照（plan §12.2.5）。
+    let snapshotCleanup = { removed: 0, kept: 0 };
     try {
-      fs.rmSync(c.workspace, { recursive: true, force: true });
+      const { cleanOrphanSnapshots } = await import('./mlCore');
+      const sc = cleanOrphanSnapshots();
+      snapshotCleanup = { removed: sc.removed.length, kept: sc.kept };
     } catch {
-      /* workspace 缺失则忽略 */
+      /* 快照清理失败不影响任务清理结果 */
     }
-    deleted += 1;
+    return send(res, 200, { dryRun: false, deleted, skipped, snapshotCleanup, retentionDays: RETENTION_DAYS });
+  } catch (e) {
+    // 异步 handler 兜底：候选扫描/快照清理抛错不得变成未处理拒绝。
+    console.error('[ops] retention cleanup 异常:', e);
+    return send(res, 500, { error: `保留策略清理失败：${String(e)}` });
   }
-  // 清理任务删除后产生的孤儿 canonical 快照（plan §12.2.5）。
-  let snapshotCleanup = { removed: 0, kept: 0 };
-  try {
-    const { cleanOrphanSnapshots } = await import('./mlCore');
-    const sc = cleanOrphanSnapshots();
-    snapshotCleanup = { removed: sc.removed.length, kept: sc.kept };
-  } catch {
-    /* 快照清理失败不影响任务清理结果 */
-  }
-  return send(res, 200, { dryRun: false, deleted, skipped, snapshotCleanup, retentionDays: RETENTION_DAYS });
 });
 
 // 清理无引用的 canonical 快照（plan §12.2.5，仅管理员；可独立调用，也可在保留清理后自动执行）。
@@ -681,3 +755,10 @@ const shutdown = async (sig: string) => {
 };
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
+
+// 兜底防线：Express 4 不捕获异步 handler 的 reject，任何漏网的未处理拒绝
+// 在 Node ≥15 默认策略下会直接退出进程（300+ 并发下不可接受）。
+// 记录后吞掉，让对应请求超时/断开而不是整个服务崩溃（已知异步路由均已加 try/catch）。
+process.on('unhandledRejection', (reason) => {
+  console.error('[api] unhandledRejection（已拦截，服务继续运行）:', reason);
+});

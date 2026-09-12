@@ -104,9 +104,21 @@ export function validateWellWorkbook(wb: XLSX.WorkBook): string {
     if (list && list[0]) supported.push({ cat, sheetName: list[0] });
   }
 
+  // 每张表只做一次 sheet_to_json（「测井曲线」数万行，单次约 100ms）；
+  // 表头校验与井号收集共用同一矩阵——旧实现每表转换两次。
+  const matrices = new Map<string, unknown[][]>();
+  const matrixOf = (sheetName: string): unknown[][] => {
+    let matrix = matrices.get(sheetName);
+    if (!matrix) {
+      matrix = sheetMatrix(wb, sheetName);
+      matrices.set(sheetName, matrix);
+    }
+    return matrix;
+  };
+
   // 各页必需表头
   for (const { cat, sheetName } of supported) {
-    const matrix = sheetMatrix(wb, sheetName);
+    const matrix = matrixOf(sheetName);
     const headers = normalizeHeaders(matrix[0] as unknown[]);
     const missing = missingRequiredHeaders(headers, cat);
     if (missing.length > 0) {
@@ -118,7 +130,7 @@ export function validateWellWorkbook(wb: XLSX.WorkBook): string {
 
   // 测井曲线：至少一个白名单曲线列
   const measuredName = byCategory.measuredCurves![0]!;
-  const measuredMatrix = sheetMatrix(wb, measuredName);
+  const measuredMatrix = matrixOf(measuredName);
   const measuredHeaders = normalizeHeaders(measuredMatrix[0] as unknown[]);
   const allowlisted = allowlistedMeasuredCurvesInHeaders(measuredHeaders);
   if (allowlisted.length === 0) {
@@ -130,8 +142,7 @@ export function validateWellWorkbook(wb: XLSX.WorkBook): string {
   // 跨支持页汇总井号（忽略空行、重复表头、「井号」字面量）
   const wells = new Set<string>();
   for (const { sheetName } of supported) {
-    const matrix = sheetMatrix(wb, sheetName);
-    for (const w of collectWellNumbersFromMatrix(matrix)) wells.add(w);
+    for (const w of collectWellNumbersFromMatrix(matrixOf(sheetName))) wells.add(w);
   }
   if (wells.size === 0) {
     throw new WorkbookValidationError('未找到有效井号（请确认数据行中的井号列）');

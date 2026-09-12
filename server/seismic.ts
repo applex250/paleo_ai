@@ -18,6 +18,7 @@ import {
   insertSeismicCube,
   listDizhenOverview,
   listSeismicAnnotations,
+  registerCubeCacheCloser,
   updateDizhenAnnoStatus,
   updateSeismicCubeProgress,
 } from './db';
@@ -33,18 +34,46 @@ type Section2D = { data: Float32Array; rows: number; cols: number };
 const CACHE_ROOT = path.join(DATA_DIR, 'seismic-cache');
 const SEGY_EXTS = new Set(['sgy', 'segy', 'seg']);
 
-/** 体读取器进程级缓存（sha1 → reader）；解析中的文件由 activeParses 防并发。 */
-const readers = new Map<string, CubeReader>();
+/** 体读取器进程级缓存（sha1 → reader）；解析中的文件由 activeParses 防并发。
+ *  LRU 上限：reader 持有打开的 cube 文件 fd。Windows 不允许删除被占用的文件——
+ *  无上限缓存会让地震数据删除时的缓存目录清理（rmSync）静默失败，缓存永久残留；
+ *  超上限淘汰最久未用的 reader（关闭 fd）。 */
+const READERS_LRU_MAX = 8;
+const readers = new Map<string, CubeReader>(); // 插入序即 LRU 序
 const activeParses = new Set<string>();
+
+const closeCubeReader = (sha1: string): void => {
+  const r = readers.get(sha1);
+  if (!r) return;
+  readers.delete(sha1);
+  try {
+    r.close();
+  } catch {
+    /* fd 已关闭则忽略 */
+  }
+};
 
 const getReader = (sha1: string): CubeReader => {
   let r = readers.get(sha1);
-  if (!r) {
-    r = new CubeReader(path.join(CACHE_ROOT, sha1));
+  if (r) {
+    // 触碰 LRU（移到队尾）
+    readers.delete(sha1);
     readers.set(sha1, r);
+    return r;
+  }
+  r = new CubeReader(path.join(CACHE_ROOT, sha1));
+  readers.set(sha1, r);
+  while (readers.size > READERS_LRU_MAX) {
+    const oldest = readers.keys().next().value as string | undefined;
+    if (oldest == null) break;
+    closeCubeReader(oldest);
   }
   return r;
 };
+
+// db.ts 删除地震数据时先释放对应 reader 的 fd，再 rmSync 缓存目录
+//（注册式回调，避免 db ↔ seismic 运行时循环依赖）。
+registerCubeCacheCloser(closeCubeReader);
 
 interface ScopedFile {
   fileName: string;

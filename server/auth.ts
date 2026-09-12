@@ -514,142 +514,177 @@ export const authRouter = (): Router => {
 
   // POST /api/auth/login  { username, password }
   r.post('/login', async (req, res) => {
-    const { username, password } = (req.body ?? {}) as { username?: string; password?: string };
-    const ip = clientIp(req);
-    if (!username || !password) {
-      return res.status(400).json({ error: '缺少用户名或密码' });
-    }
-    const normUser = normalizeUsername(String(username));
+    try {
+      const { username, password } = (req.body ?? {}) as { username?: string; password?: string };
+      const ip = clientIp(req);
+      if (!username || !password) {
+        return res.status(400).json({ error: '缺少用户名或密码' });
+      }
+      const normUser = normalizeUsername(String(username));
 
-    const gate = loginThrottle.check(ip, normUser);
-    if (!gate.allowed) {
-      logAuthEvent('login_throttled', { username: normUser, ip, retryAfterSec: gate.retryAfterSec });
-      res.setHeader('Retry-After', String(gate.retryAfterSec));
-      return res.status(429).json({ error: `登录尝试过于频繁，请 ${gate.retryAfterSec} 秒后重试` });
-    }
+      const gate = loginThrottle.check(ip, normUser);
+      if (!gate.allowed) {
+        logAuthEvent('login_throttled', { username: normUser, ip, retryAfterSec: gate.retryAfterSec });
+        res.setHeader('Retry-After', String(gate.retryAfterSec));
+        return res.status(429).json({ error: `登录尝试过于频繁，请 ${gate.retryAfterSec} 秒后重试` });
+      }
 
-    const u = findUserByName(String(username));
-    // 用户不存在也对 dummy 哈希跑 scrypt，均衡耗时（§6.3.4 不泄露用户名是否存在）。
-    const stored = u ? u.passwordHash : await dummyHash();
-    const ok = u ? await verifyPassword(String(password), stored) : false;
-    if (!u || !ok) {
-      loginThrottle.recordFailure(ip, normUser);
-      logAuthEvent('login_failed', { username: normUser, ip });
-      return res.status(401).json({ error: '用户名或密码错误' });
-    }
+      const u = findUserByName(String(username));
+      // 用户不存在也对 dummy 哈希跑 scrypt，均衡耗时（§6.3.4 不泄露用户名是否存在）。
+      const stored = u ? u.passwordHash : await dummyHash();
+      const ok = u ? await verifyPassword(String(password), stored) : false;
+      if (!u || !ok) {
+        loginThrottle.recordFailure(ip, normUser);
+        logAuthEvent('login_failed', { username: normUser, ip });
+        return res.status(401).json({ error: '用户名或密码错误' });
+      }
 
-    loginThrottle.recordSuccess(ip, normUser);
-    // 密码正确但账户被禁用：明确告知（此时已不泄露信息，账户确实存在）。
-    if (u.disabled) {
-      logAuthEvent('login_blocked_disabled', { username: normUser, ip });
-      return res.status(403).json({ error: '账户已被禁用，请联系管理员' });
+      loginThrottle.recordSuccess(ip, normUser);
+      // 密码正确但账户被禁用：明确告知（此时已不泄露信息，账户确实存在）。
+      if (u.disabled) {
+        logAuthEvent('login_blocked_disabled', { username: normUser, ip });
+        return res.status(403).json({ error: '账户已被禁用，请联系管理员' });
+      }
+      const token = createSession(u.id);
+      setSessionCookie(res, token);
+      logAuthEvent('login_success', { username: normUser, ip });
+      return res.json({
+        user: { id: u.id, username: u.username, displayName: u.displayName, role: u.role },
+      });
+    } catch (e) {
+      // Express 4 不捕获异步 handler 的 reject：未处理拒绝会按 Node 默认策略直接退出进程。
+      console.error('[auth] login 异常:', e);
+      return res.status(500).json({ error: '登录服务异常，请稍后重试' });
     }
-    const token = createSession(u.id);
-    setSessionCookie(res, token);
-    logAuthEvent('login_success', { username: normUser, ip });
-    return res.json({
-      user: { id: u.id, username: u.username, displayName: u.displayName, role: u.role },
-    });
   });
 
   // POST /api/auth/register  { username, password, displayName?, inviteCode }
   // 邀请码注册：校验通过即建号并自动登录（复用 session 机制）。
   r.post('/register', async (req, res) => {
-    const { username, password, displayName, inviteCode } = (req.body ?? {}) as {
-      username?: string;
-      password?: string;
-      displayName?: string;
-      inviteCode?: string;
-    };
-    const ip = clientIp(req);
-    if (!username || !password || !inviteCode) {
-      return res.status(400).json({ error: '缺少用户名、密码或邀请码' });
-    }
+    try {
+      const { username, password, displayName, inviteCode } = (req.body ?? {}) as {
+        username?: string;
+        password?: string;
+        displayName?: string;
+        inviteCode?: string;
+      };
+      const ip = clientIp(req);
+      if (!username || !password || !inviteCode) {
+        return res.status(400).json({ error: '缺少用户名、密码或邀请码' });
+      }
 
-    const gate = registerThrottle.check(ip, undefined);
-    if (!gate.allowed) {
-      logAuthEvent('login_throttled', { flow: 'register', ip, retryAfterSec: gate.retryAfterSec });
-      res.setHeader('Retry-After', String(gate.retryAfterSec));
-      return res.status(429).json({ error: `注册尝试过于频繁，请 ${gate.retryAfterSec} 秒后重试` });
-    }
+      const gate = registerThrottle.check(ip, undefined);
+      if (!gate.allowed) {
+        logAuthEvent('login_throttled', { flow: 'register', ip, retryAfterSec: gate.retryAfterSec });
+        res.setHeader('Retry-After', String(gate.retryAfterSec));
+        return res.status(429).json({ error: `注册尝试过于频繁，请 ${gate.retryAfterSec} 秒后重试` });
+      }
 
-    const normUser = normalizeUsername(String(username));
-    const uErr = validateUsername(normUser);
-    if (uErr) {
-      return res.status(400).json({ error: uErr });
-    }
-    const pErr = validatePassword(String(password));
-    if (pErr) {
-      return res.status(400).json({ error: pErr });
-    }
-    const display = String(displayName ?? '').trim().slice(0, 64) || normUser;
+      const normUser = normalizeUsername(String(username));
+      const uErr = validateUsername(normUser);
+      if (uErr) {
+        return res.status(400).json({ error: uErr });
+      }
+      const pErr = validatePassword(String(password));
+      if (pErr) {
+        return res.status(400).json({ error: pErr });
+      }
+      const display = String(displayName ?? '').trim().slice(0, 64) || normUser;
 
-    const code = normalizeInviteCode(String(inviteCode));
-    const inv = code ? findInviteCode(code) : null;
-    const expired = inv?.expiresAt ? new Date(inv.expiresAt).getTime() <= Date.now() : false;
-    if (!inv || expired || inv.usedCount >= inv.maxUses) {
-      registerThrottle.recordFailure(ip, undefined);
-      logAuthEvent('register_rejected', {
-        ip,
-        reason: !inv ? 'bad_code' : expired ? 'expired' : 'exhausted',
-      });
-      return res.status(403).json({ error: '邀请码无效或已过期' });
-    }
+      const code = normalizeInviteCode(String(inviteCode));
+      const inv = code ? findInviteCode(code) : null;
+      const expired = inv?.expiresAt ? new Date(inv.expiresAt).getTime() <= Date.now() : false;
+      if (!inv || expired || inv.usedCount >= inv.maxUses) {
+        registerThrottle.recordFailure(ip, undefined);
+        logAuthEvent('register_rejected', {
+          ip,
+          reason: !inv ? 'bad_code' : expired ? 'expired' : 'exhausted',
+        });
+        return res.status(403).json({ error: '邀请码无效或已过期' });
+      }
 
-    if (findUserByName(normUser)) {
-      return res.status(400).json({ error: '用户名已被占用' });
-    }
+      if (findUserByName(normUser)) {
+        return res.status(400).json({ error: '用户名已被占用' });
+      }
 
-    const role = inv.role === 'admin' ? 'admin' : 'member';
-    const info = db
-      .prepare(
-        'INSERT INTO users (username, password_hash, display_name, created_at, role, disabled) VALUES (?, ?, ?, ?, ?, 0)',
-      )
-      .run(normUser, await hashPassword(String(password)), display, isoNow(), role);
-    const newId = Number(info.lastInsertRowid);
-    cachedPrepare('UPDATE invite_codes SET used_count = used_count + 1, last_used_at = ? WHERE code = ?').run(
-      isoNow(),
-      inv.code,
-    );
-    registerThrottle.recordSuccess(ip, undefined);
-    const token = createSession(newId);
-    setSessionCookie(res, token);
-    logAuthEvent('register_success', { username: normUser, role, ip });
-    return res.json({ user: { id: newId, username: normUser, displayName: display, role } });
+      // 先完成全部异步工作（scrypt），此后至 INSERT 不再 await——
+      // node:sqlite 同步执行，检查/消费/插入之间不存在事件循环让位，竞态窗口为零。
+      const passwordHash = await hashPassword(String(password));
+
+      // 原子消费邀请码：条件更新防并发超用（两个请求同时通过上方读检查时，只有一个 +1 成功）。
+      const consumed = cachedPrepare(
+        'UPDATE invite_codes SET used_count = used_count + 1, last_used_at = ? WHERE code = ? AND used_count < max_uses',
+      ).run(isoNow(), inv.code);
+      if (consumed.changes === 0) {
+        registerThrottle.recordFailure(ip, undefined);
+        logAuthEvent('register_rejected', { ip, reason: 'exhausted' });
+        return res.status(403).json({ error: '邀请码无效或已过期' });
+      }
+
+      const role = inv.role === 'admin' ? 'admin' : 'member';
+      let newId: number;
+      try {
+        const info = db
+          .prepare(
+            'INSERT INTO users (username, password_hash, display_name, created_at, role, disabled) VALUES (?, ?, ?, ?, ?, 0)',
+          )
+          .run(normUser, passwordHash, display, isoNow(), role);
+        newId = Number(info.lastInsertRowid);
+      } catch (e) {
+        // 兜底同名竞态（理论上上方检查后无 await，不会走到）：UNIQUE 冲突 → 400 而非 500/崩溃。
+        if (e instanceof Error && e.message.includes('UNIQUE constraint failed')) {
+          return res.status(400).json({ error: '用户名已被占用' });
+        }
+        throw e;
+      }
+      registerThrottle.recordSuccess(ip, undefined);
+      const token = createSession(newId);
+      setSessionCookie(res, token);
+      logAuthEvent('register_success', { username: normUser, role, ip });
+      return res.json({ user: { id: newId, username: normUser, displayName: display, role } });
+    } catch (e) {
+      console.error('[auth] register 异常:', e);
+      return res.status(500).json({ error: '注册服务异常，请稍后重试' });
+    }
   });
 
   // POST /api/auth/change-password  { oldPassword, newPassword }（需登录）
   // 改密成功后清除本人其他会话（仅保留当前会话），其余设备需重新登录。
   r.post('/change-password', requireAuth, async (req, res) => {
-    const { oldPassword, newPassword } = (req.body ?? {}) as {
-      oldPassword?: string;
-      newPassword?: string;
-    };
-    if (!oldPassword || !newPassword) {
-      return res.status(400).json({ error: '缺少旧密码或新密码' });
+    try {
+      const { oldPassword, newPassword } = (req.body ?? {}) as {
+        oldPassword?: string;
+        newPassword?: string;
+      };
+      if (!oldPassword || !newPassword) {
+        return res.status(400).json({ error: '缺少旧密码或新密码' });
+      }
+      const row = cachedPrepare('SELECT password_hash AS passwordHash FROM users WHERE id = ?').get(
+        req.user!.id,
+      ) as { passwordHash: string } | undefined;
+      if (!row) return res.status(401).json({ error: '未登录' });
+      if (!(await verifyPassword(String(oldPassword), row.passwordHash))) {
+        return res.status(403).json({ error: '旧密码错误' });
+      }
+      const pErr = validatePassword(String(newPassword));
+      if (pErr) {
+        return res.status(400).json({ error: pErr });
+      }
+      if (await verifyPassword(String(newPassword), row.passwordHash)) {
+        return res.status(400).json({ error: '新密码不能与旧密码相同' });
+      }
+      cachedPrepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+        await hashPassword(String(newPassword)),
+        req.user!.id,
+      );
+      const cur = readSessionToken(req);
+      cachedPrepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user!.id, cur ?? '');
+      logAuthEvent('password_changed', { username: req.user!.username });
+      return res.json({ ok: true });
+    } catch (e) {
+      console.error('[auth] change-password 异常:', e);
+      return res.status(500).json({ error: '修改密码服务异常，请稍后重试' });
     }
-    const row = cachedPrepare('SELECT password_hash AS passwordHash FROM users WHERE id = ?').get(
-      req.user!.id,
-    ) as { passwordHash: string } | undefined;
-    if (!row) return res.status(401).json({ error: '未登录' });
-    if (!(await verifyPassword(String(oldPassword), row.passwordHash))) {
-      return res.status(403).json({ error: '旧密码错误' });
-    }
-    const pErr = validatePassword(String(newPassword));
-    if (pErr) {
-      return res.status(400).json({ error: pErr });
-    }
-    if (await verifyPassword(String(newPassword), row.passwordHash)) {
-      return res.status(400).json({ error: '新密码不能与旧密码相同' });
-    }
-    cachedPrepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-      await hashPassword(String(newPassword)),
-      req.user!.id,
-    );
-    const cur = readSessionToken(req);
-    cachedPrepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user!.id, cur ?? '');
-    logAuthEvent('password_changed', { username: req.user!.username });
-    return res.json({ ok: true });
   });
 
   // POST /api/auth/logout
