@@ -105,9 +105,10 @@ const json = async <T>(response: Response): Promise<T> => {
   return data;
 };
 
-const fetchDatasets = async (key: string, usage?: string): Promise<DatasetFile[]> => {
+const fetchDatasets = async (key: string, usage?: string, project?: string): Promise<DatasetFile[]> => {
   const qs = new URLSearchParams({ key });
   if (usage) qs.set('usage', usage);
+  if (project) qs.set('project', project);
   const data = await json<{ files: DatasetFile[] }>(
     await apiFetch(`/api/datasets?${qs.toString()}`),
   );
@@ -181,23 +182,25 @@ const buildRecent = (training: TrainingJob[], prediction: PredictionJob[]): Rece
     .slice(0, 3);
 };
 
-export const fetchDashboardOverview = async (): Promise<DashboardOverview> => {
+export const fetchDashboardOverview = async (project?: string): Promise<DashboardOverview> => {
   // 单井需拉两份：training（训练语料，标注进度按它统计）+ prediction_result
   // （完成的推理任务登记回 danjing 的结果工作簿——数据总量必须计入，否则越推理漏得越多）。
+  // project：全局项目选择器选定后按项目过滤（v3）；未传 = 全部可见数据。
+  const pQs = project ? `&project=${encodeURIComponent(project)}` : '';
   const [trainingRes, predictionRes, danjing, danjingResults, dizhen, qiepian, deployedRes, allModelsRes] =
     await Promise.all([
       json<{ jobs: TrainingJob[]; total: number }>(
-        await apiFetch('/api/training/jobs?limit=500'),
+        await apiFetch(`/api/training/jobs?limit=500${pQs}`),
       ),
       json<{ jobs: PredictionJob[]; total: number }>(
-        await apiFetch('/api/prediction/jobs?limit=500'),
+        await apiFetch(`/api/prediction/jobs?limit=500${pQs}`),
       ),
-      fetchDatasets('danjing'),
-      fetchDatasets('danjing', 'prediction_result'),
-      fetchDatasets('dizhen'),
-      fetchDatasets('qiepian'),
-      json<{ total: number }>(await apiFetch('/api/models?deployed=1&limit=1')),
-      json<{ total: number }>(await apiFetch('/api/models?limit=1')),
+      fetchDatasets('danjing', undefined, project),
+      fetchDatasets('danjing', 'prediction_result', project),
+      fetchDatasets('dizhen', undefined, project),
+      fetchDatasets('qiepian', undefined, project),
+      json<{ total: number }>(await apiFetch(`/api/models?deployed=1&limit=1${pQs}`)),
+      json<{ total: number }>(await apiFetch(`/api/models?limit=1${pQs}`)),
     ]);
 
   const training = trainingRes.jobs ?? [];

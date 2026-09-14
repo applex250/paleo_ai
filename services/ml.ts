@@ -169,6 +169,8 @@ export interface RegisteredModel {
   tags: string[];
   notes: string;
   createdAt: string;
+  /** v3：来源训练任务所属项目（按项目过滤/展示用） */
+  project?: string | null;
 }
 
 export interface PredictionJob {
@@ -286,9 +288,10 @@ export const createTrainingJob = async (input: {
     }),
   );
 
-export const fetchTrainingJobs = async (params?: { limit?: number }): Promise<TrainingJob[]> => {
+export const fetchTrainingJobs = async (params?: { limit?: number; project?: string }): Promise<TrainingJob[]> => {
   const qs = new URLSearchParams();
   if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.project) qs.set('project', params.project);
   const data = await json<{ jobs: TrainingJob[] }>(
     await apiFetch(`/api/training/jobs?${qs.toString()}`),
   );
@@ -318,6 +321,8 @@ export interface ModelListParams {
   order?: 'asc' | 'desc';
   limit?: number;
   offset?: number;
+  /** v3：全局项目选择器过滤（按模型来源训练任务所属项目） */
+  project?: string;
 }
 export interface ListResult<T> {
   total: number;
@@ -333,6 +338,8 @@ export interface PredictionListParams {
   modelVersionId?: string;
   limit?: number;
   offset?: number;
+  /** v3：全局项目选择器过滤（按推理输入数据集所属项目） */
+  project?: string;
 }
 export interface PredictionListResult extends ListResult<PredictionJob> {
   jobs: PredictionJob[];

@@ -15,6 +15,7 @@ import {
   closeDb,
   db,
   deletePredictionResultDatasets,
+  findProjectByName,
   type DanjingDataUsage,
 } from './db';
 import { runConvert } from './convert';
@@ -23,7 +24,13 @@ import { enqueue, flush } from './queue';
 import { FOLDERS, isFolderKey } from './types';
 import { authRouter, requireAuth, bootstrapAuth, purgeExpiredSessions } from './auth';
 import { adminRouter } from './accountAdmin';
-import { resolveProjectScope, canAccessProject, toDanjingAccessScope } from './authz';
+import { projectsRouter, usersLookupRouter } from './projects';
+import { contactsRouter } from './contacts';
+import {
+  resolveProjectScope,
+  toDanjingAccessScope,
+  checkProjectRole,
+} from './authz';
 import { makeUploadLimiter } from './uploadLimiter';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
 import { seismicRouter } from './seismic';
@@ -86,9 +93,8 @@ app.post('/api/datasets/dizhen', uploadLimiter, (req, res, next) => {
   const scope = resolveProjectScope(req.user!.id);
   const project = String((req.query.project as string | undefined) ?? '').trim();
   if (!project) return reject(400, '项目名称不能为空');
-  if (!canAccessProject(scope, project)) {
-    return reject(403, '无权在指定项目下上传数据');
-  }
+  const denied = checkProjectRole(scope, project, 'maintainer');
+  if (denied) return reject(denied.status, denied.error);
   if (outName !== filename || outName.includes('..')) {
     return reject(400, '非法文件名');
   }
@@ -162,11 +168,21 @@ app.post('/api/datasets/dizhen', uploadLimiter, (req, res, next) => {
 const send = (res: express.Response, code: number, data: unknown) =>
   res.status(code).json(data);
 
-// GET /api/datasets?key=danjing|dizhen|qiepian  —— 列表
+// GET /api/datasets?key=danjing|dizhen|qiepian&project=<项目名>  —— 列表（project 可选过滤）
 app.get('/api/datasets', (req, res) => {
   const key = req.query.key as string | undefined;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
   const scope = resolveProjectScope(req.user!.id);
+  const projectRaw = String(req.query.project ?? '').trim();
+  let project: string | undefined;
+  if (projectRaw) {
+    const found = findProjectByName(projectRaw);
+    if (!found) {
+      // 不存在的项目 → 空列表（不暴露存在性，且不得回退成「全部数据」）
+      return send(res, 200, { key, label: FOLDERS[key].label, toXlsx: FOLDERS[key].toXlsx, files: [] });
+    }
+    project = found.name;
+  }
   let files;
   if (FOLDERS[key].useDb) {
     const rawUsage = String(req.query.usage ?? 'training');
@@ -176,10 +192,11 @@ app.get('/api/datasets', (req, res) => {
     files = listDanjingScoped(
       toDanjingAccessScope(scope),
       rawUsage as DanjingDataUsage,
+      project,
     );
   } else {
-    // 地震/切片（plan §7.2）：file_dataset 元数据 + RBAC scope。
-    files = listFileDatasets(key, toDanjingAccessScope(scope));
+    // 地震/切片（plan §7.2）：file_dataset 元数据 + 成员资格 scope。
+    files = listFileDatasets(key, toDanjingAccessScope(scope), project);
   }
   return send(res, 200, {
     key,
@@ -327,12 +344,11 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
 
   try {
     if (FOLDERS[key].useDb) {
-      // 单井：必须提供修剪后非空的 project
+      // 单井：必须提供修剪后非空的 project；上传需「可编辑」及以上角色
       const project = String((req.query.project as string | undefined) ?? '').trim();
       if (!project) return send(res, 400, { error: '项目名称不能为空' });
-      if (!canAccessProject(scope, project)) {
-        return send(res, 403, { error: '无权在指定项目下上传数据' });
-      }
+      const denied = checkProjectRole(scope, project, 'maintainer');
+      if (denied) return send(res, denied.status, { error: denied.error });
       // 单井：仅接受 xls/xlsx；校验失败 → 400；xls→xlsx 转换，xlsx 原样入库
       if (ext !== 'xls' && ext !== 'xlsx') {
         return send(res, 400, { error: '仅支持 .xls 或 .xlsx 文件' });
@@ -360,12 +376,11 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
         wellName: result.wellName,
       });
     }
-    // 地震/切片（plan §7.2）：须提供可访问项目；原样落盘 + 登记 file_dataset 元数据（owner+project）。
+    // 地震/切片（plan §7.2）：须为项目「可编辑」及以上；原样落盘 + 登记 file_dataset 元数据。
     const project = String((req.query.project as string | undefined) ?? '').trim();
     if (!project) return send(res, 400, { error: '项目名称不能为空' });
-    if (!canAccessProject(scope, project)) {
-      return send(res, 403, { error: '无权在指定项目下上传数据' });
-    }
+    const denied = checkProjectRole(scope, project, 'maintainer');
+    if (denied) return send(res, denied.status, { error: denied.error });
     const outName = sanitize(filename);
     await enqueue(() => {
       const dir = path.join(DATA_DIR, key);
@@ -384,7 +399,7 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
   }
 });
 
-// DELETE /api/datasets/:key?id=<id> | &name=<name>
+// DELETE /api/datasets/:key?id=<id> | &name=<name> —— 删除需「可编辑」及以上角色
 app.delete('/api/datasets/:key', async (req, res) => {
   const key = req.params.key;
   if (!isFolderKey(key)) return send(res, 400, { error: 'invalid key' });
@@ -393,15 +408,28 @@ app.delete('/api/datasets/:key', async (req, res) => {
     if (FOLDERS[key].useDb) {
       const idRaw = req.query.id as string | undefined;
       if (idRaw == null || !/^\d+$/.test(idRaw)) return send(res, 400, { error: 'invalid id' });
-      const deleted = await enqueue(() =>
-        deleteDanjingScoped(Number(idRaw), toDanjingAccessScope(scope)),
-      );
-      if (!deleted) return send(res, 404, { error: '记录不存在' }); // 不存在或无权 → 404
+      const id = Number(idRaw);
+      const row = db
+        .prepare('SELECT project FROM danjing_dataset WHERE id = ?')
+        .get(id) as { project?: string | null } | undefined;
+      if (!row) return send(res, 404, { error: '记录不存在' });
+      const denied = checkProjectRole(scope, row.project, 'maintainer');
+      if (denied) return send(res, denied.status, { error: denied.error });
+      const deleted = await enqueue(() => deleteDanjingScoped(id, toDanjingAccessScope(scope)));
+      if (!deleted) return send(res, 404, { error: '记录不存在' });
       return send(res, 200, { ok: true, deletedFile: deleted });
     }
-    // 地震/切片（plan §7.2）：scoped 删除；不存在/无权 → 404。
+    // 地震/切片：按 file_dataset 归属项目校验「可编辑」角色后删除。
     const name = (req.query.name as string | undefined) ?? '';
-    const deleted = await enqueue(() => deleteFileDatasetScoped(key, name, toDanjingAccessScope(scope)));
+    const row = db
+      .prepare('SELECT project FROM file_dataset WHERE category = ? AND filename = ?')
+      .get(key, name) as { project?: string | null } | undefined;
+    if (!row) return send(res, 404, { error: '文件不存在' });
+    const denied = checkProjectRole(scope, row.project, 'maintainer');
+    if (denied) return send(res, denied.status, { error: denied.error });
+    const deleted = await enqueue(() =>
+      deleteFileDatasetScoped(key, name, toDanjingAccessScope(scope)),
+    );
     if (!deleted) return send(res, 404, { error: '文件不存在' });
     return send(res, 200, { ok: true, deletedFile: deleted });
   } catch (e) {
@@ -412,7 +440,12 @@ app.delete('/api/datasets/:key', async (req, res) => {
 // ---- 认证 ----
 app.use('/api/auth', authRouter());
 
-// ---- 管理员账号系统（用户/邀请码/项目成员；路由内自带 requireAdmin）----
+// ---- 项目自助管理 / 工友通讯录 / 用户查找（v3：扁平用户 + 项目为中心）----
+app.use('/api/projects', projectsRouter());
+app.use('/api/users', usersLookupRouter());
+app.use('/api/contacts', contactsRouter());
+
+// ---- 管理员账号系统（用户/邀请码；路由内自带 requireAdmin）----
 app.use('/api/admin', adminRouter());
 
 // ---- 运维指标（plan §14.4，仅管理员）----

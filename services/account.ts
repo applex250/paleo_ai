@@ -95,29 +95,6 @@ export const createInvite = async (opts: {
 
 export const deleteInvite = (code: string): Promise<void> => post(`/api/admin/invites/${code}`, undefined, 'DELETE');
 
-// ---- 项目与成员 ----
-export const listProjects = async (): Promise<AdminProject[]> => {
-  const res = await apiFetch('/api/admin/projects');
-  if (!res.ok) throw new Error(await jsonError(res));
-  return ((await res.json()) as { projects: AdminProject[] }).projects;
-};
-
-export const createProject = async (name: string): Promise<AdminProject> => {
-  const res = await apiFetch('/api/admin/projects', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name }),
-  });
-  if (!res.ok) throw new Error(await jsonError(res));
-  return ((await res.json()) as { project: AdminProject }).project;
-};
-
-export const addProjectMember = (projectId: number, userId: number, role?: string): Promise<void> =>
-  post(`/api/admin/projects/${projectId}/members`, { userId, role });
-
-export const removeProjectMember = (projectId: number, userId: number): Promise<void> =>
-  post(`/api/admin/projects/${projectId}/members/${userId}`, undefined, 'DELETE');
-
 // ---- 自助修改密码 ----
 export const changeMyPassword = async (oldPassword: string, newPassword: string): Promise<void> => {
   const res = await apiFetch('/api/auth/change-password', {

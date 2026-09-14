@@ -1,21 +1,23 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Users, Ticket, FolderKanban, RefreshCw, UserPlus, KeyRound, Ban, CheckCircle2,
-  Copy, Trash2, Plus, Loader2,
+  Users, Ticket, RefreshCw, UserPlus, KeyRound, Ban, CheckCircle2,
+  Copy, Trash2, Loader2,
 } from 'lucide-react';
+import {
+  listUsers, updateUser, resetUserPassword,
+  listInvites, createInvite, deleteInvite, formatInviteCode,
+  type AdminUser, type InviteSummary,
+} from '../services/account';
 import { PageHeader, SurfaceCard, StatusBadge, PrimaryButton, SecondaryButton, oilInputClass } from '../components/ui/OilUI';
 import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { useToast } from '../components/ui/Toast';
 import { apiFetch } from '../services/http';
-import {
-  listUsers, updateUser, resetUserPassword,
-  listInvites, createInvite, deleteInvite, formatInviteCode,
-  listProjects, createProject, addProjectMember, removeProjectMember,
-  type AdminUser, type InviteSummary, type AdminProject,
-} from '../services/account';
 
-type Tab = 'users' | 'invites' | 'projects';
+
+
+
+type Tab = 'users' | 'invites';
 
 const ROLE_BADGE: Record<string, { tone: 'info' | 'neutral'; label: string }> = {
   admin: { tone: 'info', label: '管理员' },
@@ -44,7 +46,6 @@ const Settings: React.FC = () => {
 
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [invites, setInvites] = useState<InviteSummary[]>([]);
-  const [projects, setProjects] = useState<AdminProject[]>([]);
 
   // ---- 数据加载 ----
   const fetchUsers = useCallback(async () => {
@@ -57,10 +58,6 @@ const Settings: React.FC = () => {
     try { setInvites(await listInvites()); } catch (e) { toast.error(e instanceof Error ? e.message : '加载邀请码失败'); } finally { setLoading(false); }
   }, [toast]);
 
-  const fetchProjects = useCallback(async () => {
-    setLoading(true);
-    try { setProjects(await listProjects()); } catch (e) { toast.error(e instanceof Error ? e.message : '加载项目失败'); } finally { setLoading(false); }
-  }, [toast]);
 
   useEffect(() => {
     apiFetch('/api/auth/me')
@@ -69,14 +66,12 @@ const Settings: React.FC = () => {
       .catch(() => setMeId(null));
     void fetchUsers();
     void fetchInvites();
-    void fetchProjects();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const reloadCurrent = (): void => {
     if (tab === 'users') void fetchUsers();
-    else if (tab === 'invites') void fetchInvites();
-    else void fetchProjects();
+    else void fetchInvites();
   };
 
   const copyText = async (text: string): Promise<void> => {
@@ -170,59 +165,10 @@ const Settings: React.FC = () => {
     } catch (e) { toast.error(e instanceof Error ? e.message : '吊销失败'); }
   };
 
-  // ---- 项目状态 ----
-  const [projModalOpen, setProjModalOpen] = useState(false);
-  const [projName, setProjName] = useState('');
-  const [projBusy, setProjBusy] = useState(false);
-  const [addMemberProj, setAddMemberProj] = useState<AdminProject | null>(null);
-  const [memberUser, setMemberUser] = useState('');
-  const [memberBusy, setMemberBusy] = useState(false);
-
-  const submitCreateProject = async (): Promise<void> => {
-    const name = projName.trim();
-    if (!name) { toast.error('请输入项目名'); return; }
-    setProjBusy(true);
-    try {
-      await createProject(name);
-      toast.success(`项目「${name}」已创建`);
-      setProjModalOpen(false); setProjName('');
-      void fetchProjects();
-    } catch (e) { toast.error(e instanceof Error ? e.message : '创建失败'); } finally { setProjBusy(false); }
-  };
-
-  const submitAddMember = async (): Promise<void> => {
-    if (!addMemberProj || !memberUser) return;
-    setMemberBusy(true);
-    try {
-      await addProjectMember(addMemberProj.id, Number(memberUser));
-      toast.success('成员已添加');
-      setMemberUser('');
-      setAddMemberProj(null);
-      void fetchProjects();
-      void fetchUsers();
-    } catch (e) { toast.error(e instanceof Error ? e.message : '添加失败'); } finally { setMemberBusy(false); }
-  };
-
-  const removeMember = async (p: AdminProject, userId: number, username: string): Promise<void> => {
-    try {
-      await removeProjectMember(p.id, userId);
-      toast.success(`已将 ${username} 移出「${p.name}」`);
-      void fetchProjects();
-      void fetchUsers();
-    } catch (e) { toast.error(e instanceof Error ? e.message : '移除失败'); }
-  };
-
   const tabs: Array<{ key: Tab; label: string; icon: typeof Users }> = [
     { key: 'users', label: '用户管理', icon: Users },
     { key: 'invites', label: '邀请码', icon: Ticket },
-    { key: 'projects', label: '项目与成员', icon: FolderKanban },
   ];
-
-  const memberCandidates = useMemo(() => {
-    if (!addMemberProj) return [];
-    const inProject = new Set(addMemberProj.members.map((m) => m.userId));
-    return users.filter((u) => !u.disabled && !inProject.has(u.id));
-  }, [addMemberProj, users]);
 
   const th = 'px-3 py-2.5 text-left text-xs font-semibold text-stone-500 tracking-wide whitespace-nowrap';
   const td = 'px-3 py-2.5 text-sm text-slate-700 align-middle whitespace-nowrap';
@@ -231,7 +177,7 @@ const Settings: React.FC = () => {
     <div className="space-y-6">
       <PageHeader
         title="系统设置"
-        subtitle="用户账号、注册邀请码与项目成员管理（仅管理员可见）"
+        subtitle="系统运维：用户账号与注册邀请码管理（仅系统管理员可见）；项目请到「我的项目」页自助管理"
         actions={<SecondaryButton icon={RefreshCw} onClick={reloadCurrent} disabled={loading}>{loading ? '加载中…' : '刷新'}</SecondaryButton>}
       />
 
@@ -420,49 +366,6 @@ const Settings: React.FC = () => {
         </SurfaceCard>
       ) : null}
 
-      {/* ---- 项目与成员 ---- */}
-      {tab === 'projects' ? (
-        <SurfaceCard
-          title="项目与成员"
-          description="项目是成员级数据隔离的单位：成员仅可见所属项目内的数据集与任务。"
-          headerExtra={<PrimaryButton icon={Plus} onClick={() => setProjModalOpen(true)}>新建项目</PrimaryButton>}
-        >
-          <div className="space-y-4">
-            {projects.map((p) => (
-              <div key={p.id} className="border border-oil-border rounded-sm">
-                <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#faf9f7] border-b border-oil-border">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FolderKanban size={16} className="text-oil-red shrink-0" />
-                    <span className="font-medium text-slate-800 truncate">{p.name}</span>
-                    <StatusBadge tone="neutral">{p.members.length} 名成员</StatusBadge>
-                  </div>
-                  <SecondaryButton size="sm" icon={UserPlus} onClick={() => { setAddMemberProj(p); setMemberUser(''); }}>添加成员</SecondaryButton>
-                </div>
-                <div className="px-4 py-3 flex flex-wrap gap-2">
-                  {p.members.length ? p.members.map((m) => (
-                    <span key={m.userId} className="inline-flex items-center gap-2 border border-oil-border bg-white rounded-full pl-3 pr-1.5 py-1 text-sm">
-                      <span className="text-slate-700">{m.displayName || m.username}</span>
-                      <span className="text-xs text-stone-400">@{m.username}</span>
-                      <button
-                        type="button"
-                        onClick={() => void removeMember(p, m.userId, m.username)}
-                        title="移出项目"
-                        className="p-0.5 text-stone-400 hover:text-oil-red rounded-full transition-colors"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </span>
-                  )) : <span className="text-sm text-stone-400">暂无成员（新注册用户需加入项目才能看到项目数据）</span>}
-                </div>
-              </div>
-            ))}
-            {projects.length === 0 ? (
-              <p className="text-sm text-stone-400 text-center py-8">暂无项目</p>
-            ) : null}
-          </div>
-        </SurfaceCard>
-      ) : null}
-
       {/* ---- 重置密码弹窗 ---- */}
       <Modal
         open={resetTarget !== null}
@@ -555,58 +458,6 @@ const Settings: React.FC = () => {
         onCancel={() => setRevokeTarget(null)}
       />
 
-      {/* ---- 新建项目弹窗 ---- */}
-      <Modal
-        open={projModalOpen}
-        onClose={() => { if (!projBusy) setProjModalOpen(false); }}
-        closable={!projBusy}
-        eyebrow="PROJECT"
-        title="新建项目"
-        footer={
-          <>
-            <SecondaryButton disabled={projBusy} onClick={() => setProjModalOpen(false)}>取消</SecondaryButton>
-            <PrimaryButton disabled={projBusy} onClick={() => void submitCreateProject()}>
-              {projBusy ? <Loader2 size={15} className="animate-spin" /> : null}{projBusy ? '创建中…' : '创建'}
-            </PrimaryButton>
-          </>
-        }
-      >
-        <label className="block text-sm font-medium text-slate-700">
-          项目名称
-          <input type="text" value={projName} onChange={(e) => setProjName(e.target.value)} className={`mt-1.5 ${oilInputClass}`} placeholder="如：渤海湾盆地XX凹陷" autoFocus />
-        </label>
-      </Modal>
-
-      {/* ---- 添加项目成员弹窗 ---- */}
-      <Modal
-        open={addMemberProj !== null}
-        onClose={() => { if (!memberBusy) setAddMemberProj(null); }}
-        closable={!memberBusy}
-        eyebrow="PROJECT MEMBER"
-        title="添加项目成员"
-        subtitle={addMemberProj ? addMemberProj.name : ''}
-        footer={
-          <>
-            <SecondaryButton disabled={memberBusy} onClick={() => setAddMemberProj(null)}>取消</SecondaryButton>
-            <PrimaryButton disabled={memberBusy || !memberUser} onClick={() => void submitAddMember()}>
-              {memberBusy ? <Loader2 size={15} className="animate-spin" /> : null}{memberBusy ? '添加中…' : '添加'}
-            </PrimaryButton>
-          </>
-        }
-      >
-        <label className="block text-sm font-medium text-slate-700">
-          选择用户
-          <select value={memberUser} onChange={(e) => setMemberUser(e.target.value)} className={`mt-1.5 ${oilInputClass}`}>
-            <option value="">— 请选择 —</option>
-            {memberCandidates.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.displayName || u.username}（@{u.username}{u.role === 'admin' ? ' · 管理员' : ''}）
-              </option>
-            ))}
-          </select>
-        </label>
-        {memberCandidates.length === 0 ? <p className="text-xs text-stone-400 mt-3">没有可添加的用户（其余用户均已在项目中）。</p> : null}
-      </Modal>
     </div>
   );
 };

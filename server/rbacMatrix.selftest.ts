@@ -74,6 +74,16 @@ const insPred = (id: string, owner: number, modelId: string) =>
     .run(id, `pred-${id}`, modelId, owner, nowIso(), nowIso(), ws(id));
 insPred('pred-alice', aliceId, 'model-alice');
 insPred('pred-bob', bobId, 'model-bob');
+// v3：推理任务可见性经输入数据集所属项目推导，补登记数据集行
+const insPredDs = (jobId: string, project: string) =>
+  db
+    .prepare(
+      `INSERT INTO prediction_job_datasets (job_id, dataset_id, well_name, project, file_hash, snapshot_file)
+       VALUES (?, 1, 'w', ?, 'h', 's.xlsx')`,
+    )
+    .run(jobId, project);
+insPredDs('pred-alice', '项目A');
+insPredDs('pred-bob', '项目B');
 // 单井数据（created_by + project 区分）
 const insDj = (id: number, owner: number, project: string) =>
   db
@@ -195,7 +205,7 @@ try {
     headers: { 'content-type': 'application/json', Cookie: alice },
     body: JSON.stringify({ name: 'x', project: '项目B', datasetIds: [], config: {} }),
   });
-  assert.equal(createForeign.status, 403, 'alice 在项目B 创建任务 → 403');
+  assert.equal(createForeign.status, 404, 'alice 在项目B 创建任务 → 404（v3：非成员不暴露存在性）');
 
   // ---- 模型：list / detail ----
   const aliceModels = (await (await get('/api/models', alice)).json()) as {
@@ -204,7 +214,7 @@ try {
   assert.deepEqual(
     aliceModels.models.map((m) => m.id),
     ['model-alice'],
-    'alice 仅见自己创建的模型',
+    'alice 仅见自己项目A 的模型',
   );
   assert.equal((await get('/api/models/model-bob', alice)).status, 404, 'alice 访问 bob 模型 → 404');
   assert.equal(
@@ -220,7 +230,7 @@ try {
   assert.deepEqual(
     alicePreds.jobs.map((j) => j.id),
     ['pred-alice'],
-    'alice 仅见自己的推理任务',
+    'alice 仅见自己项目A 的推理任务',
   );
   assert.equal((await get('/api/prediction/jobs/pred-bob', alice)).status, 404, 'alice 访问 bob 推理 → 404');
 

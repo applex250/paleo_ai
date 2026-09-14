@@ -272,11 +272,13 @@ export const seismicRouter = (): express.Router => {
   const router = express.Router();
   router.use(express.json({ limit: '2mb' }));
 
-  // GET /overview —— 数据标注页·地震数据页签单请求载荷：
+  // GET /overview?project= —— 数据标注页·地震数据页签单请求载荷：
   // 文件元数据 + anno_status（0/1/2/3 对齐单井状态机）+ cube 解析状态 + 标注统计。
+  // project 可选：全局项目选择器选定后按项目过滤。
   router.get('/overview', (req, res) => {
     const scope = toDanjingAccessScope(resolveProjectScope(req.user!.id));
-    const rows = listDizhenOverview(scope);
+    const projectRaw = String(req.query.project ?? '').trim();
+    const rows = listDizhenOverview(scope, projectRaw || undefined);
     const out = rows.map((r) => {
       const cubeRow = getSeismicCube(r.filename);
       const annos = listSeismicAnnotations(r.filename);

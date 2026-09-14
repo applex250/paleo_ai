@@ -143,15 +143,15 @@ type LockState = 'ok' | 'other' | 'none' | 'missing';
 const lockState = (id: number, userId: number, username: string): LockState => {
   const row = db
     .prepare(
-      'SELECT locked_by AS by, lock_expire_at AS exp, created_by AS cb, project FROM danjing_dataset WHERE id = ?',
+      'SELECT locked_by AS by, lock_expire_at AS exp, project FROM danjing_dataset WHERE id = ?',
     )
-    .get(id) as { by?: string; exp?: string; cb?: number; project?: string } | undefined;
+    .get(id) as { by?: string; exp?: string; project?: string } | undefined;
   if (!row) return 'missing';
-  // RBAC（plan §7）：无权访问视为不存在（→404，不泄露存在性）。
+  // v3：可见性 = 项目成员资格（标注为 annotator+ 能力，全部角色可用）；
+  // 非成员视为不存在（→404，不泄露存在性）。
   const scope = resolveProjectScope(userId);
   if (
     !scope.admin &&
-    Number(row.cb) !== scope.userId &&
     !(typeof row.project === 'string' && scope.projects.includes(row.project))
   ) {
     return 'missing';
@@ -318,10 +318,9 @@ export const annotationRouter = (): Router => {
 
   // POST /api/annotation/micro-phase-rules?filename=xxx.xlsx body=原始字节
   // 列式规则：解析后原子替换历史规则并持久化（同事务内为每条微相注册颜色）
+  // v3：对全体登录用户开放——标注工作流的一部分（旧模型的 admin 闸门源于存量用户全被
+  // 设为 admin，扁平化后会把普通成员挡在标注流程外）。
   r.post('/micro-phase-rules', rawBody, (req: Request, res: Response) => {
-    if (!resolveProjectScope(req.user!.id).admin) {
-      return res.status(403).json({ ok: false, error: '仅管理员可修改全局亚相规则' });
-    }
     const filename = String((req.query.filename as string | undefined) ?? '');
     if (!/\.xlsx$/i.test(filename)) {
       return res.status(400).json({ ok: false, error: '仅支持 .xlsx 文件' });
@@ -347,10 +346,9 @@ export const annotationRouter = (): Router => {
 
   // POST /api/annotation/facies-colors  body={ names: string[] }
   // 批量确保相名称已登记，返回名称→HEX 映射（requireAuth 由 index 挂载）
+  // v3：对全体登录用户开放——编辑器标注新微相名时自动登记颜色是标注路径的必需调用；
+  // 颜色按序号确定性生成，不构成管理面权限。旧 admin 闸门同上（存量用户皆 admin，从未生效）。
   r.post('/facies-colors', jsonBody, (req: Request, res: Response) => {
-    if (!resolveProjectScope(req.user!.id).admin) {
-      return res.status(403).json({ ok: false, error: '仅管理员可登记相颜色' });
-    }
     const parsed = parseFaciesColorsPayload(req.body);
     if (!parsed.ok) {
       return res.status(400).json({ ok: false, error: parsed.error });

@@ -26,6 +26,7 @@ import {
 } from '../services/annotation';
 import { apiFetch } from '../services/http';
 import { fetchPredictionResults, type PredictionResultFile } from '../services/ml';
+import { useProjects } from '../components/ProjectContext';
 import WellLogEditor, { type WellLogEditorHandle } from '../welllog/components/WellLogEditor';
 import WellLogViewer from '../welllog/components/WellLogViewer';
 
@@ -64,17 +65,21 @@ const PredictionResults: React.FC = () => {
   exitingRef.current = exiting;
   finishingRef.current = finishing;
 
+  const { selectedProject } = useProjects();
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setResults(await fetchPredictionResults());
+      // 推理结果行自带 project 字段；全局选择器选定后按项目客户端过滤
+      const all = await fetchPredictionResults();
+      setResults(selectedProject ? all.filter((r) => r.project === selectedProject) : all);
     } catch (error) {
       setResults([]);
       toast.error(error instanceof Error ? error.message : '加载推理结果失败');
     } finally {
       setLoading(false);
     }
-  }, []); // Toast API 由 Provider 渲染时重建；加载函数保持稳定，避免提示触发重复请求。
+  }, [selectedProject, toast]);
 
   useEffect(() => {
     void load();

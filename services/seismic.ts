@@ -172,9 +172,11 @@ export interface SeismicOverviewFile {
   annoCounts: { total: number; confirmed: number; draft: number };
 }
 
-export const getSeismicOverview = (): Promise<ApiResult & { files?: SeismicOverviewFile[] }> =>
+export const getSeismicOverview = (
+  project?: string,
+): Promise<ApiResult & { files?: SeismicOverviewFile[] }> =>
   safe(
-    apiFetch('/api/seismic/overview')
+    apiFetch(`/api/seismic/overview${project ? `?project=${encodeURIComponent(project)}` : ''}`)
       .then(async (r) => {
         const d = (await r.json()) as { files?: SeismicOverviewFile[]; error?: string };
         if (Array.isArray(d.files)) return { ok: true, files: d.files };

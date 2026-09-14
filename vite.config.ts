@@ -12,6 +12,12 @@ export default defineConfig({
         changeOrigin: true,
       },
     },
+    // data01/ 在仓库根目录内且写入频繁（SQLite WAL/-shm 每个事务都在变、ML 任务产物
+    // 持续落盘）。这些文件与前端模块无关，但会以海量事件冲击 Windows 上的文件监听器，
+    // 是开发服务器随机崩溃（exit code 3221226505 / 0xC0000409）与内存膨胀的诱因，必须排除。
+    watch: {
+      ignored: ['**/data01/**', '**/node_modules/**'],
+    },
   },
   build: {
     rollupOptions: {

@@ -3,7 +3,7 @@
 import express, { Router, type Request, Response, NextFunction } from 'express';
 import { randomBytes, scrypt, timingSafeEqual, type BinaryLike } from 'node:crypto';
 import { promisify } from 'node:util';
-import { cachedPrepare, db } from './db';
+import { cachedPrepare, db, allocateUserUid } from './db';
 import { getUserRole } from './authz';
 
 // 扩展 Express 的 Request，注入当前登录用户
@@ -17,6 +17,8 @@ export interface AuthUser {
   id: number;
   username: string;
   displayName?: string;
+  /** 用户短 ID（8 位，全平台唯一）：登录名之外的对外标识，用于展示与添加工友。 */
+  uid: string;
 }
 
 const KEY_LEN = 64;
@@ -198,13 +200,13 @@ export const bootstrapAuth = async (): Promise<void> => {
     ),
   );
   const stmt = db.prepare(
-    'INSERT OR IGNORE INTO users (username, password_hash, display_name, created_at, role) VALUES (?, ?, ?, ?, ?)',
+    'INSERT OR IGNORE INTO users (username, password_hash, display_name, created_at, role, uid) VALUES (?, ?, ?, ?, ?, ?)',
   );
   const now = isoNow();
   const created: string[] = [];
   for (const e of toCreate) {
     if (existing.has(e.username)) continue; // 已存在不重置密码
-    stmt.run(e.username, await hashPassword(e.pass), e.displayName, now, e.role);
+    stmt.run(e.username, await hashPassword(e.pass), e.displayName, now, e.role, allocateUserUid());
     created.push(e.username);
   }
   if (created.length > 0) {
@@ -398,9 +400,10 @@ const findUserByName = (
   displayName?: string;
   role: string;
   disabled: number;
+  uid: string;
 } | null => {
   const row = cachedPrepare(
-    'SELECT id, username, password_hash AS passwordHash, display_name AS displayName, role, disabled FROM users WHERE username = ? COLLATE NOCASE',
+    'SELECT id, username, password_hash AS passwordHash, display_name AS displayName, role, disabled, uid FROM users WHERE username = ? COLLATE NOCASE',
   )
     .get(username) as
     | {
@@ -410,6 +413,7 @@ const findUserByName = (
         displayName?: string;
         role: string;
         disabled: number;
+        uid: string;
       }
     | undefined;
   return row ?? null;
@@ -428,11 +432,11 @@ export const getSession = (token: string): AuthUser | null => {
   // 每个认证请求都会走到这里：使用 cachedPrepare 复用预编译语句。
   const row = cachedPrepare(
     `SELECT s.user_id AS uid, s.expires_at AS exp,
-              u.username AS uname, u.display_name AS dname, u.disabled AS disabled
+              u.username AS uname, u.display_name AS dname, u.disabled AS disabled, u.uid AS ucode
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token = ?`,
   )
-    .get(token) as { uid: number; exp: string; uname: string; dname?: string; disabled: number } | undefined;
+    .get(token) as { uid: number; exp: string; uname: string; dname?: string; disabled: number; ucode: string } | undefined;
   if (!row) return null;
   // 被禁用账户：存量会话立即失效（软删除语义）。
   if (row.disabled) {
@@ -443,7 +447,7 @@ export const getSession = (token: string): AuthUser | null => {
     cachedPrepare('DELETE FROM sessions WHERE token = ?').run(token);
     return null;
   }
-  return { id: row.uid, username: row.uname, displayName: row.dname };
+  return { id: row.uid, username: row.uname, displayName: row.dname, uid: row.ucode };
 };
 
 export const deleteSession = (token: string): void => {
@@ -549,7 +553,13 @@ export const authRouter = (): Router => {
       setSessionCookie(res, token);
       logAuthEvent('login_success', { username: normUser, ip });
       return res.json({
-        user: { id: u.id, username: u.username, displayName: u.displayName, role: u.role },
+        user: {
+          id: u.id,
+          username: u.username,
+          displayName: u.displayName,
+          role: u.role,
+          uid: u.uid,
+        },
       });
     } catch (e) {
       // Express 4 不捕获异步 handler 的 reject：未处理拒绝会按 Node 默认策略直接退出进程。
@@ -622,13 +632,14 @@ export const authRouter = (): Router => {
       }
 
       const role = inv.role === 'admin' ? 'admin' : 'member';
+      const newUid = allocateUserUid();
       let newId: number;
       try {
         const info = db
           .prepare(
-            'INSERT INTO users (username, password_hash, display_name, created_at, role, disabled) VALUES (?, ?, ?, ?, ?, 0)',
+            'INSERT INTO users (username, password_hash, display_name, created_at, role, disabled, uid) VALUES (?, ?, ?, ?, ?, 0, ?)',
           )
-          .run(normUser, passwordHash, display, isoNow(), role);
+          .run(normUser, passwordHash, display, isoNow(), role, newUid);
         newId = Number(info.lastInsertRowid);
       } catch (e) {
         // 兜底同名竞态（理论上上方检查后无 await，不会走到）：UNIQUE 冲突 → 400 而非 500/崩溃。
@@ -641,7 +652,9 @@ export const authRouter = (): Router => {
       const token = createSession(newId);
       setSessionCookie(res, token);
       logAuthEvent('register_success', { username: normUser, role, ip });
-      return res.json({ user: { id: newId, username: normUser, displayName: display, role } });
+      return res.json({
+        user: { id: newId, username: normUser, displayName: display, role, uid: newUid },
+      });
     } catch (e) {
       console.error('[auth] register 异常:', e);
       return res.status(500).json({ error: '注册服务异常，请稍后重试' });

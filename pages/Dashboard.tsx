@@ -11,6 +11,7 @@ import {
   type AnnoProgress,
   type DashboardOverview,
 } from '../services/dashboard';
+import { useProjects } from '../components/ProjectContext';
 
 // 标注进度分段（对齐 STATUS_STYLE 的四态语义与配色）
 const ANNO_SEGMENTS: Array<{ key: keyof Omit<AnnoProgress, 'total' | 'doneRate'>; label: string; color: string }> = [
@@ -58,18 +59,19 @@ const Dashboard: React.FC = () => {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const { selectedProject } = useProjects();
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setOverview(await fetchDashboardOverview());
+      setOverview(await fetchDashboardOverview(selectedProject ?? undefined));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedProject]);
 
   useEffect(() => {
     load();

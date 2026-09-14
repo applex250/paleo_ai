@@ -19,6 +19,7 @@ import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Pagination } from '../components/ui/Pagination';
 import { useToast } from '../components/ui/Toast';
+import { useProjects } from '../components/ProjectContext';
 import {
   deleteModel,
   fetchModel,
@@ -142,6 +143,8 @@ const ModelRegistry: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [qInput]);
 
+  const { selectedProject } = useProjects();
+
   const loadModels = useCallback(async () => {
     setLoading(true);
     try {
@@ -154,6 +157,7 @@ const ModelRegistry: React.FC = () => {
         order,
         limit,
         offset,
+        project: selectedProject ?? undefined,
       };
       const res = await fetchModels(params);
       setModels(res.models);
@@ -163,7 +167,7 @@ const ModelRegistry: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [filters, offset, toast]);
+  }, [filters, offset, toast, selectedProject]);
 
   useEffect(() => {
     loadModels();

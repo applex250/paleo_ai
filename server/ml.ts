@@ -26,17 +26,54 @@ import {
   type MlPreflightResult,
   type MlTrainConfig,
 } from './mlCore';
-import { resolveProjectScope, canAccessProject, projectScopeClause, type ProjectScope } from './authz';
+import {
+  resolveProjectScope,
+  canAccessProject,
+  checkProjectRole,
+  projectScopeClause,
+  type ProjectScope,
+} from './authz';
 
-/** 任务/模型行是否在用户访问范围内（admin 全部；member：本人创建或所属项目）。 */
+/**
+ * 任务/模型行是否在用户访问范围内（v3：可见性 = 项目成员资格；系统管理员全见）。
+ * 训练任务行自带 project 列；推理任务行无 project，改用 predictionJobProject 推导。
+ */
 const jobRowAccessible = (
   row: { createdBy?: unknown; project?: unknown },
   scope: ProjectScope,
 ): boolean => {
   if (scope.admin) return true;
-  if (Number(row.createdBy) === scope.userId) return true;
   const p = row.project;
   return typeof p === 'string' && scope.projects.includes(p);
+};
+
+/** 推理任务的项目归属：取其输入数据集的首个项目（创建时全部输入同属可访问项目）。 */
+const predictionJobProject = (id: string): string | null => {
+  const row = db
+    .prepare('SELECT project FROM prediction_job_datasets WHERE job_id = ? AND project IS NOT NULL LIMIT 1')
+    .get(id) as { project?: string } | undefined;
+  return row?.project ?? null;
+};
+
+/** 推理任务行可访问性（项目成员资格）。 */
+const predictionJobAccessible = (
+  row: Record<string, unknown>,
+  scope: ProjectScope,
+): boolean => {
+  if (scope.admin) return true;
+  const p = predictionJobProject(String(row.id));
+  return p != null && scope.projects.includes(p);
+};
+
+/** 模型版本的项目归属（经其来源训练任务推导）。 */
+const modelProject = (modelVersionId: string): string | null => {
+  const row = db
+    .prepare(
+      `SELECT t.project AS project FROM model_versions m
+       JOIN training_jobs t ON t.id = m.training_job_id WHERE m.id = ?`,
+    )
+    .get(modelVersionId) as { project?: string } | undefined;
+  return row?.project ?? null;
 };
 
 /** 分页参数（plan §14.1）：limit 默认 100、上限 500；offset 默认 0。 */
@@ -437,8 +474,9 @@ export const trainingRouter = (): Router => {
     try {
       const project = String(req.body?.project ?? '').trim();
       const scope = resolveProjectScope(req.user!.id);
-      if (!project || !canAccessProject(scope, project)) {
-        return res.status(403).json({ groups: [], errors: ['无权访问指定项目'] });
+      const denied = checkProjectRole(scope, project, 'maintainer');
+      if (denied) {
+        return res.status(denied.status).json({ groups: [], errors: [denied.error] });
       }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
@@ -454,8 +492,9 @@ export const trainingRouter = (): Router => {
     try {
       const project = String(req.body?.project ?? '').trim();
       const scope = resolveProjectScope(req.user!.id);
-      if (!project || !canAccessProject(scope, project)) {
-        return res.status(403).json({ coordinates: [], errors: ['无权访问指定项目'] });
+      const denied = checkProjectRole(scope, project, 'maintainer');
+      if (denied) {
+        return res.status(denied.status).json({ coordinates: [], errors: [denied.error] });
       }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
@@ -471,8 +510,9 @@ export const trainingRouter = (): Router => {
     try {
       const project = String(req.body?.project ?? '').trim();
       const scope = resolveProjectScope(req.user!.id);
-      if (!project || !canAccessProject(scope, project)) {
-        return res.status(403).json({ ok: false, errors: ['无权访问指定项目'], warnings: [], wells: [] });
+      const denied = checkProjectRole(scope, project, 'maintainer');
+      if (denied) {
+        return res.status(denied.status).json({ ok: false, errors: [denied.error], warnings: [], wells: [] });
       }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
@@ -491,8 +531,9 @@ export const trainingRouter = (): Router => {
     try {
       const project = String(req.body?.project ?? '').trim();
       const scope = resolveProjectScope(req.user!.id);
-      if (!project || !canAccessProject(scope, project)) {
-        return res.status(403).json({ error: '无权在指定项目下创建任务' });
+      const denied = checkProjectRole(scope, project, 'maintainer');
+      if (denied) {
+        return res.status(denied.status).json({ error: denied.error });
       }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
@@ -522,7 +563,10 @@ export const trainingRouter = (): Router => {
 
   router.get('/jobs', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
-    const { sql, params } = projectScopeClause(scope, 'j.project', 'j.created_by');
+    const { sql, params } = projectScopeClause(scope, 'j.project');
+    const projectFilter = String(req.query.project ?? '').trim();
+    const pCond = projectFilter ? ` AND (? = '' OR j.project = ?)` : '';
+    const pParams = projectFilter ? [projectFilter, projectFilter] : [];
     const { limit, offset } = parsePagination(req);
     const rows = db
       .prepare(
@@ -534,14 +578,14 @@ export const trainingRouter = (): Router => {
                 COUNT(d.dataset_id) AS datasetCount
          FROM training_jobs j
          LEFT JOIN training_job_datasets d ON d.job_id = j.id
-         WHERE 1=1${sql}
+         WHERE 1=1${pCond}${sql}
          GROUP BY j.id ORDER BY j.created_at DESC LIMIT ? OFFSET ?`,
       )
-      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+      .all(...pParams, ...params, limit, offset) as Array<Record<string, unknown>>;
     const total = (
       db
-        .prepare(`SELECT COUNT(*) AS n FROM training_jobs j WHERE 1=1${sql}`)
-        .get(...params) as { n: number }
+        .prepare(`SELECT COUNT(*) AS n FROM training_jobs j WHERE 1=1${pCond}${sql}`)
+        .get(...pParams, ...params) as { n: number }
     ).n;
     const jobs = rows.map(publicTrainingJob);
     if (!scope.admin) jobs.forEach((j) => { delete (j as Record<string, unknown>).traceback; }); // §9.3.6 traceback 仅管理员
@@ -605,6 +649,8 @@ export const trainingRouter = (): Router => {
     const row = trainingJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
     if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    const denied = checkProjectRole(scope, String(row.project ?? ''), 'maintainer');
+    if (denied) return res.status(denied.status).json({ error: denied.error });
     const status = String(row.status);
     if (['completed', 'failed', 'canceled'].includes(status)) {
       return res.status(409).json({ error: '当前状态不能取消' });
@@ -632,6 +678,8 @@ export const trainingRouter = (): Router => {
     const original = trainingJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
     if (!original || !jobRowAccessible(original, scope)) return res.status(404).json({ error: '任务不存在' });
+    const denied = checkProjectRole(scope, String(original.project ?? ''), 'maintainer');
+    if (denied) return res.status(denied.status).json({ error: denied.error });
     if (!['failed', 'canceled'].includes(String(original.status))) {
       return res.status(409).json({ error: '只有失败或已取消任务可以重试' });
     }
@@ -714,9 +762,10 @@ export const trainingRouter = (): Router => {
 };
 
 // plan §5：模型 CRUD 列与序列化。tags 存 JSON 字符串，输出为 string[]；notes 为字符串。
-const MODEL_SELECT_COLS = `id, name, version, training_job_id AS trainingJobId, model_name AS modelName,
-  status, deployed, metrics_json AS metricsJson, manifest_json AS manifestJson,
-  tags, notes, created_by AS createdBy, created_at AS createdAt`;
+// v3：模型可见性/操作按其来源训练任务的项目授权，序列化补 project 字段。
+const MODEL_SELECT_COLS = `m.id, m.name, m.version, m.training_job_id AS trainingJobId, m.model_name AS modelName,
+  m.status, m.deployed, m.metrics_json AS metricsJson, m.manifest_json AS manifestJson,
+  m.tags, m.notes, m.created_by AS createdBy, m.created_at AS createdAt, t.project AS project`;
 const VALID_MODEL_STATUSES = ['开发中', '已验证', '已废弃'];
 
 function serializeModel(row: Record<string, unknown>): Record<string, unknown> {
@@ -804,56 +853,72 @@ export const modelRouter = (): Router => {
   const router = Router();
   router.use(express.json({ limit: '2mb' }));
 
-  // plan §5.5：动态 where 组装——q/status/deployed/tag 过滤 + 白名单 sort/order；全部参数化。
+  // plan §5.5：动态 where 组装——q/status/deployed/tag/project 过滤 + 白名单 sort/order；全部参数化。
+  // v3：非系统管理员按「来源训练任务所属项目」的成员资格过滤。
   router.get('/', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
     const conds: string[] = [];
     const params: Array<number | string> = [];
     if (!scope.admin) {
-      conds.push('created_by = ?');
-      params.push(scope.userId);
+      if (scope.projects.length === 0) {
+        conds.push('0');
+      } else {
+        const ph = scope.projects.map(() => '?').join(',');
+        conds.push(`t.project IN (${ph})`);
+        params.push(...scope.projects);
+      }
     }
     const q = String(req.query.q ?? '').trim();
     if (q) {
-      conds.push('name LIKE ?');
+      conds.push('m.name LIKE ?');
       params.push(`%${q}%`);
     }
     const status = String(req.query.status ?? '').trim();
     if (status) {
-      conds.push('status = ?');
+      conds.push('m.status = ?');
       params.push(status);
     }
     const deployed = String(req.query.deployed ?? '');
     if (deployed === '0' || deployed === '1') {
-      conds.push('deployed = ?');
+      conds.push('m.deployed = ?');
       params.push(deployed);
     }
     const tag = String(req.query.tag ?? '').trim();
     if (tag) {
-      conds.push('tags LIKE ?');
+      conds.push('m.tags LIKE ?');
       params.push(`%"${tag}"%`);
     }
+    const projectFilter = String(req.query.project ?? '').trim();
+    if (projectFilter) {
+      conds.push('t.project = ?');
+      params.push(projectFilter);
+    }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
-    const sortMap: Record<string, string> = { created_at: 'created_at', name: 'name' };
-    const sortCol = sortMap[String(req.query.sort)] ?? 'created_at'; // 列名仅取白名单
+    const sortMap: Record<string, string> = { created_at: 'm.created_at', name: 'm.name' };
+    const sortCol = sortMap[String(req.query.sort)] ?? 'm.created_at'; // 列名仅取白名单
     const order = String(req.query.order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
     const { limit, offset } = parsePagination(req);
     const rows = db
       .prepare(
-        `SELECT ${MODEL_SELECT_COLS} FROM model_versions ${where} ORDER BY ${sortCol} ${order} LIMIT ? OFFSET ?`,
+        `SELECT ${MODEL_SELECT_COLS} FROM model_versions m
+         JOIN training_jobs t ON t.id = m.training_job_id ${where}
+         ORDER BY ${sortCol} ${order} LIMIT ? OFFSET ?`,
       )
       .all(...params, limit, offset) as Array<Record<string, unknown>>;
     const total = (
-      db.prepare(`SELECT COUNT(*) AS n FROM model_versions ${where}`).get(...params) as { n: number }
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM model_versions m JOIN training_jobs t ON t.id = m.training_job_id ${where}`,
+        ).get(...params) as { n: number }
     ).n;
     return res.json({ models: rows.map(serializeModel), total, limit, offset });
   });
   router.get('/:id/download', (req, res) => {
     const row = db
-      .prepare('SELECT artifact_dir AS artifactDir, created_by AS createdBy FROM model_versions WHERE id = ?')
-      .get(req.params.id) as { artifactDir?: string; createdBy?: unknown } | undefined;
+      .prepare('SELECT artifact_dir AS artifactDir FROM model_versions WHERE id = ?')
+      .get(req.params.id) as { artifactDir?: string } | undefined;
     const scope = resolveProjectScope(req.user!.id);
-    if (!row?.artifactDir || !jobRowAccessible({ createdBy: row.createdBy }, scope))
+    if (!row?.artifactDir || !canAccessProject(scope, modelProject(req.params.id)))
       return res.status(404).json({ error: '模型不存在' });
     const file = String(req.query.file ?? 'manifest.json');
     if (!['manifest.json', 'metrics.json', 'fold_metrics.csv', 'model.pt'].includes(file)) {
@@ -865,22 +930,30 @@ export const modelRouter = (): Router => {
   });
   router.get('/:id', (req, res) => {
     const row = db
-      .prepare(`SELECT ${MODEL_SELECT_COLS} FROM model_versions WHERE id = ?`)
+      .prepare(
+        `SELECT ${MODEL_SELECT_COLS} FROM model_versions m
+         JOIN training_jobs t ON t.id = m.training_job_id WHERE m.id = ?`,
+      )
       .get(req.params.id) as Record<string, unknown> | undefined;
     const scope = resolveProjectScope(req.user!.id);
-    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '模型不存在' });
+    if (!row || !canAccessProject(scope, modelProject(req.params.id))) {
+      return res.status(404).json({ error: '模型不存在' });
+    }
     return res.json({ model: serializeModel(row) });
   });
 
   // plan §5.3：PATCH 重命名/备注/状态/上线开关/标签。逐字段校验，动态拼 SET，全部参数化。
+  // v3：编辑模型需「可编辑」及以上角色。
   router.patch('/:id', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
-    const row = db
-      .prepare('SELECT id, created_by AS createdBy FROM model_versions WHERE id = ?')
-      .get(req.params.id) as { id: string; createdBy?: unknown } | undefined;
-    if (!row || !jobRowAccessible({ createdBy: row.createdBy }, scope)) {
+    const exists = db
+      .prepare('SELECT 1 AS ok FROM model_versions WHERE id = ?')
+      .get(req.params.id) as { ok?: number } | undefined;
+    if (!exists || !canAccessProject(scope, modelProject(req.params.id))) {
       return res.status(404).json({ error: '模型不存在' });
     }
+    const denied = checkProjectRole(scope, modelProject(req.params.id), 'maintainer');
+    if (denied) return res.status(denied.status).json({ error: denied.error });
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const built = buildModelPatchSets(body, res);
     if (!built) return; // 校验失败已 res
@@ -890,7 +963,10 @@ export const modelRouter = (): Router => {
     built.params.push(req.params.id);
     db.prepare(`UPDATE model_versions SET ${built.sets.join(', ')} WHERE id = ?`).run(...built.params);
     const updated = db
-      .prepare(`SELECT ${MODEL_SELECT_COLS} FROM model_versions WHERE id = ?`)
+      .prepare(
+        `SELECT ${MODEL_SELECT_COLS} FROM model_versions m
+         JOIN training_jobs t ON t.id = m.training_job_id WHERE m.id = ?`,
+      )
       .get(req.params.id) as Record<string, unknown>;
     return res.json({ ok: true, model: serializeModel(updated) });
   });
@@ -898,24 +974,21 @@ export const modelRouter = (): Router => {
   // plan §5.4：保护式 DELETE——已上线/被推理引用 → 409；先磁盘后 DB；artifact_dir 须在 TRAINING_ROOT 下。
   // 级联：模型删除时同步删除其来源训练任务（训练队列记录）及指标/事件/数据集引用/任务工作区。
   // 模型由训练任务注册且 training_job_id UNIQUE（1:1），不存在多模型共享一个任务的情形。
+  // v3：删除模型需「可编辑」及以上角色。
   router.delete('/:id', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
     const row = db
       .prepare(
-        'SELECT id, artifact_dir AS artifactDir, deployed, created_by AS createdBy, training_job_id AS trainingJobId FROM model_versions WHERE id = ?',
+        'SELECT id, artifact_dir AS artifactDir, deployed, training_job_id AS trainingJobId FROM model_versions WHERE id = ?',
       )
       .get(req.params.id) as
-      | {
-          id: string;
-          artifactDir: string;
-          deployed: number;
-          createdBy?: unknown;
-          trainingJobId?: string;
-        }
+      | { id: string; artifactDir: string; deployed: number; trainingJobId?: string }
       | undefined;
-    if (!row || !jobRowAccessible({ createdBy: row.createdBy }, scope)) {
+    if (!row || !canAccessProject(scope, modelProject(req.params.id))) {
       return res.status(404).json({ error: '模型不存在' });
     }
+    const denied = checkProjectRole(scope, modelProject(req.params.id), 'maintainer');
+    if (denied) return res.status(denied.status).json({ error: denied.error });
     if (Number(row.deployed) === 1) {
       return res.status(409).json({ code: 'MODEL_DEPLOYED', error: '模型已上线，请先下线再删除' });
     }
@@ -991,14 +1064,25 @@ export const modelRouter = (): Router => {
 };
 
 // plan §6.2：推理任务保护式删除（事务删行 → 提交 → 删 workspace → 回收孤儿快照）。
+// v3：可删除者 = 任务创建者本人 或 项目「可编辑」及以上（annotateOnly 由调用方传入控制）。
 const PREDICTION_TERMINAL = ['completed', 'failed', 'canceled'];
 type PredictionDeleteResult =
   | { ok: true }
   | { ok: false; status: number; code?: string; error: string };
-function deletePredictionJobCascade(id: string, scope: ProjectScope): PredictionDeleteResult {
+function deletePredictionJobCascade(
+  id: string,
+  scope: ProjectScope,
+  requesterId: number,
+): PredictionDeleteResult {
   const row = predictionJobRow(id);
-  if (!row || !jobRowAccessible(row, scope)) {
+  if (!row || !predictionJobAccessible(row, scope)) {
     return { ok: false, status: 404, error: '任务不存在' };
+  }
+  const project = predictionJobProject(id);
+  const isCreator = Number(row.createdBy) === requesterId;
+  if (!isCreator) {
+    const denied = checkProjectRole(scope, project, 'maintainer');
+    if (denied) return { ok: false, status: denied.status, error: denied.error };
   }
   if (!PREDICTION_TERMINAL.includes(String(row.status))) {
     return { ok: false, status: 409, code: 'JOB_ACTIVE', error: '任务仍在进行，请先取消' };
@@ -1062,11 +1146,12 @@ export const predictionRouter = (): Router => {
       const scope = resolveProjectScope(req.user!.id);
       const modelVersionId = String(req.body?.modelVersionId ?? '').trim();
       const model = db
-        .prepare('SELECT id, artifact_dir AS artifactDir, manifest_json AS manifestJson, created_by AS createdBy FROM model_versions WHERE id = ?')
-        .get(modelVersionId) as { id: string; artifactDir: string; manifestJson: string; createdBy?: unknown } | undefined;
+        .prepare('SELECT id, artifact_dir AS artifactDir, manifest_json AS manifestJson FROM model_versions WHERE id = ?')
+        .get(modelVersionId) as { id: string; artifactDir: string; manifestJson: string } | undefined;
       if (!model) return res.status(400).json({ error: '模型版本不存在' });
-      if (!scope.admin && Number(model.createdBy) !== scope.userId) {
-        return res.status(403).json({ error: '无权使用该模型版本' });
+      // v3：发起推理是「标注员」及以上能力——模型对其所属项目成员开放。
+      if (!canAccessProject(scope, modelProject(modelVersionId))) {
+        return res.status(403).json({ error: '无法使用：你不是该模型所属项目的成员' });
       }
       const datasetIds = Array.isArray(req.body?.datasetIds)
         ? req.body.datasetIds.map(Number)
@@ -1139,12 +1224,20 @@ export const predictionRouter = (): Router => {
 
   router.get('/jobs', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
-    // plan §6.5：动态 where——q/status/modelVersionId 过滤；全部参数化。
+    // plan §6.5：动态 where——q/status/modelVersionId/project 过滤；全部参数化。
+    // v3：可见性 = 输入数据集所属项目的成员资格（经 prediction_job_datasets 推导）。
     const conds: string[] = [];
     const params: Array<number | string> = [];
     if (!scope.admin) {
-      conds.push('created_by = ?');
-      params.push(scope.userId);
+      if (scope.projects.length === 0) {
+        conds.push('0');
+      } else {
+        const ph = scope.projects.map(() => '?').join(',');
+        conds.push(
+          `EXISTS (SELECT 1 FROM prediction_job_datasets pd WHERE pd.job_id = prediction_jobs.id AND pd.project IN (${ph}))`,
+        );
+        params.push(...scope.projects);
+      }
     }
     const q = String(req.query.q ?? '').trim();
     if (q) {
@@ -1160,6 +1253,13 @@ export const predictionRouter = (): Router => {
     if (modelVersionId) {
       conds.push('model_version_id = ?');
       params.push(modelVersionId);
+    }
+    const projectFilter = String(req.query.project ?? '').trim();
+    if (projectFilter) {
+      conds.push(
+        'EXISTS (SELECT 1 FROM prediction_job_datasets pd2 WHERE pd2.job_id = prediction_jobs.id AND pd2.project = ?)',
+      );
+      params.push(projectFilter);
     }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
     const { limit, offset } = parsePagination(req);
@@ -1201,7 +1301,7 @@ export const predictionRouter = (): Router => {
     }
     const results = ids.map((id) => {
       try {
-        const r = deletePredictionJobCascade(id, scope);
+        const r = deletePredictionJobCascade(id, scope, req.user!.id);
         return r.ok
           ? { id, ok: true }
           : { id, ok: false, ...(r.code ? { code: r.code } : {}), error: r.error };
@@ -1214,13 +1314,13 @@ export const predictionRouter = (): Router => {
   router.get('/jobs/:id/events', (req, res) => {
     const row = predictionJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
-    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    if (!row || !predictionJobAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     streamEvents(req, res, req.params.id);
   });
   router.get('/jobs/:id/download', (req, res) => {
     const row = predictionJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
-    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    if (!row || !predictionJobAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const result = row.result as Record<string, unknown> | null;
     const file = String(req.query.file ?? 'csv');
     if (file === 'csv') {
@@ -1236,7 +1336,7 @@ export const predictionRouter = (): Router => {
   router.get('/jobs/:id', (req, res) => {
     const row = predictionJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
-    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    if (!row || !predictionJobAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const datasets = db
       .prepare(
         `SELECT dataset_id AS datasetId, well_name AS wellName, project, file_hash AS fileHash
@@ -1249,7 +1349,7 @@ export const predictionRouter = (): Router => {
   router.delete('/jobs/:id', (req, res) => {
     const scope = resolveProjectScope(req.user!.id);
     try {
-      const r = deletePredictionJobCascade(req.params.id, scope);
+      const r = deletePredictionJobCascade(req.params.id, scope, req.user!.id);
       if (r.ok) return res.json({ ok: true });
       return res.status(r.status).json(r.code ? { code: r.code, error: r.error } : { error: r.error });
     } catch (e) {
@@ -1260,7 +1360,7 @@ export const predictionRouter = (): Router => {
   router.get('/jobs/:id/summary', (req, res) => {
     const row = predictionJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
-    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    if (!row || !predictionJobAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
     const result = row.result as Record<string, unknown> | null;
     if (!result || !result.summary) return res.status(404).json({ error: '结果摘要不存在' });
     return res.json({ summary: result.summary });
@@ -1268,7 +1368,12 @@ export const predictionRouter = (): Router => {
   router.post('/jobs/:id/cancel', (req, res) => {
     const row = predictionJobRow(req.params.id);
     const scope = resolveProjectScope(req.user!.id);
-    if (!row || !jobRowAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    if (!row || !predictionJobAccessible(row, scope)) return res.status(404).json({ error: '任务不存在' });
+    // v3：取消 = 任务创建者本人 或 项目「可编辑」及以上。
+    if (Number(row.createdBy) !== req.user!.id) {
+      const denied = checkProjectRole(scope, predictionJobProject(req.params.id), 'maintainer');
+      if (denied) return res.status(denied.status).json({ error: denied.error });
+    }
     const status = String(row.status);
     if (['completed', 'failed', 'canceled'].includes(status)) {
       return res.status(409).json({ error: '当前状态不能取消' });

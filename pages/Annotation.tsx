@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useEffect, useState } from 'react';
+import React, { useCallback, useRef, useEffect, useState } from 'react';
 import {
   Download,
   FileText,
@@ -13,11 +13,9 @@ import {
   Edit3,
   Eye,
   RefreshCw,
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
 } from 'lucide-react';
 import { apiFetch } from '../services/http';
+import { useProjects } from '../components/ProjectContext';
 import {
   lockAnnotation,
   finishAnnotation,
@@ -47,11 +45,6 @@ interface Msg {
   text: string;
 }
 
-interface ProjectGroup {
-  project: string;
-  items: DatasetFile[];
-}
-
 type ExitDialogMode = null | 'unsaved';
 
 const Annotation: React.FC = () => {
@@ -67,8 +60,8 @@ const Annotation: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [exitDialog, setExitDialog] = useState<ExitDialogMode>(null);
-  // 折叠组：默认全部折叠；key = 项目名，true=折叠
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  // v3：项目维度统一由侧边栏「项目」面板选择——选定后此处仅显示该项目数据（不做页内分组）
+  const { selectedProject } = useProjects();
   // 全局亚相→微相规则组（列序）；传给编辑器作深度定向微相推荐
   const [microPhaseRuleGroups, setMicroPhaseRuleGroups] = useState<MicroPhaseRuleGroup[]>([]);
   const [ruleSubPhaseCount, setRuleSubPhaseCount] = useState(0);
@@ -85,7 +78,9 @@ const Annotation: React.FC = () => {
   const fetchFiles = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch('/api/datasets?key=danjing');
+      const qs = new URLSearchParams({ key: 'danjing' });
+      if (selectedProject) qs.set('project', selectedProject);
+      const res = await apiFetch(`/api/datasets?${qs.toString()}`);
       const data = await res.json();
       setFiles(Array.isArray(data.files) ? data.files : []);
     } catch {
@@ -95,7 +90,7 @@ const Annotation: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedProject]);
 
   const applyRuleGroups = useCallback((groups: MicroPhaseRuleGroup[] | undefined, subCount?: number, microCount?: number) => {
     const list = Array.isArray(groups) ? groups : [];
@@ -130,25 +125,6 @@ const Annotation: React.FC = () => {
   const flash = (m: Msg) => {
     setMsg(m);
     window.setTimeout(() => setMsg(null), 3500);
-  };
-
-  // 按 project 分组；无项目名时归入「未分组」
-  const projectGroups = useMemo((): ProjectGroup[] => {
-    const map = new Map<string, DatasetFile[]>();
-    for (const f of files) {
-      const p = (f.project ?? '').trim() || '未分组';
-      const arr = map.get(p);
-      if (arr) arr.push(f);
-      else map.set(p, [f]);
-    }
-    return Array.from(map.entries()).map(([project, items]) => ({ project, items }));
-  }, [files]);
-
-  const toggleProject = (project: string) => {
-    setCollapsedProjects((prev) => ({
-      ...prev,
-      [project]: !(prev[project] ?? true),
-    }));
   };
 
   // 活动检测 + 锁心跳（editing 为 null 时不启用）
@@ -558,11 +534,9 @@ const Annotation: React.FC = () => {
           <div className="flex items-center gap-2">
             <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2 min-w-0">
               <Activity size={18} className="text-oil-red shrink-0" /> 单井数据 · 标注列表
-              {projectGroups.length > 0 && (
-                <span className="text-sm font-normal text-slate-500">
-                  · {projectGroups.length} 个项目
-                </span>
-              )}
+              <span className="text-sm font-normal text-slate-500">
+                · {selectedProject ?? '全部项目'}
+              </span>
             </h3>
             <div className="ml-auto shrink-0">
             <button
@@ -617,116 +591,96 @@ const Annotation: React.FC = () => {
             <Loader2 size={18} className="animate-spin" /> 加载列表…
           </div>
         ) : files.length > 0 ? (
-          <div className="divide-y divide-slate-100">
-            {projectGroups.map((g) => {
-              const collapsed = collapsedProjects[g.project] ?? true;
-              return (
-                <div key={g.project}>
-                  <button
-                    type="button"
-                    onClick={() => toggleProject(g.project)}
-                    className="w-full flex items-center gap-2 px-5 py-3 bg-slate-50 hover:bg-slate-100/80 text-left transition-colors"
+          /* 平铺直出（v3）：项目维度统一由侧边栏「项目」面板选择，行上保留项目徽章可辨归属 */
+          <div className="overflow-x-auto">
+            <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
+              <colgroup>
+                <col style={{ width: '24%' }} />
+                <col style={{ width: '7%' }} />
+                <col style={{ width: '12%' }} />
+                <col style={{ width: '9%' }} />
+                <col style={{ width: '11%' }} />
+                <col style={{ width: '10%' }} />
+                <col style={{ width: '27%' }} />
+              </colgroup>
+              <thead className="bg-slate-50 text-slate-500 font-medium">
+                <tr>
+                  <th className="px-6 py-3">数据集名称</th>
+                  <th className="px-6 py-3">格式</th>
+                  <th className="px-6 py-3">大小</th>
+                  <th className="px-6 py-3">创建日期</th>
+                  <th className="px-6 py-3">所属项目</th>
+                  <th className="px-6 py-3">状态</th>
+                  <th className="px-6 py-3">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {files.map((d) => (
+                  <tr
+                    key={d.id ?? d.filename}
+                    className="hover:bg-slate-50 transition-colors"
                   >
-                    {collapsed ? (
-                      <ChevronRight size={16} className="text-slate-400 shrink-0" />
-                    ) : (
-                      <ChevronDown size={16} className="text-slate-400 shrink-0" />
-                    )}
-                    <FolderOpen size={16} className="text-oil-red shrink-0" />
-                    <span className="font-semibold text-slate-800">{g.project}</span>
-                    <span className="text-xs text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
-                      {g.items.length} 条
-                    </span>
-                  </button>
-                  {!collapsed && (
-                    <div className="overflow-x-auto">
-                      {/* 固定列宽：各项目独立 table 时列坐标仍对齐 */}
-                      <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
-                        <colgroup>
-                          <col style={{ width: '26%' }} />
-                          <col style={{ width: '8%' }} />
-                          <col style={{ width: '10%' }} />
-                          <col style={{ width: '14%' }} />
-                          <col style={{ width: '12%' }} />
-                          <col style={{ width: '30%' }} />
-                        </colgroup>
-                        <thead className="bg-slate-50 text-slate-500 font-medium">
-                          <tr>
-                            <th className="px-6 py-3">数据集名称</th>
-                            <th className="px-6 py-3">格式</th>
-                            <th className="px-6 py-3">大小</th>
-                            <th className="px-6 py-3">创建日期</th>
-                            <th className="px-6 py-3">状态</th>
-                            <th className="px-6 py-3">操作</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {g.items.map((d) => (
-                            <tr
-                              key={d.id ?? d.filename}
-                              className="hover:bg-slate-50 transition-colors"
-                            >
-                              <td className="px-6 py-4 font-medium text-slate-900">
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <FileText size={16} className="text-slate-400 shrink-0" />
-                                  <span className="truncate" title={d.name}>{d.name}</span>
-                                </div>
-                              </td>
-                              <td className="px-6 py-4">
-                                <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-600 uppercase">
-                                  {d.ext || '—'}
-                                </span>
-                              </td>
-                              <td className="px-6 py-4 text-slate-500 whitespace-nowrap">{d.sizeText}</td>
-                              <td className="px-6 py-4 text-slate-500 whitespace-nowrap">{d.date}</td>
-                              <td className="px-6 py-4">
-                                <span
-                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
-                                    STATUS_STYLE[d.status] ?? STATUS_STYLE[0]
-                                  }`}
-                                >
-                                  {d.statusLabel ?? STATUS_LABEL[d.status] ?? '原始'}
-                                </span>
-                              </td>
-                              <td className="px-6 py-4 whitespace-nowrap">
-                                <div className="flex items-center gap-4 flex-nowrap">
-                                  <button
-                                    onClick={() => setPreviewing(d)}
-                                    className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0"
-                                    title="只读预览（不加锁）"
-                                  >
-                                    <Eye size={14} /> 预览
-                                  </button>
-                                  <button
-                                    onClick={() => handleEdit(d)}
-                                    className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1 shrink-0"
-                                    title="进入编辑（加锁）"
-                                  >
-                                    <Edit3 size={14} /> 数据编辑
-                                  </button>
-                                  <button
-                                    onClick={() => handleExportRow(d)}
-                                    className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0"
-                                  >
-                                    <Download size={14} /> 导出
-                                  </button>
-                                  <button
-                                    onClick={() => setDeleteTarget(d)}
-                                    className="text-red-600 hover:text-red-700 font-medium flex items-center gap-1 shrink-0"
-                                  >
-                                    <Trash2 size={14} /> 删除
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                    <td className="px-6 py-4 font-medium text-slate-900">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileText size={16} className="text-slate-400 shrink-0" />
+                        <span className="truncate" title={d.name}>{d.name}</span>
+                      </div>
+                    </td>
+                    <td className="px-6 py-4">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono bg-slate-100 text-slate-600 uppercase">
+                        {d.ext || '—'}
+                      </span>
+                    </td>
+                    <td className="px-6 py-4 text-slate-500 whitespace-nowrap">{d.sizeText}</td>
+                    <td className="px-6 py-4 text-slate-500 whitespace-nowrap">{d.date}</td>
+                    <td className="px-6 py-4">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded text-xs whitespace-nowrap bg-stone-100 text-slate-500" title={d.project ?? ''}>
+                        {d.project ?? '—'}
+                      </span>
+                    </td>
+                    <td className="px-6 py-4">
+                      <span
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${
+                          STATUS_STYLE[d.status] ?? STATUS_STYLE[0]
+                        }`}
+                      >
+                        {d.statusLabel ?? STATUS_LABEL[d.status] ?? '原始'}
+                      </span>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <div className="flex items-center gap-4 flex-nowrap">
+                        <button
+                          onClick={() => setPreviewing(d)}
+                          className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0"
+                          title="只读预览（不加锁）"
+                        >
+                          <Eye size={14} /> 预览
+                        </button>
+                        <button
+                          onClick={() => handleEdit(d)}
+                          className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1 shrink-0"
+                          title="进入编辑（加锁）"
+                        >
+                          <Edit3 size={14} /> 数据编辑
+                        </button>
+                        <button
+                          onClick={() => handleExportRow(d)}
+                          className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0"
+                        >
+                          <Download size={14} /> 导出
+                        </button>
+                        <button
+                          onClick={() => setDeleteTarget(d)}
+                          className="text-red-600 hover:text-red-700 font-medium flex items-center gap-1 shrink-0"
+                        >
+                          <Trash2 size={14} /> 删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : (
           <div className="p-12 text-center text-slate-400">

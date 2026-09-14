@@ -143,10 +143,14 @@ interface ModelRow {
   manifest_json: string;
   created_at: string;
   created_by: number;
+  /** v3：来源训练任务所属项目（对外推理按项目成员资格授权）。 */
+  project: string | null;
 }
 
-const MODEL_SELECT = `SELECT id, name, version, model_name, status, deployed,
-       metrics_json, manifest_json, created_at, created_by FROM model_versions`;
+// v3：模型对外可见性按「来源训练任务所属项目」授权，SELECT 附带 project 列。
+const MODEL_SELECT = `SELECT m.id, m.name, m.version, m.model_name, m.status, m.deployed,
+       m.metrics_json, m.manifest_json, m.created_at, m.created_by, t.project AS project
+       FROM model_versions m JOIN training_jobs t ON t.id = m.training_job_id`;
 
 const manifestInput = (
   manifestJson: string,
@@ -529,17 +533,21 @@ export const externalV1Router = (): Router => {
     const rows = (
       scope.admin
         ? db
-            .prepare(`${MODEL_SELECT} WHERE deployed = 1 ORDER BY created_at DESC`)
+            .prepare(`${MODEL_SELECT} WHERE m.deployed = 1 ORDER BY m.created_at DESC`)
             .all()
-        : db
-            .prepare(`${MODEL_SELECT} WHERE deployed = 1 AND created_by = ? ORDER BY created_at DESC`)
-            .all(auth.userId)
+        : scope.projects.length === 0
+          ? []
+          : db
+              .prepare(
+                `${MODEL_SELECT} WHERE m.deployed = 1 AND t.project IN (${scope.projects.map(() => '?').join(',')}) ORDER BY m.created_at DESC`,
+              )
+              .all(...scope.projects)
     ) as unknown as ModelRow[];
     const models = rows.map(modelSummary);
     return res.json({
       total: models.length,
       models,
-      note: '仅返回已上线模型；普通成员的密钥只可见/可调用本人创建的模型',
+      note: '仅返回已上线模型；密钥可见/可调用范围为持有人所属项目的模型',
     });
   });
 
@@ -567,11 +575,11 @@ export const externalV1Router = (): Router => {
         });
       }
       const scope = resolveProjectScope(auth.userId);
-      if (!scope.admin && Number(model.created_by) !== scope.userId) {
+      if (!scope.admin && !(typeof model.project === 'string' && scope.projects.includes(model.project))) {
         res.locals.apiMeta = { modelVersionId: model.id, error: 'MODEL_FORBIDDEN' };
         return res.status(403).json({
           code: 'MODEL_FORBIDDEN',
-          error: '无权调用该模型（仅模型创建者或管理员）',
+          error: '无权调用该模型（仅模型所属项目成员或管理员）',
         });
       }
       res.locals.apiMeta = { modelVersionId: model.id };
@@ -636,7 +644,15 @@ export const externalV1Router = (): Router => {
     const auth = res.locals.v1Auth as V1Auth;
     const job = loadPredictionJob(req.params.id);
     const scope = resolveProjectScope(auth.userId);
-    if (!job || (!scope.admin && Number(job.createdBy) !== auth.userId)) {
+    // v3：任务可见性 = 输入数据集所属项目的成员资格。
+    const jobProject = job
+      ? (db
+          .prepare(
+            'SELECT project FROM prediction_job_datasets WHERE job_id = ? AND project IS NOT NULL LIMIT 1',
+          )
+          .get(job.id) as { project?: string } | undefined)?.project ?? null
+      : null;
+    if (!job || (!scope.admin && !(typeof jobProject === 'string' && scope.projects.includes(jobProject)))) {
       return res.status(404).json({ code: 'JOB_NOT_FOUND', error: '推理任务不存在' });
     }
     res.locals.apiMeta = { modelVersionId: job.model_version_id, jobId: job.id };

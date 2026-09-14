@@ -11,6 +11,7 @@ import {
 import { BarChart3, Loader2 } from 'lucide-react';
 import { PageHeader, SurfaceCard } from '../components/ui/OilUI';
 import { fetchModel, fetchModels, type RegisteredModel } from '../services/ml';
+import { useProjects } from '../components/ProjectContext';
 
 const Evaluation: React.FC = () => {
   const [models, setModels] = useState<RegisteredModel[]>([]);
@@ -18,14 +19,16 @@ const Evaluation: React.FC = () => {
   const [model, setModel] = useState<RegisteredModel | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const { selectedProject } = useProjects();
+
   useEffect(() => {
-    fetchModels()
+    fetchModels({ project: selectedProject ?? undefined })
       .then((res) => {
         setModels(res.models);
         setSelectedId(res.models[0]?.id ?? '');
       })
       .finally(() => setLoading(false));
-  }, []);
+  }, [selectedProject]);
 
   useEffect(() => {
     if (!selectedId) {

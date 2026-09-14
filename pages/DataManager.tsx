@@ -1,13 +1,13 @@
 
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   UploadCloud, Download, FileText, Activity, Waves, LayoutGrid,
-  CheckCircle2, AlertCircle, Loader2, Trash2, RefreshCw,
-  ChevronDown, ChevronRight, FolderOpen,
+  CheckCircle2, AlertCircle, Loader2, Trash2, RefreshCw, FolderOpen,
 } from 'lucide-react';
 import { DataType, DatasetFile, STATUS_STYLE } from '../types';
 import { apiFetch } from '../services/http';
 import { PageHeader, PrimaryButton, SecondaryButton } from '../components/ui/OilUI';
+import { useProjects } from '../components/ProjectContext';
 
 // 三类数据（互斥）→ 后端文件夹 key
 const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '切片数据'];
@@ -33,11 +33,6 @@ interface Msg {
   text: string;
 }
 
-interface ProjectGroup {
-  project: string;
-  items: DatasetFile[];
-}
-
 // （导出改为直接下载真实文件，见 handleExportRow；不再生成 XML）
 
 const DataManager: React.FC = () => {
@@ -48,18 +43,21 @@ const DataManager: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [deleteTarget, setDeleteTarget] = useState<DatasetFile | null>(null);
 
-  // 单井导入：项目选择弹窗 + 本次上传共用的 project
+  // v3：项目维度统一由侧边栏「项目」面板管理——选定后此处仅显示该项目数据（不做页内分组）
+  const { projects, selectedProject } = useProjects();
+
+  // 单井导入：项目选择弹窗 + 本次上传共用的 project（仅从「我的项目」中选择）
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [projectDraft, setProjectDraft] = useState('');
   const [pendingProject, setPendingProject] = useState<string | null>(null);
-  // 折叠组：默认全部折叠；key = 项目名，true=折叠
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
 
-  // 拉取当前类型的真实文件列表
+  // 拉取当前类型的真实文件列表（带全局项目过滤）
   const fetchFiles = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch(`/api/datasets?key=${TYPE_KEY[activeType]}`);
+      const qs = new URLSearchParams({ key: TYPE_KEY[activeType] });
+      if (selectedProject) qs.set('project', selectedProject);
+      const res = await apiFetch(`/api/datasets?${qs.toString()}`);
       const data = await res.json();
       setFiles(Array.isArray(data.files) ? data.files : []);
     } catch {
@@ -69,7 +67,7 @@ const DataManager: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [activeType]);
+  }, [activeType, selectedProject]);
 
   useEffect(() => {
     fetchFiles();
@@ -80,41 +78,16 @@ const DataManager: React.FC = () => {
     window.setTimeout(() => setMsg(null), 3500);
   };
 
-  // 当前列表中已有的项目名（去重、按出现顺序）
-  const existingProjects = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    for (const f of files) {
-      const p = (f.project ?? '').trim();
-      if (!p || seen.has(p)) continue;
-      seen.add(p);
-      list.push(p);
-    }
-    return list;
-  }, [files]);
-
-  // 按 project 分组（三类数据统一：地震/切片与单井一致按项目折叠展示）
-  const projectGroups = useMemo((): ProjectGroup[] => {
-    const map = new Map<string, DatasetFile[]>();
-    for (const f of files) {
-      const p = (f.project ?? '').trim() || '未分组';
-      const arr = map.get(p);
-      if (arr) arr.push(f);
-      else map.set(p, [f]);
-    }
-    return Array.from(map.entries()).map(([project, items]) => ({ project, items }));
-  }, [files]);
-
-  // ---------- 导入：所有类型先选项目（后端 RBAC 要求地震/切片也归属项目），再选文件 ----------
+  // ---------- 导入：先从「我的项目」中选择归属项目，再选文件（上传需「可编辑」及以上权限） ----------
   const handleImportClick = () => {
-    setProjectDraft(existingProjects[0] ?? '');
+    setProjectDraft(selectedProject ?? projects[0]?.name ?? '');
     setProjectModalOpen(true);
   };
 
   const confirmProjectAndPickFiles = () => {
     const project = projectDraft.trim();
     if (!project) {
-      flash({ type: 'error', text: '请选择或输入项目名称后再继续。' });
+      flash({ type: 'error', text: '请先选择归属项目。' });
       return;
     }
     setPendingProject(project);
@@ -254,22 +227,16 @@ const DataManager: React.FC = () => {
     }
   };
 
-  const toggleProject = (project: string) => {
-    setCollapsedProjects((prev) => ({
-      ...prev,
-      [project]: !(prev[project] ?? true),
-    }));
-  };
-
   // 数据集分组表列宽（与 Annotation 单井组表一致，避免各组独立 table 列错位）
   const singleWellColgroup = (
     <colgroup>
-      <col style={{ width: '26%' }} />
-      <col style={{ width: '8%' }} />
-      <col style={{ width: '10%' }} />
-      <col style={{ width: '14%' }} />
+      <col style={{ width: '24%' }} />
+      <col style={{ width: '7%' }} />
       <col style={{ width: '12%' }} />
-      <col style={{ width: '30%' }} />
+      <col style={{ width: '9%' }} />
+      <col style={{ width: '11%' }} />
+      <col style={{ width: '10%' }} />
+      <col style={{ width: '27%' }} />
     </colgroup>
   );
 
@@ -289,6 +256,11 @@ const DataManager: React.FC = () => {
       </td>
       <td className="px-6 py-4 text-slate-500 whitespace-nowrap">{d.sizeText}</td>
       <td className="px-6 py-4 text-slate-500 whitespace-nowrap">{d.date}</td>
+      <td className="px-6 py-4">
+        <span className="inline-flex items-center px-2 py-0.5 rounded text-xs whitespace-nowrap bg-stone-100 text-slate-500" title={d.project ?? ''}>
+          {d.project ?? '—'}
+        </span>
+      </td>
       <td className="px-6 py-4">
         <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${STATUS_STYLE[d.status] ?? STATUS_STYLE[0]}`}>
           {d.statusLabel ?? d.status}
@@ -324,6 +296,7 @@ const DataManager: React.FC = () => {
         <th className="px-6 py-3">格式</th>
         <th className="px-6 py-3">大小</th>
         <th className="px-6 py-3">创建日期</th>
+        <th className="px-6 py-3">所属项目</th>
         <th className="px-6 py-3">状态</th>
         <th className="px-6 py-3">操作</th>
       </tr>
@@ -383,7 +356,7 @@ const DataManager: React.FC = () => {
             </h3>
             <p className="text-xs text-slate-500 mt-1">
               后端目录 data01/{TYPE_KEY[activeType]}/ · 共 {files.length} 个文件
-              {projectGroups.length > 0 ? ` · ${projectGroups.length} 个项目` : ''}
+              {selectedProject ? ` · 当前项目：${selectedProject}` : ' · 全部项目'}
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -423,48 +396,18 @@ const DataManager: React.FC = () => {
           </div>
         )}
 
-        {/* 表格：三类数据统一按项目分组折叠 */}
+        {/* 表格：平铺直出（v3：项目维度统一由侧边栏「项目」面板选择，页内不再分组） */}
         {loading ? (
           <div className="p-12 text-center text-slate-400 flex items-center justify-center gap-2">
             <Loader2 size={18} className="animate-spin" /> 加载真实文件列表…
           </div>
         ) : files.length > 0 ? (
-          <div className="divide-y divide-slate-100">
-            {projectGroups.map((g) => {
-              const collapsed = collapsedProjects[g.project] ?? true;
-              return (
-                <div key={g.project}>
-                  <button
-                    type="button"
-                    onClick={() => toggleProject(g.project)}
-                    className="w-full flex items-center gap-2 px-5 py-3 bg-slate-50 hover:bg-slate-100/80 text-left transition-colors"
-                  >
-                    {collapsed ? (
-                      <ChevronRight size={16} className="text-slate-400 shrink-0" />
-                    ) : (
-                      <ChevronDown size={16} className="text-slate-400 shrink-0" />
-                    )}
-                    <FolderOpen size={16} className="text-oil-red shrink-0" />
-                    <span className="font-semibold text-slate-800">{g.project}</span>
-                    <span className="text-xs text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
-                      {g.items.length} 条
-                    </span>
-                  </button>
-                  {!collapsed && (
-                    <div className="overflow-x-auto">
-                      {/* 固定列宽：各项目独立 table 时列坐标仍对齐（与 Annotation 一致） */}
-                      <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
-                        {singleWellColgroup}
-                        {tableHeader}
-                        <tbody className="divide-y divide-slate-100">
-                          {g.items.map(renderFileRow)}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+          <div className="overflow-x-auto">
+            <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
+              {singleWellColgroup}
+              {tableHeader}
+              <tbody className="divide-y divide-slate-100">{files.map(renderFileRow)}</tbody>
+            </table>
           </div>
         ) : (
           <div className="p-12 text-center text-slate-400">
@@ -494,57 +437,38 @@ const DataManager: React.FC = () => {
                 <FolderOpen size={22} />
               </div>
               <div className="flex-1 min-w-0">
-                <h3 className="text-lg font-bold text-slate-800">选择或新建项目</h3>
+                <h3 className="text-lg font-bold text-slate-800">选择归属项目</h3>
                 <p className="text-sm text-slate-500 mt-1.5 leading-relaxed">
-                  本次导入的文件将归属同一项目。可从已有项目中选择，或输入新项目名称。
+                  本次导入的文件将归属同一项目。项目在「我的项目」页统一创建与管理。
                 </p>
               </div>
             </div>
 
-            {existingProjects.length > 0 && (
-              <div className="mt-4">
-                <p className="text-xs font-medium text-slate-500 mb-2">已有项目</p>
-                <div className="flex flex-wrap gap-2 max-h-28 overflow-y-auto">
-                  {existingProjects.map((p) => {
-                    const selected = projectDraft.trim() === p;
-                    return (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => setProjectDraft(p)}
-                        className={`px-3 py-1.5 rounded-lg text-sm border transition-colors ${
-                          selected
-                            ? 'bg-oil-red-soft border-oil-red-line text-oil-red font-medium'
-                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
-                        }`}
-                      >
-                        {p}
-                      </button>
-                    );
-                  })}
-                </div>
+            {projects.length > 0 ? (
+              <div className="mt-4 flex flex-wrap gap-2 max-h-40 overflow-y-auto">
+                {projects.map((p) => {
+                  const selected = projectDraft.trim() === p.name;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setProjectDraft(p.name)}
+                      className={`px-3 py-1.5 rounded-lg text-sm border transition-colors ${
+                        selected
+                          ? 'bg-oil-red-soft border-oil-red-line text-oil-red font-medium'
+                          : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
+                      }`}
+                    >
+                      {p.name}
+                    </button>
+                  );
+                })}
               </div>
+            ) : (
+              <p className="mt-4 text-sm text-slate-500">
+                你还没有可用的项目，请先到侧边栏「我的项目」创建后再导入数据。
+              </p>
             )}
-
-            <div className="mt-4">
-              <label className="text-xs font-medium text-slate-500 block mb-1.5">
-                项目名称 <span className="text-red-500">*</span>
-              </label>
-              <input
-                type="text"
-                value={projectDraft}
-                onChange={(e) => setProjectDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    confirmProjectAndPickFiles();
-                  }
-                }}
-                placeholder="输入新项目名，或点选上方已有项目"
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-oil-red/20 focus:border-oil-red"
-                autoFocus
-              />
-            </div>
 
             <div className="mt-6 flex justify-end gap-3">
               <SecondaryButton onClick={() => setProjectModalOpen(false)}>
@@ -552,7 +476,7 @@ const DataManager: React.FC = () => {
               </SecondaryButton>
               <PrimaryButton
                 onClick={confirmProjectAndPickFiles}
-                disabled={!projectDraft.trim()}
+                disabled={!projectDraft.trim() || projects.length === 0}
                 icon={UploadCloud}
               >
                 确认并选择文件

@@ -95,8 +95,22 @@ const Layout: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLo
             <div className="flex items-center gap-2">
               <UserCircle size={30} className="text-oil-red" />
               <div className="text-sm text-right hidden sm:block">
-                <p className="font-medium text-slate-700">
-                  {user.displayName || user.username}
+                <p className="font-medium text-slate-700 flex items-center gap-1.5 justify-end">
+                  <button
+                    type="button"
+                    title={`用户 ID：${user.uid ?? ''}（点击复制，用于添加工友）`}
+                    onClick={() => {
+                      if (!user.uid) return;
+                      void navigator.clipboard?.writeText(user.uid).then(
+                        () => toast.success(`用户 ID ${user.uid} 已复制`),
+                        () => toast.error('复制失败，请手动选择复制'),
+                      );
+                    }}
+                    className="rounded border border-oil-border bg-stone-50 px-1.5 py-px font-mono text-[10px] tracking-wide text-slate-500 transition-colors hover:border-oil-red hover:text-oil-red focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-oil-red"
+                  >
+                    ID {user.uid}
+                  </button>
+                  <span className="truncate max-w-40">{user.displayName || user.username}</span>
                   {user.role === 'admin' ? <span className="ml-1.5 text-[10px] text-oil-red align-middle">管理员</span> : null}
                 </p>
                 <div className="flex items-center gap-2 justify-end">

@@ -1,9 +1,9 @@
-// 管理员账号系统路由：用户管理（角色/禁用/重置密码）+ 邀请码管理 + 项目与成员管理。
-// 复用 auth.ts 的 requireAuth/密码工具、authz.ts 的 isAdminUser、db.ts 的项目助手。
-// 权限模型不变：admin 全量可见；member 由 project_members 决定数据范围（此处仅管理关系）。
+// 管理员账号系统路由：用户管理（角色/禁用/重置密码）+ 邀请码管理。
+// 项目与成员管理已迁至 /api/projects（v3 扁平用户自助管理；admin 仅保留运维职责）。
+// 复用 auth.ts 的 requireAuth/密码工具、authz.ts 的 isAdminUser。
 import express, { Router, type Request, Response, NextFunction } from 'express';
 import { randomBytes } from 'node:crypto';
-import { cachedPrepare, db, addProject, findProjectByName } from './db';
+import { cachedPrepare, db } from './db';
 import { requireAuth, hashPassword, validatePassword, normalizeInviteCode } from './auth';
 import { isAdminUser } from './authz';
 
@@ -239,70 +239,6 @@ export const adminRouter = (): Router => {
     const code = normalizeInviteCode(req.params.code ?? '');
     const result = cachedPrepare('DELETE FROM invite_codes WHERE code = ?').run(code);
     if (!result.changes) return res.status(404).json({ error: '邀请码不存在' });
-    return res.json({ ok: true });
-  });
-
-  // ---- 项目与成员 ----
-  r.get('/projects', (_req, res) => {
-    const projects = db
-      .prepare(`SELECT id, name, created_by AS createdBy, created_at AS createdAt FROM projects ORDER BY id`)
-      .all() as Array<{ id: number; name: string; createdBy: number | null; createdAt: string }>;
-    const members = db
-      .prepare(
-        `SELECT m.project_id AS pid, m.user_id AS uid, m.role AS role,
-                u.username AS username, u.display_name AS displayName
-         FROM project_members m JOIN users u ON u.id = m.user_id ORDER BY u.id`,
-      )
-      .all() as Array<{
-      pid: number;
-      uid: number;
-      role: string;
-      username: string;
-      displayName: string | null;
-    }>;
-    const byProject = new Map<number, Array<{ userId: number; username: string; displayName: string | null; role: string }>>();
-    for (const m of members) {
-      const list = byProject.get(m.pid) ?? [];
-      list.push({ userId: m.uid, username: m.username, displayName: m.displayName, role: m.role });
-      byProject.set(m.pid, list);
-    }
-    return res.json({
-      projects: projects.map((p) => ({ ...p, members: byProject.get(p.id) ?? [] })),
-    });
-  });
-
-  // POST /api/admin/projects  { name }
-  r.post('/projects', (req, res) => {
-    const name = String((req.body ?? {}).name ?? '').trim().slice(0, 64);
-    if (!name) return res.status(400).json({ error: '项目名不能为空' });
-    if (findProjectByName(name)) return res.status(409).json({ error: '项目已存在' });
-    const p = addProject(name, req.user!.id);
-    return res.status(201).json({ project: { ...p, createdAt: isoNow(), members: [] } });
-  });
-
-  // POST /api/admin/projects/:id/members  { userId, role? }
-  r.post('/projects/:id/members', (req, res) => {
-    const pid = Number(req.params.id);
-    const project = (db.prepare(`SELECT id FROM projects WHERE id = ?`).get(pid) as { id: number } | undefined);
-    if (!project) return res.status(404).json({ error: '项目不存在' });
-    const { userId, role } = (req.body ?? {}) as { userId?: number; role?: string };
-    const uid = Number(userId);
-    if (!findUserById(uid)) return res.status(404).json({ error: '用户不存在' });
-    const roleV = role === 'admin' ? 'admin' : 'member';
-    cachedPrepare(
-      `INSERT OR IGNORE INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)`,
-    ).run(pid, uid, roleV);
-    return res.json({ ok: true });
-  });
-
-  // DELETE /api/admin/projects/:id/members/:userId
-  r.delete('/projects/:id/members/:userId', (req, res) => {
-    const pid = Number(req.params.id);
-    const uid = Number(req.params.userId);
-    const result = cachedPrepare(
-      `DELETE FROM project_members WHERE project_id = ? AND user_id = ?`,
-    ).run(pid, uid);
-    if (!result.changes) return res.status(404).json({ error: '成员不存在' });
     return res.json({ ok: true });
   });
 

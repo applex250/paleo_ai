@@ -7,6 +7,7 @@ import { Modal } from '../components/ui/Modal';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { Pagination } from '../components/ui/Pagination';
 import { useToast } from '../components/ui/Toast';
+import { useProjects } from '../components/ProjectContext';
 import { apiFetch } from '../services/http';
 import { usePolling } from '../services/usePolling';
 import {
@@ -218,25 +219,28 @@ const Serving: React.FC = () => {
   const testModel = deployedModels.find((m) => m.id === testModelId);
   const testPreview = (testResult?.predictions ?? []).slice(0, 10);
 
+  const { selectedProject } = useProjects();
+
   const loadModels = useCallback(async () => {
     try {
-      const dep = await fetchModels({ deployed: 1, limit: 500 });
+      const dep = await fetchModels({ deployed: 1, limit: 500, project: selectedProject ?? undefined });
       setDeployedModels(dep.models);
       if (showAllModels) {
-        const all = await fetchModels({ limit: 500 });
+        const all = await fetchModels({ limit: 500, project: selectedProject ?? undefined });
         setAllModels(all.models);
       }
       setModelId((cur) => cur || dep.models[0]?.id || '');
     } catch {
       /* ignore */
     }
-  }, [showAllModels]);
+  }, [showAllModels, selectedProject]);
 
   const loadDatasets = useCallback(async () => {
     try {
+      const pQs = selectedProject ? `&project=${encodeURIComponent(selectedProject)}` : '';
       const [inference, training] = await Promise.all([
-        apiFetch('/api/datasets?key=danjing&usage=inference').then((r) => r.json()),
-        apiFetch('/api/datasets?key=danjing&usage=training').then((r) => r.json()),
+        apiFetch(`/api/datasets?key=danjing&usage=inference${pQs}`).then((r) => r.json()),
+        apiFetch(`/api/datasets?key=danjing&usage=training${pQs}`).then((r) => r.json()),
       ]);
       const inferenceFiles = Array.isArray(inference.files) ? inference.files as DatasetFile[] : [];
       const trainingFiles = Array.isArray(training.files) ? training.files as DatasetFile[] : [];
@@ -249,7 +253,7 @@ const Serving: React.FC = () => {
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [selectedProject]);
 
   const runImportInputs = async (): Promise<void> => {
     const project = importProject.trim();
@@ -319,13 +323,14 @@ const Serving: React.FC = () => {
         status: filters.status || undefined,
         limit,
         offset,
+        project: selectedProject ?? undefined,
       });
       setJobs((res.jobs ?? []).filter(Boolean));
       setTotal(res.total);
     } catch {
       /* ignore */
     }
-  }, [filters, offset]);
+  }, [filters, offset, selectedProject]);
 
   useEffect(() => {
     loadModels();
@@ -512,7 +517,7 @@ const Serving: React.FC = () => {
                 size="sm"
                 icon={UploadCloud}
                 onClick={() => {
-                  setImportProject(projectOptions[0] ?? '');
+                  setImportProject(selectedProject ?? projectOptions[0] ?? '');
                   setImportFiles([]);
                   setImportOpen(true);
                 }}

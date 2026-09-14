@@ -73,6 +73,53 @@ export interface AuthUser {
   username: string;
   displayName?: string;
   role: 'admin' | 'member';
+  /** 8 位唯一短 ID：对外展示与添加工友用 */
+  uid: string;
+}
+
+// 项目内三级角色（v3：owner ⊃ maintainer ⊃ annotator）
+export type ProjectRole = 'owner' | 'maintainer' | 'annotator';
+
+export const PROJECT_ROLE_LABEL: Record<ProjectRole, string> = {
+  owner: '所有者',
+  maintainer: '可编辑',
+  annotator: '标注员',
+};
+
+export const PROJECT_ROLE_STYLE: Record<ProjectRole, string> = {
+  owner: 'bg-amber-100 text-amber-800',
+  maintainer: 'bg-blue-100 text-blue-800',
+  annotator: 'bg-slate-100 text-slate-600',
+};
+
+// 我参与的项目（侧边栏选择器 / 我的项目页共用）
+export interface ProjectWithRole {
+  id: number;
+  name: string;
+  description: string | null;
+  role: ProjectRole;
+  memberCount: number;
+  createdAt: string;
+  owner: { userId: number; displayName: string | null; uid: string } | null;
+}
+
+// 项目成员（详情接口）
+export interface ProjectMemberInfo {
+  userId: number;
+  username: string;
+  displayName: string | null;
+  uid: string;
+  role: ProjectRole;
+}
+
+// 工友（单向联系人）
+export interface ContactInfo {
+  id: number;
+  username: string;
+  displayName: string | null;
+  uid: string;
+  note: string | null;
+  createdAt: string;
 }
 
 // 标注状态枚举

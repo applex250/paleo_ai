@@ -68,7 +68,7 @@ try {
   const adminId = userBy('boss').id;
   const memberId = userBy('staff').id;
   const projA = addProject('项目A', adminId);
-  addProjectMember(projA.id, memberId, 'member');
+  addProjectMember(projA.id, memberId, 'annotator');
   assert.ok(listProjectsForUser(memberId).includes('项目A'), 'staff 应为项目A 成员');
   assert.ok(!listProjectsForUser(memberId).includes('项目B'), 'staff 不是项目B 成员');
   assert.ok(findProjectByName('项目A') !== null);
@@ -79,15 +79,41 @@ try {
   assert.equal(authz.canAccessProject(adminScope, '任意项目'), true);
   assert.deepEqual(authz.projectScopeClause(adminScope), { sql: '', params: [] });
 
-  // member 范围 = 所属项目
+  // member 范围 = 所属项目（成员资格 → 角色）
   const memberScope = authz.resolveProjectScope(memberId);
   assert.equal(memberScope.admin, false);
   assert.deepEqual(memberScope.projects, ['项目A']);
+  assert.equal(memberScope.memberships.get('项目A'), 'annotator', 'staff 在项目A 应为标注员');
   assert.equal(authz.canAccessProject(memberScope, '项目A'), true);
   assert.equal(authz.canAccessProject(memberScope, '项目B'), false);
   const clause = authz.projectScopeClause(memberScope);
-  assert.match(clause.sql, /created_by = \? OR project IN \(\?\)/, 'member 应生成 created_by/project 过滤');
-  assert.deepEqual(clause.params, [memberId, '项目A']);
+  assert.match(clause.sql, /project IN \(\?\)/, 'member 应生成成员资格过滤（不再含 created_by）');
+  assert.deepEqual(clause.params, ['项目A']);
+
+  // 角色门槛：annotator 不能过 maintainer 校验，能过 annotator 校验；非成员 404。
+  const deniedMaintainer = authz.checkProjectRole(memberScope, '项目A', 'maintainer');
+  assert.equal(deniedMaintainer?.status, 403, 'annotator 请求可编辑操作应 403');
+  assert.match(deniedMaintainer!.error, /可编辑/, '403 应带中文角色原因');
+  assert.equal(authz.checkProjectRole(memberScope, '项目A', 'annotator'), null);
+  assert.equal(authz.checkProjectRole(memberScope, '项目B', 'annotator')?.status, 404, '非成员应 404');
+
+  // 无任何成员资格：恒假过滤片段
+  db.prepare(
+    `INSERT INTO users (username, password_hash, display_name, created_at, role, disabled, uid)
+     VALUES ('guest', 'x:y', '访客', ?, 'member', 0, 'GUEST0001')`,
+  ).run(new Date().toISOString());
+  const guest = userBy('guest');
+  const outsiderScope = authz.resolveProjectScope(guest.id);
+  assert.equal(outsiderScope.admin, false);
+  assert.deepEqual(authz.projectScopeClause(outsiderScope), { sql: ' AND 0', params: [] });
+  assert.equal(authz.canAccessProject(outsiderScope, '项目A'), false);
+
+  // uid：每个存量用户都有唯一短 ID
+  const uidRows = db.prepare('SELECT uid FROM users WHERE uid IS NULL OR TRIM(uid) = \'\'').all() as unknown[];
+  assert.equal(uidRows.length, 0, '所有用户都应有 uid');
+  const uidCount = (db.prepare('SELECT COUNT(DISTINCT uid) AS c FROM users').get() as { c: number }).c;
+  const userCount = (db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c;
+  assert.equal(uidCount, userCount, 'uid 应全平台唯一');
   console.log('[authz] 项目成员 + 授权范围 OK');
 
   console.log('authz.selftest: PASS');

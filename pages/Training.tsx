@@ -54,6 +54,7 @@ import {
 } from '../components/ui/OilUI';
 import { Link, useSearchParams } from 'react-router-dom';
 import { usePolling } from '../services/usePolling';
+import { useProjects } from '../components/ProjectContext';
 
 const terminalStatuses = new Set(['completed', 'failed', 'canceled']);
 
@@ -194,7 +195,6 @@ const Training: React.FC = () => {
   const [datasets, setDatasets] = useState<EligibleDataset[]>([]);
   const [jobs, setJobs] = useState<TrainingJob[]>([]);
   const [config, setConfig] = useState<MlConfig | null>(null);
-  const [project, setProject] = useState('');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [formationGroups, setFormationGroups] = useState<FormationGroupOption[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
@@ -223,20 +223,24 @@ const Training: React.FC = () => {
   const [metrics, setMetrics] = useState<TrainingMetric[]>([]);
   const [logs, setLogs] = useState<TrainingEvent[]>([]);
 
+  // v3：项目维度统一由侧边栏「项目」面板选择——训练任务/可选数据集跟随全局选择
+  const { selectedProject } = useProjects();
+  const project = selectedProject ?? '';
+
   const loadJobs = useCallback(async () => {
     try {
-      setJobs(await fetchTrainingJobs());
+      setJobs(await fetchTrainingJobs({ project: selectedProject ?? undefined }));
     } catch (e) {
       setError(e instanceof Error ? e.message : '训练任务加载失败');
     }
-  }, []);
+  }, [selectedProject]);
 
   useEffect(() => {
     Promise.all([
       fetchTrainingOptions(),
       fetchTrainingSettings(),
-      fetchEligibleDatasets(),
-      fetchTrainingJobs(),
+      fetchEligibleDatasets(selectedProject ?? ''),
+      fetchTrainingJobs({ project: selectedProject ?? undefined }),
     ])
       .then(([nextOptions, savedSettings, nextDatasets, nextJobs]) => {
         setOptions(nextOptions);
@@ -245,11 +249,9 @@ const Training: React.FC = () => {
         setSettingsUpdatedAt(savedSettings.updatedAt);
         setDatasets(nextDatasets);
         setJobs(nextJobs);
-        const firstProject = nextDatasets[0]?.project ?? '';
-        setProject(firstProject);
       })
       .catch((e) => setError(e instanceof Error ? e.message : '训练模块加载失败'));
-  }, []);
+  }, [selectedProject]);
 
   // plan §7.5：裸 setInterval 改用 usePolling（in-flight 防重 + 不可见暂停 + 错误退避）。
   // §13.2.1：存在非终态任务且未选中任务时才轮询（选中时 SSE 已在推送）。
@@ -265,10 +267,6 @@ const Training: React.FC = () => {
     if (jobParam) setSelectedJobId(jobParam);
   }, [searchParams]);
 
-  const projects = useMemo(
-    () => [...new Set(datasets.map((dataset) => dataset.project).filter(Boolean))],
-    [datasets],
-  );
   const projectDatasets = useMemo(
     () => datasets.filter((dataset) => dataset.project === project),
     [datasets, project],
@@ -617,10 +615,11 @@ const Training: React.FC = () => {
                 <Field label="任务名称">
                   <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：项目A-单井微相基线" />
                 </Field>
-                <Field label="项目">
-                  <select className={inputClass} value={project} onChange={(e) => setProject(e.target.value)}>
-                    {projects.map((item) => <option key={item}>{item}</option>)}
-                  </select>
+                {/* v3：项目由侧边栏「项目」面板统一选择，此处只读展示 */}
+                <Field label="项目（在左侧「项目」面板切换）">
+                  <div className={`flex h-11 items-center px-4 text-sm ${project ? 'text-slate-700' : 'text-amber-600'}`}>
+                    {project || '请先在左下角选择具体项目'}
+                  </div>
                 </Field>
               </div>
 

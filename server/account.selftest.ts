@@ -215,22 +215,60 @@ try {
   assert.equal((await json('POST', '/api/auth/register', null, { username: 'other2', password: 'Other#123', inviteCode: code3 })).status, 403, '吊销后的码 → 403');
   assert.equal((await json('DELETE', `/api/admin/invites/${code3}`, admin)).status, 404, '重复吊销 → 404');
 
-  // ---- 项目与成员 ----
-  const projCreated = await json('POST', '/api/admin/projects', admin, { name: '测试项目X' });
-  assert.equal(projCreated.status, 201, '创建项目');
+  // ---- 项目自助管理（v3：/api/projects 人人可建 + uid + 工友）----
+  const newbieRelogin = await login('newbie', 'Newbie#789');
+  const newbieCookie = newbieRelogin.headers.get('set-cookie')!.split(';')[0];
+  const newbieMe2 = (await (await json('GET', '/api/auth/me', newbieCookie)).json()) as {
+    user: { uid: string };
+  };
+  assert.match(newbieMe2.user.uid, /^[A-Z0-9]{8}$/, '用户应带 8 位唯一短 ID');
+
+  // 普通用户自建项目（全局唯一名）
+  const projCreated = await json('POST', '/api/projects', newbieCookie, {
+    name: '测试项目X',
+    description: '描述',
+  });
+  assert.equal(projCreated.status, 201, '普通用户创建项目');
   const proj = ((await projCreated.json()) as { project: { id: number; name: string } }).project;
-  assert.equal((await json('POST', '/api/admin/projects', admin, { name: '测试项目X' })).status, 409, '重复项目名 → 409');
-  assert.equal((await json('POST', `/api/admin/projects/${proj.id}/members`, admin, { userId: newbieRow!.id })).status, 200, '添加成员');
-  const projBody = (await (await json('GET', '/api/admin/projects', admin)).json()) as {
-    projects: Array<{ id: number; name: string; members: Array<{ userId: number }> }>;
+  assert.equal((await json('POST', '/api/projects', newbieCookie, { name: '测试项目X' })).status, 409, '重复项目名 → 409');
+  assert.equal((await json('POST', '/api/projects', newbieCookie, { name: ' ' })).status, 400, '空项目名 → 400');
+  const myList = (await (await json('GET', '/api/projects', newbieCookie)).json()) as {
+    projects: Array<{ id: number; role: string }>;
   };
-  const projRow = projBody.projects.find((p) => p.id === proj.id);
-  assert.ok(projRow?.members.some((m) => m.userId === newbieRow!.id), '项目列表含新成员');
-  assert.equal((await json('DELETE', `/api/admin/projects/${proj.id}/members/${newbieRow!.id}`, admin)).status, 200, '移除成员');
-  const projBody2 = (await (await json('GET', '/api/admin/projects', admin)).json()) as {
-    projects: Array<{ id: number; members: Array<{ userId: number }> }>;
+  assert.equal(myList.projects.find((p) => p.id === proj.id)?.role, 'owner', '创建者是所有者');
+
+  // admin 自建项目并按 uid 把 newbie 加为「标注员」
+  const adminProj = await json('POST', '/api/projects', admin, { name: '管理项目Y' });
+  assert.equal(adminProj.status, 201, '创建项目Y');
+  const projY = ((await adminProj.json()) as { project: { id: number } }).project;
+  assert.equal((await json('GET', `/api/users/lookup?uid=${newbieMe2.user.uid}`, admin)).status, 200, '按 uid 查找用户');
+  assert.equal(
+    (await json('POST', `/api/projects/${projY.id}/members`, admin, { uid: newbieMe2.user.uid, role: 'annotator' })).status,
+    201,
+    '按 uid 添加成员',
+  );
+  const detail = (await (await json('GET', `/api/projects/${projY.id}`, newbieCookie)).json()) as {
+    myRole: string;
+    members: Array<{ username: string; role: string }>;
   };
-  assert.ok(!projBody2.projects.find((p) => p.id === proj.id)!.members.some((m) => m.userId === newbieRow!.id), '移除后不含成员');
+  assert.equal(detail.myRole, 'annotator', 'newbie 在项目Y 为标注员');
+  assert.ok(detail.members.some((m) => m.username === 'newbie'), '成员列表含 newbie');
+  assert.equal(
+    (await json('PATCH', `/api/projects/${projY.id}`, newbieCookie, { name: '改名尝试' })).status,
+    403,
+    '标注员改名 → 403（带中文原因）',
+  );
+  const contacts = (await (await json('GET', '/api/contacts', admin)).json()) as {
+    contacts: Array<{ username: string }>;
+  };
+  assert.ok(contacts.contacts.some((c) => c.username === 'newbie'), '按 uid 加成员自动存入工友通讯录');
+  assert.equal((await json('POST', `/api/projects/${projY.id}/leave`, newbieCookie)).status, 200, '成员退出项目');
+  assert.equal((await json('GET', `/api/projects/${projY.id}`, newbieCookie)).status, 404, '退出后不可见（不暴露存在性）');
+  assert.equal((await json('DELETE', `/api/projects/${projY.id}`, admin)).status, 200, '删除空项目');
+
+  // 所有者改名（事务性）+ 删除
+  assert.equal((await json('PATCH', `/api/projects/${proj.id}`, newbieCookie, { name: '测试项目Z' })).status, 200, '所有者改名');
+  assert.equal((await json('DELETE', `/api/projects/${proj.id}`, newbieCookie)).status, 200, '删除自己的空项目');
 
   console.log('account.selftest: PASS');
 } catch (error) {

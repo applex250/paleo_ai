@@ -4,6 +4,8 @@ import Layout from './components/Layout';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import { ToastProvider } from './components/ui/Toast';
+import { ForbiddenProvider } from './components/ui/ForbiddenDialog';
+import { ProjectProvider } from './components/ProjectContext';
 import { apiFetch, setUnauthorizedHandler } from './services/http';
 import type { AuthUser } from './types';
 
@@ -21,6 +23,8 @@ const Monitoring = lazy(() => import('./pages/Monitoring'));
 const ApiDocs = lazy(() => import('./pages/ApiDocs'));
 const PredictionResults = lazy(() => import('./pages/PredictionResults'));
 const Settings = lazy(() => import('./pages/Settings'));
+const Projects = lazy(() => import('./pages/Projects'));
+const Contacts = lazy(() => import('./pages/Contacts'));
 
 const PageFallback: React.FC = () => (
   <div className="flex items-center justify-center h-96 text-slate-400 text-sm">加载中…</div>
@@ -57,6 +61,8 @@ const App: React.FC = () => {
         window.location.hash = '/login?from=' + encodeURIComponent(cur);
       }
     });
+    // 403 弹窗由 ForbiddenProvider 自行注册/注销（此处不得置空：
+    // 子组件效应先于父组件执行，父级置空会把 Provider 的注册覆盖掉）
     // 启动探活
     apiFetch('/api/auth/me')
       .then((r) => (r.ok ? r.json() : null))
@@ -82,12 +88,21 @@ const App: React.FC = () => {
   return (
     <HashRouter>
       <ToastProvider>
+      <ForbiddenProvider>
       <Routes>
         <Route path="/login" element={<Login onLogin={setUser} />} />
         <Route path="/register" element={<Register onRegister={setUser} />} />
         <Route
           path="/"
-          element={user ? <Layout user={user} onLogout={handleLogout}/> : <Navigate to="/login" replace />}
+          element={
+            user ? (
+              <ProjectProvider user={user}>
+                <Layout user={user} onLogout={handleLogout} />
+              </ProjectProvider>
+            ) : (
+              <Navigate to="/login" replace />
+            )
+          }
         >
           <Route index element={lazyRoute(Home)} />
           <Route path="overview" element={lazyRoute(Dashboard)} />
@@ -100,6 +115,8 @@ const App: React.FC = () => {
           <Route path="monitoring" element={lazyRoute(Monitoring)} />
           <Route path="api-docs" element={lazyRoute(ApiDocs)} />
           <Route path="prediction-results" element={lazyRoute(PredictionResults)} />
+          <Route path="projects" element={lazyRoute(Projects)} />
+          <Route path="contacts" element={lazyRoute(Contacts)} />
           {/* 系统管理仅 admin：member 直达 URL 时重定向首页（后端 /api/admin 仍是权威校验） */}
           <Route
             path="settings"
@@ -108,6 +125,7 @@ const App: React.FC = () => {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
+      </ForbiddenProvider>
       </ToastProvider>
     </HashRouter>
   );

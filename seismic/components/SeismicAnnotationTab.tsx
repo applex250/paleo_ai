@@ -16,6 +16,7 @@ import {
   startParseCube,
   type SeismicOverviewFile,
 } from '../../services/seismic';
+import { useProjects } from '../../components/ProjectContext';
 import { STATUS_LABEL, STATUS_STYLE } from '../../types';
 import type { SeismicInfo } from '../types';
 import SectionWorkbench from './SectionWorkbench';
@@ -49,12 +50,14 @@ const SeismicAnnotationTab: React.FC = () => {
     window.setTimeout(() => setMsg(null), 3500);
   };
 
+  const { selectedProject } = useProjects();
+
   const loadOverview = useCallback(async (): Promise<SeismicOverviewFile[]> => {
-    const r = await getSeismicOverview();
+    const r = await getSeismicOverview(selectedProject ?? undefined);
     const list = r.files ?? [];
     setFiles(list);
     return list;
-  }, []);
+  }, [selectedProject]);
 
   // 拉取 + parsing 轮询（2s）；tick 变化（触发解析/删除/退出抽屉）立即重查
   useEffect(() => {

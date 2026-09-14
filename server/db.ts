@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { DATA_DIR, formatBytes } from './util';
 import type { FileMeta } from './types';
-import type { DanjingAccessScope } from './authz';
+import type { DanjingAccessScope, ProjectRole } from './authz';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = path.resolve(DATA_DIR, 'metadata.db');
@@ -613,41 +614,351 @@ const migrateFileDatasets = (): void => {
 };
 migrateFileDatasets();
 
+// ---------------------------------------------------------------------------
+// 扁平用户 + 项目为中心（v3）迁移
+// ---------------------------------------------------------------------------
+
+/** 一次性数据迁移标记：与结构迁移的幂等检查不同，数据回填跑过一次即不再执行。 */
+db.exec(`
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    name       TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+  );
+`);
+const migrationApplied = (name: string): boolean =>
+  db.prepare('SELECT 1 AS ok FROM schema_migrations WHERE name = ?').get(name) != null;
+const markMigrationApplied = (name: string): void => {
+  db.prepare('INSERT OR IGNORE INTO schema_migrations (name, applied_at) VALUES (?, ?)').run(
+    name,
+    new Date().toISOString(),
+  );
+};
+
+// 用户短 ID：8 位去混淆字母表（与邀请码一致），全平台唯一；username 用于登录，uid 用于展示与添加工友。
+const UID_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+export const generateUserUid = (): string => {
+  const bytes = randomBytes(8);
+  let s = '';
+  for (let i = 0; i < 8; i++) s += UID_ALPHABET[bytes[i]! % UID_ALPHABET.length]!;
+  return s;
+};
+/** 分配一个未被占用的用户短 ID（同步执行、检查与插入之间无 await，无竞态）。 */
+export const allocateUserUid = (): string => {
+  const used = cachedPrepare('SELECT 1 AS x FROM users WHERE uid = ?');
+  for (let i = 0; i < 16; i++) {
+    const candidate = generateUserUid();
+    if (!used.get(candidate)) return candidate;
+  }
+  return `${generateUserUid()}${generateUserUid().slice(0, 4)}`; // 极端撞码兜底（12 位）
+};
+/** uid 输入规范化：大写 + 去掉分隔符（用户可带连字符/空格输入）。 */
+export const normalizeUid = (raw: string): string =>
+  String(raw ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+const migrateFlatUsers = (): void => {
+  const cols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'uid')) {
+    db.exec('ALTER TABLE users ADD COLUMN uid TEXT');
+    console.log('[db] 扁平用户：users.uid 已添加');
+  }
+  const pending = db
+    .prepare(`SELECT id FROM users WHERE uid IS NULL OR TRIM(uid) = ''`)
+    .all() as Array<{ id: number }>;
+  if (pending.length > 0) {
+    const update = db.prepare('UPDATE users SET uid = ? WHERE id = ?');
+    tx(() => {
+      for (const row of pending) update.run(allocateUserUid(), row.id);
+    });
+    console.log(`[db] 扁平用户：已为 ${pending.length} 个存量用户生成短 ID`);
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_uid ON users(uid)');
+};
+migrateFlatUsers();
+
+// 工友通讯录（单向）：owner 单方面收藏 contact，对方无感知、无需同意。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS contacts (
+    owner_id   INTEGER NOT NULL,
+    contact_id INTEGER NOT NULL,
+    note       TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, contact_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_contacts_contact ON contacts(contact_id);
+`);
+
+const migrateProjectMeta = (): void => {
+  const cols = db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'description')) {
+    db.exec('ALTER TABLE projects ADD COLUMN description TEXT');
+  }
+  // 项目角色语义回填：旧值 member/admin 一律视为「可编辑」（保持既有全量数据权限）；
+  // projects.created_by 落成 owner 成员行（所有权以 created_by 为权威，每次启动校准）。
+  db.exec(`UPDATE project_members SET role = 'maintainer' WHERE role IN ('member', 'admin')`);
+  const owners = db
+    .prepare(`SELECT id, created_by FROM projects WHERE created_by IS NOT NULL`)
+    .all() as Array<{ id: number; created_by: number }>;
+  const upsertOwner = db.prepare(
+    `INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, 'owner')
+     ON CONFLICT(project_id, user_id) DO UPDATE SET role = 'owner'`,
+  );
+  tx(() => {
+    for (const p of owners) upsertOwner.run(p.id, p.created_by);
+  });
+};
+migrateProjectMeta();
+
+// 创建者补登（仅一次）：旧模型 member 可见「created_by=本人 OR 所属项目」；新模型可见性=成员资格。
+// 把每个数据的创建者补登为所属项目的「可编辑」成员，保证迁移后任何人不丢数据可见性。
+// 必须一次性：此后 owner 移除成员是明确的管理动作，不能被启动迁移悄悄回滚。
+const migrateEnrollCreators = (): void => {
+  if (migrationApplied('flat_projects_enroll_creators')) return;
+  const pairs = new Map<string, { project: string; userId: number }>();
+  const collect = (sql: string): void => {
+    const rows = db.prepare(sql).all() as Array<{ project: string | null; createdBy: number | null }>;
+    for (const row of rows) {
+      if (!row.project || row.createdBy == null) continue;
+      pairs.set(`${row.project}\u0000${row.createdBy}`, {
+        project: row.project,
+        userId: row.createdBy,
+      });
+    }
+  };
+  collect('SELECT DISTINCT project, created_by AS createdBy FROM danjing_dataset');
+  collect('SELECT DISTINCT project, created_by AS createdBy FROM file_dataset');
+  collect('SELECT DISTINCT project, created_by AS createdBy FROM seismic_cubes');
+  collect('SELECT DISTINCT project, created_by AS createdBy FROM seismic_annotations');
+  collect('SELECT DISTINCT project, created_by AS createdBy FROM training_jobs');
+  collect(
+    `SELECT DISTINCT d.project AS project, j.created_by AS createdBy
+     FROM prediction_jobs j JOIN prediction_job_datasets d ON d.job_id = j.id`,
+  );
+  const findProject = db.prepare('SELECT id FROM projects WHERE name = ?');
+  const insert = db.prepare(
+    `INSERT OR IGNORE INTO project_members (project_id, user_id, role) VALUES (?, ?, 'maintainer')`,
+  );
+  let n = 0;
+  tx(() => {
+    for (const { project, userId } of pairs.values()) {
+      const p = findProject.get(project) as { id: number } | undefined;
+      if (!p) continue;
+      n += Number(insert.run(p.id, userId).changes);
+    }
+  });
+  markMigrationApplied('flat_projects_enroll_creators');
+  if (n > 0) {
+    console.log(`[db] 扁平项目：已把 ${n} 位数据创建者补登为其所属项目的「可编辑」成员`);
+  }
+};
+migrateEnrollCreators();
+
 // 项目成员管理（plan §7.1/§7.2）。projects.name 为权威项目名；danjing_dataset/jobs.project 以文本引用。
 export interface ProjectSummary {
   id: number;
   name: string;
   createdBy: number | null;
+  description?: string | null;
 }
 export const listProjects = (): ProjectSummary[] =>
   db
-    .prepare(`SELECT id, name, created_by AS createdBy FROM projects ORDER BY id`)
-    .all() as Array<{ id: number; name: string; createdBy: number | null }>;
+    .prepare(`SELECT id, name, created_by AS createdBy, description FROM projects ORDER BY id`)
+    .all() as Array<{ id: number; name: string; createdBy: number | null; description: string | null }>;
 export const findProjectByName = (name: string): ProjectSummary | null =>
   (db
-    .prepare(`SELECT id, name, created_by AS createdBy FROM projects WHERE name = ?`)
-    .get(name) as { id: number; name: string; createdBy: number | null } | undefined) ?? null;
-export const addProject = (name: string, createdBy: number | null): ProjectSummary => {
+    .prepare(`SELECT id, name, created_by AS createdBy, description FROM projects WHERE name = ?`)
+    .get(name) as { id: number; name: string; createdBy: number | null; description: string | null } | undefined) ?? null;
+export const addProject = (name: string, createdBy: number | null, description?: string | null): ProjectSummary => {
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT OR IGNORE INTO projects (name, created_by, created_at) VALUES (?, ?, ?)`,
-  ).run(name, createdBy, now);
+    `INSERT OR IGNORE INTO projects (name, created_by, created_at, description) VALUES (?, ?, ?, ?)`,
+  ).run(name, createdBy, now, description ?? null);
   const row = findProjectByName(name);
   // findProjectByName 一定非空（刚 INSERT OR IGNORE，且 name 唯一）
   return row ?? { id: 0, name, createdBy };
 };
-export const addProjectMember = (projectId: number, userId: number, role = 'member'): void => {
+export const addProjectMember = (projectId: number, userId: number, role = 'maintainer'): void => {
   db.prepare(
     `INSERT OR IGNORE INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)`,
   ).run(projectId, userId, role);
 };
 export const listProjectsForUser = (userId: number): string[] =>
   (cachedPrepare(
-      `SELECT p.name AS name
+    `SELECT p.name AS name
        FROM projects p JOIN project_members m ON m.project_id = p.id
        WHERE m.user_id = ? ORDER BY p.id`,
     )
     .all(userId) as Array<{ name: string }>).map((r) => r.name);
+
+/** 项目内角色归属（未知旧值按最低角色处理，防御式兜底）。 */
+const asProjectRole = (raw: string): ProjectRole =>
+  raw === 'owner' || raw === 'maintainer' ? raw : 'annotator';
+
+/** 项目名 → 项目内角色 的成员资格映射（授权核心数据源）。 */
+export const listProjectRolesForUser = (userId: number): Map<string, ProjectRole> => {
+  const rows = cachedPrepare(
+    `SELECT p.name AS name, m.role AS role
+       FROM projects p JOIN project_members m ON m.project_id = p.id
+      WHERE m.user_id = ? ORDER BY p.id`,
+  ).all(userId) as Array<{ name: string; role: string }>;
+  const out = new Map<string, ProjectRole>();
+  for (const r of rows) out.set(r.name, asProjectRole(r.role));
+  return out;
+};
+
+// ---------- 扁平用户 / 工友 / 项目自助管理助手（v3） ----------
+
+export interface UserBrief {
+  id: number;
+  username: string;
+  displayName: string | null;
+  uid: string;
+}
+
+export const findUserByUid = (uid: string): (UserBrief & { disabled: number }) | null =>
+  (cachedPrepare(
+    `SELECT id, username, display_name AS displayName, uid, disabled FROM users WHERE uid = ?`,
+  ).get(normalizeUid(uid)) as (UserBrief & { disabled: number }) | undefined) ?? null;
+
+export interface ContactInfo extends UserBrief {
+  note: string | null;
+  createdAt: string;
+}
+
+export const listContacts = (ownerId: number): ContactInfo[] =>
+  cachedPrepare(
+    `SELECT u.id, u.username, u.display_name AS displayName, u.uid, c.note, c.created_at AS createdAt
+       FROM contacts c JOIN users u ON u.id = c.contact_id
+      WHERE c.owner_id = ? AND u.disabled = 0
+      ORDER BY c.created_at DESC, u.id`,
+  ).all(ownerId) as unknown as ContactInfo[];
+
+export const addContact = (ownerId: number, contactId: number, note?: string | null): void => {
+  cachedPrepare(
+    `INSERT OR IGNORE INTO contacts (owner_id, contact_id, note, created_at) VALUES (?, ?, ?, ?)`,
+  ).run(ownerId, contactId, note ? String(note).trim().slice(0, 128) : null, new Date().toISOString());
+};
+
+export const removeContact = (ownerId: number, contactId: number): number =>
+  Number(
+    cachedPrepare('DELETE FROM contacts WHERE owner_id = ? AND contact_id = ?').run(ownerId, contactId)
+      .changes,
+  );
+
+export interface ProjectWithRole {
+  id: number;
+  name: string;
+  description: string | null;
+  role: ProjectRole;
+  memberCount: number;
+  createdAt: string;
+  owner: { userId: number; displayName: string | null; uid: string } | null;
+}
+
+/** 当前用户参与的全部项目（含自己创建的），带项目内角色与所有者信息。 */
+export const listProjectsWithRole = (userId: number): ProjectWithRole[] =>
+  (
+    cachedPrepare(
+      `SELECT p.id, p.name, p.description, m.role, p.created_at AS createdAt,
+            p.created_by AS createdBy, ou.display_name AS ownerDisplayName, ou.uid AS ownerUid,
+            (SELECT COUNT(*) FROM project_members x WHERE x.project_id = p.id) AS memberCount
+       FROM projects p
+       JOIN project_members m ON m.project_id = p.id
+       LEFT JOIN users ou ON ou.id = p.created_by
+      WHERE m.user_id = ?
+      ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'maintainer' THEN 1 ELSE 2 END, p.id`,
+    ).all(userId) as unknown as Array<
+      Omit<ProjectWithRole, 'owner'> & {
+        createdBy: number | null;
+        ownerDisplayName: string | null;
+        ownerUid: string | null;
+      }
+    >
+  ).map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    role: asProjectRole(r.role),
+    memberCount: r.memberCount,
+    createdAt: r.createdAt,
+    owner:
+      r.createdBy != null
+        ? { userId: r.createdBy, displayName: r.ownerDisplayName, uid: r.ownerUid ?? '' }
+        : null,
+  }));
+
+export interface ProjectMemberInfo {
+  userId: number;
+  username: string;
+  displayName: string | null;
+  uid: string;
+  role: ProjectRole;
+}
+
+export const listProjectMembers = (projectId: number): ProjectMemberInfo[] =>
+  (
+    cachedPrepare(
+      `SELECT u.id AS userId, u.username, u.display_name AS displayName, u.uid, m.role
+         FROM project_members m JOIN users u ON u.id = m.user_id
+        WHERE m.project_id = ? AND u.disabled = 0
+        ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'maintainer' THEN 1 ELSE 2 END, u.id`,
+    ).all(projectId) as Array<{ userId: number; username: string; displayName: string | null; uid: string; role: string }>
+  ).map((r) => ({ ...r, role: asProjectRole(r.role) }));
+
+export interface ProjectDetail {
+  id: number;
+  name: string;
+  description: string | null;
+  createdAt: string;
+  createdBy: number | null;
+}
+
+export const getProjectById = (id: number): ProjectDetail | null =>
+  (cachedPrepare(
+    `SELECT id, name, description, created_at AS createdAt, created_by AS createdBy
+       FROM projects WHERE id = ?`,
+  ).get(id) as ProjectDetail | undefined) ?? null;
+
+/** 项目名下的业务数据总量（数据集/地震体/标注/任务）；仅空项目允许删除。 */
+export const countProjectData = (name: string): number => {
+  let n = 0;
+  for (const sql of [
+    `SELECT COUNT(*) AS c FROM danjing_dataset WHERE project = ?`,
+    `SELECT COUNT(*) AS c FROM file_dataset WHERE project = ?`,
+    `SELECT COUNT(*) AS c FROM seismic_cubes WHERE project = ?`,
+    `SELECT COUNT(*) AS c FROM seismic_annotations WHERE project = ?`,
+    `SELECT COUNT(*) AS c FROM training_jobs WHERE project = ?`,
+    `SELECT COUNT(*) AS c FROM training_job_datasets WHERE project = ?`,
+    `SELECT COUNT(*) AS c FROM prediction_job_datasets WHERE project = ?`,
+  ]) {
+    n += (cachedPrepare(sql).get(name) as { c: number }).c;
+  }
+  return n;
+};
+
+/**
+ * 事务性项目改名：projects.name 是各业务表的反规范化引用键，
+ * 必须在同一事务内同步更新 projects 与全部引用列，避免数据归属断裂。
+ */
+export const renameProjectTx = (projectId: number, newName: string): void => {
+  tx(() => {
+    const old = db.prepare('SELECT name FROM projects WHERE id = ?').get(projectId) as
+      | { name: string }
+      | undefined;
+    if (!old || old.name === newName) return;
+    for (const table of [
+      'danjing_dataset',
+      'file_dataset',
+      'seismic_cubes',
+      'seismic_annotations',
+      'training_jobs',
+      'training_job_datasets',
+      'prediction_job_datasets',
+    ]) {
+      db.prepare(`UPDATE ${table} SET project = ? WHERE project = ?`).run(newName, old.name);
+    }
+    db.prepare('UPDATE projects SET name = ? WHERE id = ?').run(newName, projectId);
+  });
+};
 
 // 列表：直接查库（不扫文件夹、不解析大文件 → 毫秒级）
 export const listDanjing = (usage: DanjingDataUsage = 'training'): FileMeta[] => {
@@ -753,29 +1064,32 @@ export const deleteDanjing = (id: number): string | null => {
   return path.basename(file);
 };
 
-// ---------- RBAC scoped 访问（plan §7.3）：member 仅见所属项目或本人创建的 单井数据 ----------
+// ---------- 项目为中心的 scoped 访问（v3）：可见性 = 项目成员资格 ----------
+// 旧模型的「created_by = 本人 OR 所属项目」子句已删除：数据以项目为单位管理，
+// 成员资格是唯一可见性来源（存量创建者已由启动迁移补登为项目成员）。
 const danjingScopeSql = (
   s: DanjingAccessScope,
 ): { sql: string; params: Array<number | string> } => {
   if (s.admin) return { sql: '', params: [] };
-  const ph = s.projects.length
-    ? ` OR project IN (${s.projects.map(() => '?').join(',')})`
-    : '';
-  return { sql: ` AND (created_by = ?${ph})`, params: [s.userId, ...s.projects] };
+  if (s.projects.length === 0) return { sql: ' AND 0', params: [] };
+  const ph = s.projects.map(() => '?').join(',');
+  return { sql: ` AND project IN (${ph})`, params: [...s.projects] };
 };
 
 export const listDanjingScoped = (
   s: DanjingAccessScope,
   usage: DanjingDataUsage = 'training',
+  project?: string,
 ): FileMeta[] => {
   const { sql, params } = danjingScopeSql(s);
+  const pFilter = project ? ' AND project = ?' : '';
   const rows = cachedPrepare(
-      `SELECT id, name, size_bytes AS sizeBytes, created_at AS createdAt,
+    `SELECT id, name, size_bytes AS sizeBytes, created_at AS createdAt,
               status, stored_file AS storedFile, project, data_usage AS dataUsage,
               source_job_id AS sourceJobId, source_dataset_id AS sourceDatasetId
-       FROM danjing_dataset WHERE data_usage = ?${sql} ORDER BY id DESC`,
-    )
-    .all(usage, ...params) as Array<{
+       FROM danjing_dataset WHERE data_usage = ?${pFilter}${sql} ORDER BY id DESC`,
+  )
+    .all(usage, ...(project ? [project] : []), ...params) as Array<{
     id: number;
     name: string;
     sizeBytes: number;
@@ -847,11 +1161,12 @@ export const deleteDanjingScoped = (id: number, s: DanjingAccessScope): string |
   return path.basename(file);
 };
 
-// ---------- 地震/切片文件型数据集的 scoped 访问（plan §7.2）----------
+// ---------- 地震/切片文件型数据集的 scoped 访问（v3：成员资格 = 唯一可见性来源）----------
 const fileScopeSql = (s: DanjingAccessScope): { sql: string; params: Array<number | string> } => {
   if (s.admin) return { sql: '', params: [] };
-  const ph = s.projects.length ? ` OR project IN (${s.projects.map(() => '?').join(',')})` : '';
-  return { sql: ` AND (created_by = ?${ph})`, params: [s.userId, ...s.projects] };
+  if (s.projects.length === 0) return { sql: ' AND 0', params: [] };
+  const ph = s.projects.map(() => '?').join(',');
+  return { sql: ` AND project IN (${ph})`, params: [...s.projects] };
 };
 
 export interface FileDatasetMeta {
@@ -869,14 +1184,19 @@ export interface FileDatasetMeta {
   project?: string;
 }
 
-export const listFileDatasets = (category: string, s: DanjingAccessScope): FileDatasetMeta[] => {
+export const listFileDatasets = (
+  category: string,
+  s: DanjingAccessScope,
+  project?: string,
+): FileDatasetMeta[] => {
   const { sql, params } = fileScopeSql(s);
+  const pFilter = project ? ' AND project = ?' : '';
   const rows = cachedPrepare(
     `SELECT id, filename, project, size_bytes AS sizeBytes, created_at AS createdAt,
             anno_status AS annoStatus
-     FROM file_dataset WHERE category = ?${sql} ORDER BY id DESC`,
+     FROM file_dataset WHERE category = ?${pFilter}${sql} ORDER BY id DESC`,
   )
-    .all(category, ...params) as Array<{
+    .all(category, ...(project ? [project] : []), ...params) as Array<{
     id: number;
     filename: string;
     project: string | null;
@@ -991,12 +1311,13 @@ export interface DizhenOverviewRow {
   createdAt: string;
 }
 
-export const listDizhenOverview = (s: DanjingAccessScope): DizhenOverviewRow[] => {
+export const listDizhenOverview = (s: DanjingAccessScope, project?: string): DizhenOverviewRow[] => {
   const { sql, params } = fileScopeSql(s);
+  const pFilter = project ? ' AND project = ?' : '';
   return cachedPrepare(
     `SELECT filename, project, anno_status AS annoStatus, size_bytes AS sizeBytes, created_at AS createdAt
-     FROM file_dataset WHERE category = 'dizhen'${sql} ORDER BY id DESC`,
-  ).all(...params) as unknown as DizhenOverviewRow[];
+     FROM file_dataset WHERE category = 'dizhen'${pFilter}${sql} ORDER BY id DESC`,
+  ).all(...(project ? [project] : []), ...params) as unknown as DizhenOverviewRow[];
 };
 
 export interface SeismicCubeRow {
