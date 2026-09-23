@@ -44,7 +44,9 @@
     "preview": "vite preview",
     "test:segy": "tsx server/segyCore.selftest.ts",
     "test:seismic-attr": "tsx server/seismicAttr.selftest.ts",
-    "test:seismic-anno": "tsx server/seismicAnno.selftest.ts"
+    "test:seismic-anno": "tsx server/seismicAnno.selftest.ts",
+    "test:seismic-image": "tsx server/seismicImage.selftest.ts",
+    "test:seismic-export": "tsx server/seismicExport.selftest.ts"
   },
   "dependencies": {
     "@types/three": "^0.185.4",

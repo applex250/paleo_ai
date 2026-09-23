@@ -3,10 +3,11 @@
 // 状态机对齐单井（进入标注→2 工作中，退出→1 未完成，完成→3 已完成，复用 STATUS_*）。
 // 剖面标注为逐形状即时保存（无批量未保存窗口），故不引入单井的编辑锁/心跳，仅取其状态语义。
 // 未解析文件点「标注」自动触发解析并轮询，就绪后进入工作台抽屉。
+// 剖面图片（png/jpg/jpeg）不经解析，直接进图片工作台（ImageWorkbench）：先二维剖面配准再标注。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, AlertCircle, Loader2, Trash2, ArrowLeft, Edit3, Eye,
-  Download, FileText, RefreshCw, ChevronDown, ChevronRight, FolderOpen, Waves,
+  Download, FileText, RefreshCw, ChevronDown, ChevronRight, FolderOpen, Waves, Image as ImageIcon,
 } from 'lucide-react';
 import { apiFetch } from '../../services/http';
 import {
@@ -19,7 +20,9 @@ import {
 import { useProjects } from '../../components/ProjectContext';
 import { STATUS_LABEL, STATUS_STYLE } from '../../types';
 import type { SeismicInfo } from '../types';
+import { isImageExt } from '../../shared/seismicImage';
 import SectionWorkbench from './SectionWorkbench';
+import ImageWorkbench from './ImageWorkbench';
 import { PrimaryButton, SecondaryButton } from '../../components/ui/OilUI';
 
 const SEGY_EXTS = new Set(['sgy', 'segy', 'seg']);
@@ -97,6 +100,17 @@ const SeismicAnnotationTab: React.FC = () => {
   }, [files, pendingEnter]);
 
   const openWorkbench = async (f: SeismicOverviewFile, mode: 'edit' | 'view') => {
+    // 剖面图片：无体信息，直接进图片工作台（配准在工作台内完成）
+    if (isImageExt(f.ext)) {
+      if (mode === 'edit') {
+        await patchSeismicAnnoStatus(f.filename, 2); // 进入 → 工作中
+        setEditing(f);
+      } else {
+        setPreviewing(f);
+      }
+      setInfo(null);
+      return;
+    }
     const r = await getSeismicInfo(f.filename);
     if (!r.info) {
       flash({ type: 'error', text: r.error ?? '获取体信息失败' });
@@ -112,8 +126,12 @@ const SeismicAnnotationTab: React.FC = () => {
   };
 
   const handleAnnotate = async (f: SeismicOverviewFile) => {
+    if (isImageExt(f.ext)) {
+      void openWorkbench(f, 'edit');
+      return;
+    }
     if (!SEGY_EXTS.has(f.ext)) {
-      flash({ type: 'error', text: '仅支持 .sgy / .segy / .seg 的 SEG-Y 数据标注' });
+      flash({ type: 'error', text: '仅支持 SEG-Y（.sgy / .segy / .seg）与剖面图片（.png / .jpg / .jpeg）标注' });
       return;
     }
     if (f.cube.status === 'ready') {
@@ -213,8 +231,51 @@ const SeismicAnnotationTab: React.FC = () => {
   }, [files]);
 
   // ---------- 标注抽屉（全屏，布局对齐单井编辑抽屉）----------
-  // wrapper 必须是 flex 容器、SectionWorkbench 根用 flex-1 拉伸（同单井 WellLogEditor）：
+  // wrapper 必须是 flex 容器、Workbench 根用 flex-1 拉伸（同单井 WellLogEditor）：
   // 工作台内部 h-full 百分比高度在 flex 子项上解析不可靠，会导致抽屉打开后内容塌陷不满屏。
+  if (editing && isImageExt(editing.ext)) {
+    return (
+      <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
+        <div className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-4 min-w-0">
+            <button
+              onClick={() => void closeEditing()}
+              disabled={finishing}
+              className="flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900 disabled:opacity-50"
+            >
+              <ArrowLeft size={16} /> 退出标注
+            </button>
+            <div className="h-6 w-px bg-slate-200" />
+            <h2 className="font-medium text-slate-800 truncate flex items-center gap-2">
+              <ImageIcon size={15} className="text-slate-400 shrink-0" />
+              标注：{editing.filename}
+            </h2>
+            <span className={`px-2 py-0.5 rounded-full text-xs font-medium shrink-0 ${STATUS_STYLE[2]}`}>
+              {STATUS_LABEL[2]}
+            </span>
+            {editing.annoCounts.total > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 shrink-0">
+                标注 {editing.annoCounts.total} 条
+              </span>
+            )}
+          </div>
+          <PrimaryButton onClick={() => void finishAnno()} disabled={finishing}>
+            {finishing ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+            完成标注
+          </PrimaryButton>
+        </div>
+        <div className="flex flex-col min-h-0 bg-white" style={{ height: 'calc(100vh - 4rem)' }}>
+          <ImageWorkbench
+            key={editing.filename}
+            filename={editing.filename}
+            project={editing.project}
+            onRegistered={() => setTick((t) => t + 1)}
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (editing && info) {
     return (
       <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
@@ -246,13 +307,47 @@ const SeismicAnnotationTab: React.FC = () => {
         {/* 高度锁定 calc(100vh-4rem)：不依赖 flex 链解析，工作台必然铺满到视口底；
             白底保证任何残余空隙呈白边而非露出抽屉灰底 */}
         <div className="flex flex-col min-h-0 bg-white" style={{ height: 'calc(100vh - 4rem)' }}>
-          <SectionWorkbench key={editing.filename} filename={editing.filename} info={info} />
+          <SectionWorkbench key={editing.filename} filename={editing.filename} info={info} project={editing.project} />
         </div>
       </div>
     );
   }
 
   // ---------- 预览抽屉（只读）----------
+  if (previewing && isImageExt(previewing.ext)) {
+    return (
+      <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
+        <div className="h-16 bg-white border-b border-slate-200 px-6 flex items-center gap-4">
+          <button
+            onClick={() => {
+              setPreviewing(null);
+              setInfo(null);
+            }}
+            className="flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900"
+          >
+            <ArrowLeft size={16} /> 退出预览
+          </button>
+          <div className="h-6 w-px bg-slate-200" />
+          <h2 className="font-medium text-slate-800 truncate flex items-center gap-2">
+            <ImageIcon size={15} className="text-slate-400 shrink-0" />
+            预览：{previewing.filename}
+          </h2>
+          <span
+            className={`px-2 py-0.5 rounded-full text-xs font-medium shrink-0 ${STATUS_STYLE[previewing.annoStatus] ?? STATUS_STYLE[0]}`}
+          >
+            {STATUS_LABEL[previewing.annoStatus] ?? '原始'}
+          </span>
+          <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-200 text-slate-600 shrink-0">
+            只读
+          </span>
+        </div>
+        <div className="flex flex-col min-h-0 bg-white" style={{ height: 'calc(100vh - 4rem)' }}>
+          <ImageWorkbench key={previewing.filename} filename={previewing.filename} mode="view" project={previewing.project} />
+        </div>
+      </div>
+    );
+  }
+
   if (previewing && info) {
     return (
       <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
@@ -278,7 +373,7 @@ const SeismicAnnotationTab: React.FC = () => {
           </span>
         </div>
         <div className="flex flex-col min-h-0 bg-white" style={{ height: 'calc(100vh - 4rem)' }}>
-          <SectionWorkbench key={previewing.filename} filename={previewing.filename} info={info} mode="view" />
+          <SectionWorkbench key={previewing.filename} filename={previewing.filename} info={info} mode="view" project={previewing.project} />
         </div>
       </div>
     );
@@ -308,7 +403,8 @@ const SeismicAnnotationTab: React.FC = () => {
           </div>
         </div>
         <p className="text-xs text-slate-500 mt-1">
-          共 {files.length} 个数据集 · 仅 .sgy / .segy / .seg 支持剖面标注（未解析的会在点击「标注」时自动解析）
+          共 {files.length} 个数据集 · SEG-Y（.sgy / .segy / .seg）点「标注」自动解析后进入剖面工作台；
+          剖面图片（.png / .jpg / .jpeg）进入工作台后先做「二维剖面配准」再标注
         </p>
       </div>
 
@@ -375,13 +471,20 @@ const SeismicAnnotationTab: React.FC = () => {
                       <tbody className="divide-y divide-slate-100">
                         {g.items.map((f) => {
                           const isSgy = SEGY_EXTS.has(f.ext);
+                          const isImg = isImageExt(f.ext);
                           const ready = f.cube.status === 'ready';
-                          const canView = isSgy && ready;
+                          // 图片无需解析即可预览（未配准则仅显示原图）
+                          const canView = (isSgy && ready) || isImg;
+                          const canAnnotate = isSgy || isImg;
                           return (
                             <tr key={f.filename} className="hover:bg-slate-50 transition-colors">
                               <td className="px-6 py-4 font-medium text-slate-900">
                                 <div className="flex items-center gap-2 min-w-0">
-                                  <FileText size={16} className="text-slate-400 shrink-0" />
+                                  {isImg ? (
+                                    <ImageIcon size={16} className="text-slate-400 shrink-0" />
+                                  ) : (
+                                    <FileText size={16} className="text-slate-400 shrink-0" />
+                                  )}
                                   <span className="truncate" title={f.filename}>{f.name}</span>
                                 </div>
                               </td>
@@ -402,6 +505,18 @@ const SeismicAnnotationTab: React.FC = () => {
                                   {f.annoCounts.total > 0 && (
                                     <span className="text-[11px] text-slate-400 whitespace-nowrap">
                                       {f.annoCounts.total} 条标注
+                                    </span>
+                                  )}
+                                  {isImg && (
+                                    <span
+                                      title={f.registered ? '已完成二维剖面配准' : '进入标注后先做二维剖面配准'}
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${
+                                        f.registered ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                                      }`}
+                                    >
+                                      {f.registered
+                                        ? `已配准${f.regInfo ? ` · ${f.regInfo.kind === 'il' ? 'IL' : 'XL'} ${f.regInfo.pos}` : ''}`
+                                        : '未配准'}
                                     </span>
                                   )}
                                   {isSgy && !ready && (
@@ -430,15 +545,27 @@ const SeismicAnnotationTab: React.FC = () => {
                                     onClick={() => void openWorkbench(f, 'view')}
                                     disabled={!canView}
                                     className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-                                    title={canView ? '只读预览剖面' : '仅支持解析就绪的 SEG-Y 数据'}
+                                    title={
+                                      canView
+                                        ? isImg
+                                          ? f.registered ? '只读预览配准后的剖面' : '只读预览原图（尚未配准）'
+                                          : '只读预览剖面'
+                                        : '仅支持解析就绪的 SEG-Y 数据或剖面图片'
+                                    }
                                   >
                                     <Eye size={14} /> 预览
                                   </button>
                                   <button
                                     onClick={() => void handleAnnotate(f)}
-                                    disabled={!isSgy || pendingEnter === f.filename}
+                                    disabled={!canAnnotate || pendingEnter === f.filename}
                                     className="text-oil-red hover:text-oil-red-dark font-medium flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-                                    title={isSgy ? '进入剖面标注工作台' : '仅支持 .sgy / .segy / .seg'}
+                                    title={
+                                      isImg
+                                        ? f.registered ? '进入图片剖面标注工作台' : '进入工作台并先完成二维剖面配准'
+                                        : isSgy
+                                          ? '进入剖面标注工作台'
+                                          : '仅支持 .sgy / .segy / .seg 或 .png / .jpg / .jpeg'
+                                    }
                                   >
                                     {pendingEnter === f.filename ? (
                                       <Loader2 size={14} className="animate-spin" />
@@ -480,7 +607,7 @@ const SeismicAnnotationTab: React.FC = () => {
         <div className="p-12 text-center text-slate-400">
           <Waves size={40} className="mx-auto mb-3 text-slate-300" />
           <p>暂无可标注的地震数据</p>
-          <p className="text-xs mt-1">请先在「数据与样本管理 → 地震数据」导入 .sgy / .segy 文件</p>
+          <p className="text-xs mt-1">请先在「数据与样本管理 → 地震数据」导入 .sgy / .segy 体数据或 .png / .jpg 剖面图片</p>
         </div>
       )}
 
@@ -501,7 +628,7 @@ const SeismicAnnotationTab: React.FC = () => {
               <div>
                 <h3 className="text-lg font-bold text-slate-800">确认删除？</h3>
                 <p className="text-sm text-slate-500 mt-1.5">
-                  将删除「{deleteTarget.filename}」的文件、解析缓存与全部剖面标注，
+                  将删除「{deleteTarget.filename}」的文件、解析缓存/配准记录与全部剖面标注，
                   <span className="text-red-600">不可恢复</span>。
                 </p>
               </div>

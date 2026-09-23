@@ -120,6 +120,22 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_seismic_annotations_filename ON seismic_annotations(filename);
 `);
 
+// 地震剖面图片配准记录（图片导入功能）：PNG/JPG 不走 SEG-Y 解析，配准 =
+// 2 个标定点（像素 + 横纵轴值）定线性映射 + 可选 2 个裁切点定截取范围；reg 为 shared/seismicImage.ts 的
+// ImageRegistration JSON。一个图片文件一份配准（filename 主键），文件删除时级联清理。
+db.exec(`
+  CREATE TABLE IF NOT EXISTS seismic_image_regs (
+    filename    TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,                     -- il | xl
+    pos         INTEGER NOT NULL,                  -- 测线号
+    reg         TEXT NOT NULL,                     -- ImageRegistration JSON
+    project     TEXT,
+    created_by  INTEGER,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT
+  );
+`);
+
 // 用户表（最小登录系统）
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -1272,6 +1288,7 @@ export const deleteFileDatasetScoped = (
     ).all(file) as Array<{ id: number; sha1: string }>;
     cachedPrepare(`DELETE FROM seismic_cubes WHERE filename = ?`).run(file);
     cachedPrepare(`DELETE FROM seismic_annotations WHERE filename = ?`).run(file);
+    cachedPrepare(`DELETE FROM seismic_image_regs WHERE filename = ?`).run(file);
     for (const c of cubes) {
       if (c.sha1) {
         try {
@@ -1404,6 +1421,42 @@ export const getSeismicAnnotation = (id: number): SeismicAnnotationRow | null =>
             description, created_by, created_at, updated_at
      FROM seismic_annotations WHERE id = ?`,
   ).get(id) as unknown as SeismicAnnotationRow | undefined) ?? null;
+
+// ---------- 地震剖面图片配准（图片导入功能）----------
+
+export interface SeismicImageRegRow {
+  filename: string;
+  kind: string;
+  pos: number;
+  reg: string;
+}
+
+export const getSeismicImageReg = (filename: string): SeismicImageRegRow | null =>
+  (cachedPrepare(
+    `SELECT filename, kind, pos, reg FROM seismic_image_regs WHERE filename = ?`,
+  ).get(filename) as SeismicImageRegRow | undefined) ?? null;
+
+export const upsertSeismicImageReg = (
+  filename: string,
+  kind: 'il' | 'xl',
+  pos: number,
+  reg: unknown,
+  project: string,
+  createdBy: number,
+): void => {
+  const now = new Date().toISOString();
+  cachedPrepare(
+    `INSERT INTO seismic_image_regs (filename, kind, pos, reg, project, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(filename) DO UPDATE SET
+       kind = excluded.kind, pos = excluded.pos, reg = excluded.reg,
+       project = excluded.project, updated_at = excluded.updated_at`,
+  ).run(filename, kind, pos, JSON.stringify(reg), project, createdBy, now, now);
+};
+
+export const deleteSeismicImageReg = (filename: string): void => {
+  cachedPrepare(`DELETE FROM seismic_image_regs WHERE filename = ?`).run(filename);
+};
 
 // 一次性迁移：库为空时把 danjing 现有 xlsx 登记并改名为 <id>.xlsx
 const migrateDanjingIfNeeded = (): number => {

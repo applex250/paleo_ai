@@ -1,9 +1,12 @@
 // 地震相 API 层（docs/seismic-facies-plan.md §10）：二进制剖面（X-* 自描述头）、
 // 解析状态轮询、K-means、标注 CRUD。网络错误统一 .catch 兜底（safe 模式同 annotation.ts）。
 import { apiFetch } from './http';
+import type { ImageRegistration, RegInputPoint } from '../shared/seismicImage';
+import { isSliceExportJson, type SliceExportJson } from '../seismic/annoGeoJson';
 import type {
   CubeStatus,
   KmeansResult,
+  SectionSel,
   SeismicAnnotation,
   SeismicInfo,
   SeismicPanelData,
@@ -168,6 +171,12 @@ export interface SeismicOverviewFile {
   date: string;
   project?: string;
   annoStatus: number; // 0原始/1未完成/2工作中/3已完成（对齐单井状态机）
+  /** segy=SEG-Y 体数据；image=PNG/JPG 剖面图片（配准后按二维剖面标注） */
+  format?: 'segy' | 'image';
+  /** 图片是否已完成二维剖面配准（仅 format=image 时有意义） */
+  registered?: boolean;
+  /** 已配准的测线信息（仅 format=image 且已配准时返回） */
+  regInfo?: { kind: 'il' | 'xl'; pos: number };
   cube: { status: 'none' | 'parsing' | 'ready' | 'error'; progress: number; error: string | null };
   annoCounts: { total: number; confirmed: number; draft: number };
 }
@@ -195,3 +204,108 @@ export const patchSeismicAnnoStatus = (
       body: JSON.stringify({ name, status }),
     }).then((r) => r.json()),
   );
+
+// ---- 剖面图片（PNG/JPG）+ 二维剖面配准 ----
+
+/** 原图内联地址（<img src> / new Image() 直连，cookie 鉴权）。 */
+export const seismicImageUrl = (name: string): string =>
+  `/api/seismic/img?name=${encodeURIComponent(name)}`;
+
+export const getSeismicImageReg = (
+  name: string,
+): Promise<ApiResult & { reg?: ImageRegistration | null }> =>
+  safe(
+    apiFetch(`/api/seismic/registration?name=${encodeURIComponent(name)}`).then(async (r) => {
+      const d = (await r.json()) as { reg?: ImageRegistration | null; error?: string };
+      if (!r.ok) return { ok: false, error: d.error ?? `加载失败 (${r.status})` };
+      return { ok: true, reg: d.reg ?? null };
+    }),
+  );
+
+export interface ImageRegInput {
+  kind: 'il' | 'xl';
+  pos: number;
+  imgW: number;
+  imgH: number;
+  /** 前 2 个为标定点（带 x/y），后 2 个（可选）为裁切点（仅 px/py） */
+  pts: RegInputPoint[];
+}
+
+/** 配准确认：服务端重算校验后落库（重复提交 = 重新配准覆盖）。 */
+export const putSeismicImageReg = (
+  name: string,
+  input: ImageRegInput,
+): Promise<ApiResult & { reg?: ImageRegistration }> =>
+  safe(
+    apiFetch('/api/seismic/registration', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, ...input }),
+    }).then((r) => r.json()),
+  );
+
+export const deleteSeismicImageReg = (name: string): Promise<ApiResult> =>
+  safe(
+    apiFetch(`/api/seismic/registration?name=${encodeURIComponent(name)}`, { method: 'DELETE' })
+      .then((r) => r.json()),
+  );
+
+// ---- 切片数据：标注导出对（PNG + GeoJSON mask）----
+
+export interface SliceExportPair {
+  /** 基名（png/json 去扩展名） */
+  name: string;
+  png: string;
+  json: string;
+  project?: string;
+  date: string;
+  sizeText: string;
+  /** JSON 元数据可解析（坏文件仍可下载/删除，但不可预览） */
+  ok: boolean;
+  source?: string;
+  sourceFormat?: 'segy' | 'image';
+  section?: SectionSel;
+  width?: number;
+  height?: number;
+  counts?: { total: number; confirmed: number; draft: number; byKind: Record<string, number> };
+  exportedAt?: string;
+}
+
+export const listSliceExports = (
+  project?: string,
+): Promise<ApiResult & { pairs?: SliceExportPair[] }> =>
+  safe(
+    apiFetch(`/api/seismic/exports${project ? `?project=${encodeURIComponent(project)}` : ''}`)
+      .then(async (r) => {
+        const d = (await r.json()) as { pairs?: SliceExportPair[]; error?: string };
+        if (Array.isArray(d.pairs)) return { ok: true, pairs: d.pairs };
+        return { ok: false, error: d.error ?? `加载失败 (${r.status})` };
+      }),
+  );
+
+/** 切片文件地址（<img> 直连 / 下载；attachment 头不影响 <img> 渲染）。 */
+export const sliceFileUrl = (name: string): string =>
+  `/api/datasets/qiepian/file?name=${encodeURIComponent(name)}`;
+
+export const deleteSliceFile = (name: string): Promise<ApiResult> =>
+  safe(
+    apiFetch(`/api/datasets/qiepian?name=${encodeURIComponent(name)}`, { method: 'DELETE' }).then(
+      async (r) => {
+        if (r.ok) return { ok: true };
+        const d = (await r.json().catch(() => null)) as { error?: string } | null;
+        return { ok: false, error: d?.error ?? `删除失败 (${r.status})` };
+      },
+    ),
+  );
+
+/** 读取导出 JSON（预览用）；结构不合法返回 null。 */
+export const fetchSliceExportJson = async (name: string): Promise<SliceExportJson | null> => {
+  try {
+    const r = await apiFetch(sliceFileUrl(name));
+    if (!r.ok) return null;
+    const d: unknown = await r.json();
+    return isSliceExportJson(d) ? d : null;
+  } catch {
+    return null;
+  }
+};

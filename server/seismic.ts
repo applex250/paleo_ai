@@ -10,22 +10,28 @@ import { DATA_DIR, formatBytes } from './util';
 import { resolveProjectScope, toDanjingAccessScope, type DanjingAccessScope } from './authz';
 import {
   cachedPrepare,
+  deleteSeismicImageReg,
   findFileDatasetScoped,
   getSeismicAnnotation,
   getSeismicCube,
+  getSeismicImageReg,
   failSeismicCube,
   finishSeismicCube,
   insertSeismicCube,
   listDizhenOverview,
+  listFileDatasets,
   listSeismicAnnotations,
   registerCubeCacheCloser,
   updateDizhenAnnoStatus,
   updateSeismicCubeProgress,
+  upsertSeismicImageReg,
 } from './db';
 import { CubeReader, SegyError, cubeMetaReady } from './segyCore';
 import { computeAttr, isAttrName } from './seismicAttr';
 import { runKmeans, runParse, type KmeansSpec } from './seismicCube';
+import { pairSliceExports } from './sliceExports';
 import { checkSeismicFacets } from '../shared/seismicFacets';
+import { isImageExt, validateImageRegistration, type ImageRegistration } from '../shared/seismicImage';
 
 type Section2D = { data: Float32Array; rows: number; cols: number };
 
@@ -33,6 +39,8 @@ type Section2D = { data: Float32Array; rows: number; cols: number };
 
 const CACHE_ROOT = path.join(DATA_DIR, 'seismic-cache');
 const SEGY_EXTS = new Set(['sgy', 'segy', 'seg']);
+// 剖面图片（PNG/JPG）：不经 SEG-Y 解析，直接原图渲染 + 二维剖面配准
+const IMG_MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
 
 /** 体读取器进程级缓存（sha1 → reader）；解析中的文件由 activeParses 防并发。
  *  LRU 上限：reader 持有打开的 cube 文件 fd。Windows 不允许删除被占用的文件——
@@ -283,14 +291,30 @@ export const seismicRouter = (): express.Router => {
       const cubeRow = getSeismicCube(r.filename);
       const annos = listSeismicAnnotations(r.filename);
       const confirmed = annos.filter((a) => a.status === 'confirmed').length;
+      const ext = r.filename.includes('.')
+        ? (r.filename.split('.').pop() as string).toLowerCase()
+        : '';
+      // 剖面图片：format=image，附配准状态（未配准则前端进工作台引导配准）
+      const regRow = isImageExt(ext) ? getSeismicImageReg(r.filename) : null;
+      let regParsed: ImageRegistration | null = null;
+      if (regRow) {
+        try {
+          regParsed = JSON.parse(regRow.reg) as ImageRegistration;
+        } catch {
+          regParsed = null;
+        }
+      }
       return {
         filename: r.filename,
         name: r.filename.replace(/\.[^.]+$/, ''),
-        ext: r.filename.includes('.') ? (r.filename.split('.').pop() as string).toLowerCase() : '',
+        ext,
         sizeText: formatBytes(r.sizeBytes || 0),
         date: r.createdAt,
         project: r.project ?? undefined,
         annoStatus: r.annoStatus ?? 0,
+        format: isImageExt(ext) ? ('image' as const) : ('segy' as const),
+        registered: isImageExt(ext) ? regParsed != null : undefined,
+        regInfo: regParsed ? { kind: regParsed.kind, pos: regParsed.pos } : undefined,
         cube: !cubeRow
           ? { status: 'none' as const, progress: 0, error: null }
           : {
@@ -388,6 +412,97 @@ export const seismicRouter = (): express.Router => {
       }
     })();
     return res.json({ ok: true, status: 'parsing' });
+  });
+
+  // ---- 剖面图片（PNG/JPG）+ 二维剖面配准（图片导入功能）----
+
+  // GET /img?name= —— 原图内联输出（<img> 直连；cookie 鉴权）。仅放行 png/jpg/jpeg。
+  router.get('/img', (req, res) => {
+    const name = String(req.query.name ?? '');
+    const file = scopedDizhenFile(name, req.user!.id);
+    if (!file) return res.status(404).json({ error: '文件不存在' });
+    const ext = file.fileName.includes('.')
+      ? (file.fileName.split('.').pop() as string).toLowerCase()
+      : '';
+    const mime = IMG_MIME[ext];
+    if (!mime) return res.status(400).json({ error: '仅支持 .png / .jpg / .jpeg 图片' });
+    if (!fs.existsSync(file.filePath) || !fs.statSync(file.filePath).isFile()) {
+      return res.status(404).json({ error: '文件不存在' });
+    }
+    const st = fs.statSync(file.filePath);
+    res.set({ 'Content-Type': mime, 'Content-Length': String(st.size) });
+    fs.createReadStream(file.filePath).pipe(res);
+  });
+
+  // GET /registration?name= —— 取配准（无则 reg=null，前端进引导配准流程）
+  router.get('/registration', (req, res) => {
+    const name = String(req.query.name ?? '');
+    const file = scopedDizhenFile(name, req.user!.id);
+    if (!file) return res.status(404).json({ error: '文件不存在' });
+    const row = getSeismicImageReg(file.fileName);
+    if (!row) return res.json({ reg: null });
+    try {
+      return res.json({ reg: JSON.parse(row.reg) as ImageRegistration });
+    } catch {
+      return res.status(500).json({ error: '配准数据损坏' });
+    }
+  });
+
+  // PUT /registration {name, kind, pos, imgW, imgH, pts} —— 配准确认落库。
+  // 服务端用与前端同一份共享校验重算（恰好 2/4 点、标定点对角、裁切范围；轴向递增/递减均可），
+  // 防绕过；重复提交 = 覆盖（重新配准）。
+  router.put('/registration', async (req, res) => {
+    const body = req.body as Record<string, unknown> | null;
+    const name = String(body?.name ?? '');
+    const file = scopedDizhenFile(name, req.user!.id);
+    if (!file) return res.status(404).json({ error: '文件不存在' });
+    const ext = file.fileName.includes('.')
+      ? (file.fileName.split('.').pop() as string).toLowerCase()
+      : '';
+    if (!isImageExt(ext)) return res.status(400).json({ error: '仅图片格式支持配准' });
+    const v = validateImageRegistration({
+      kind: body?.kind,
+      pos: body?.pos,
+      imgW: body?.imgW,
+      imgH: body?.imgH,
+      pts: body?.pts,
+    });
+    if (!v.ok) return res.status(400).json({ error: v.error });
+    const proj = projectOf(file);
+    await enqueue(() => {
+      upsertSeismicImageReg(file.fileName, v.reg.kind, v.reg.pos, v.reg, proj, req.user!.id);
+    });
+    return res.json({ ok: true, reg: v.reg });
+  });
+
+  // DELETE /registration?name= —— 清除配准（重新配准前的手动清理；级联删除另有 db 钩子）
+  router.delete('/registration', async (req, res) => {
+    const name = String(req.query.name ?? '');
+    const file = scopedDizhenFile(name, req.user!.id);
+    if (!file) return res.status(404).json({ error: '文件不存在' });
+    await enqueue(() => deleteSeismicImageReg(file.fileName));
+    return res.json({ ok: true });
+  });
+
+  // ---- 切片数据：标注导出对（PNG + GeoJSON mask）列表 ----
+
+  // GET /exports?project= —— qiepian 分类下 png+json 成对的导出记录，附 JSON 元数据
+  //（来源/剖面/尺寸/标注统计）。上传/下载/删除复用 /api/datasets/qiepian 通用路由。
+  router.get('/exports', (req, res) => {
+    const scope = toDanjingAccessScope(resolveProjectScope(req.user!.id));
+    const projectRaw = String(req.query.project ?? '').trim();
+    const rows = listFileDatasets('qiepian', scope, projectRaw || undefined);
+    const dir = path.join(DATA_DIR, 'qiepian');
+    const pairs = pairSliceExports(
+      rows.map((r) => ({
+        filename: r.filename,
+        project: r.project,
+        sizeBytes: r.sizeBytes ?? 0,
+        date: r.date,
+      })),
+      (fn) => JSON.parse(fs.readFileSync(path.join(dir, path.basename(fn)), 'utf8')) as unknown,
+    );
+    return res.json({ pairs });
   });
 
   // GET /info?name= —— 几何信息（三维视图初始化）

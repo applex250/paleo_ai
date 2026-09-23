@@ -57,8 +57,14 @@ export const niceTicks = (a: number, b: number, count: number): number[] => {
   const err = span / count / step;
   const mult = err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1;
   const s = step * mult;
+  // 刻度按步长精度取整：步长 < 1（图片剖面细缩放：几百像素才 1 个线号）时保留小数。
+  // 之前无条件 Math.round 会把 1, 1.5, 2, 2.5 折成 1, 2, 2, 3 → 同一位置重复刻度
+  const dec = Math.max(0, Math.ceil(-Math.log10(s)));
   const lo = Math.ceil(Math.min(a, b) / s) * s;
   const out: number[] = [];
-  for (let v = lo; v <= Math.max(a, b) + s * 0.001; v += s) out.push(Math.round(v));
+  for (let v = lo; v <= Math.max(a, b) + s * 0.001; v += s) {
+    const t = Number(v.toFixed(dec));
+    if (out[out.length - 1] !== t) out.push(t);
+  }
   return out;
 };

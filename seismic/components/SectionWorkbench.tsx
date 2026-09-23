@@ -11,6 +11,7 @@ import {
   defaultCmap,
 } from '../colormaps';
 import type { ViewWin } from '../geo';
+import { sectionKey } from '../geo';
 import type {
   CanvasTool,
   KmeansResult,
@@ -20,8 +21,9 @@ import type {
 } from '../types';
 import { fetchKmeans, fetchSeismicBin, listSeismicAnnotations } from '../../services/seismic';
 import type { SeismicPanelData } from '../types';
+import { exportSlicePair, renderSegySectionPng, RENDER_NOTE_SEGY, segyExportSize } from '../exportAnno';
 import MapPanel from './MapPanel';
-import SectionCanvas from './SectionCanvas';
+import SectionCanvas, { AXIS_LEFT, COLORBAR_W } from './SectionCanvas';
 import Volume3D from './Volume3D';
 
 /**
@@ -59,9 +61,11 @@ interface WorkbenchProps {
   info: SeismicInfo;
   /** edit=完整标注（默认）；view=只读预览（隐藏绘制工具，仅查看剖面/属性/无监督/3D）。 */
   mode?: 'edit' | 'view';
+  /** 数据集归属项目：标注数据导出到「切片数据」时的归属（缺失则不可导出）。 */
+  project?: string;
 }
 
-export default function SectionWorkbench({ filename, info, mode = 'edit' }: WorkbenchProps) {
+export default function SectionWorkbench({ filename, info, mode = 'edit', project }: WorkbenchProps) {
   const [section, setSection] = useState<SectionSel>({
     kind: 'il',
     pos: Math.round((info.ilines[0] + info.ilines[1]) / 2),
@@ -83,7 +87,10 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
   const [prefillSf, setPrefillSf] = useState<Record<string, string> | undefined>(undefined);
   const [crosshair, setCrosshair] = useState<{ il: number; xl: number } | null>(null);
   const [annotations, setAnnotations] = useState<SeismicAnnotation[]>([]);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
+  const noticeTimer = useRef<number | null>(null);
 
   const sectionParams = useMemo(
     () =>
@@ -170,6 +177,55 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
       .then(setKm)
       .catch((e) => setError(String(e)))
       .finally(() => setKmBusy(false));
+  };
+
+  // 当前剖面的标注数（导出按钮可用性）
+  const curCount = useMemo(
+    () => annotations.filter((a) => sectionKey(a.section) === sectionKey(section)).length,
+    [annotations, section],
+  );
+
+  const showNotice = (n: { type: 'success' | 'error'; text: string }): void => {
+    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+    setNotice(n);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), n.type === 'error' ? 8000 : 5000);
+  };
+
+  // 标注数据导出：当前剖面完整 PNG（原始振幅灰阶，按工作台显示比例渲染）+ GeoJSON mask
+  // 成对存入「切片数据」
+  const exportCurrent = async (): Promise<void> => {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      // 与 SectionCanvas 同一绘图区尺寸：容器宽 − 左轴 − 色标；导出图形状 = 「Fit」后所见
+      const plot = { w: size.w - AXIS_LEFT - COLORBAR_W, h: size.h };
+      const { blob, panel: rawPanel, imageSize } = await renderSegySectionPng(filename, section, (p) =>
+        segyExportSize(p, plot),
+      );
+      const r = await exportSlicePair({
+        source: filename,
+        sourceFormat: 'segy',
+        project: project ?? '',
+        sel: section,
+        panel: rawPanel,
+        pngBlob: blob,
+        imageSize,
+        annotations,
+        render: RENDER_NOTE_SEGY,
+      });
+      showNotice(
+        r.ok
+          ? {
+              type: 'success',
+              text: `已导出到「切片数据」：${r.baseName}.png（${imageSize.width}×${imageSize.height}）+ .json（${r.count} 条标注）`,
+            }
+          : { type: 'error', text: `导出失败：${r.error ?? '未知错误'}` },
+      );
+    } catch (e) {
+      showNotice({ type: 'error', text: `导出失败：${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setExportBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -325,7 +381,34 @@ export default function SectionWorkbench({ filename, info, mode = 'edit' }: Work
               setWin({ c0: 0, c1: panel.cols, r0, r1 });
             }}>Fit</button>
         )}
+        <button
+          type="button"
+          disabled={exportBusy || curCount === 0 || !project}
+          className="rounded bg-oil-deep text-white px-2.5 py-1 hover:bg-stone-800 disabled:opacity-50 disabled:cursor-not-allowed ml-auto"
+          title={
+            !project
+              ? '该数据集没有项目归属，无法导出'
+              : curCount === 0
+                ? '当前剖面没有标注'
+                : '导出当前剖面：PNG（原始振幅灰阶）+ GeoJSON mask，成对存入「切片数据」'
+          }
+          onClick={() => void exportCurrent()}
+        >
+          {exportBusy ? '导出中…' : `导出标注数据${curCount ? `（${curCount}）` : ''}`}
+        </button>
       </div>
+
+      {notice && (
+        <div
+          className={`px-3 py-1.5 text-xs border-b ${
+            notice.type === 'success'
+              ? 'bg-green-50 text-green-700 border-green-100'
+              : 'bg-red-50 text-red-700 border-red-100'
+          }`}
+        >
+          {notice.text}
+        </div>
+      )}
 
       {/* K-means 图例（含圈相按钮） */}
       {km && (

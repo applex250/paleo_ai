@@ -90,3 +90,12 @@ export interface CubeStatus {
   } | null;
   error: string | null;
 }
+
+/** 二维剖面配准草稿点（图片导入功能）：像素为数值，横/纵轴值为输入框字符串，
+ *  「配准确认」时统一解析并走 shared/seismicImage.ts 的共享校验。 */
+export interface RegDraftPt {
+  px: number;
+  py: number;
+  x: string;
+  y: string;
+}

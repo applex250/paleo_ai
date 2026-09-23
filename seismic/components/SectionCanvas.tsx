@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ampAt, ATTR_LABELS, defaultCmap, renderLabelsToCanvas, renderToCanvas } from '../colormaps';
 import { clampTrace, makePanelGeom, niceTicks, sectionKey, type ViewWin } from '../geo';
+import { shapeColor } from '../palette';
 import { sfLabel } from '../../shared/seismicFacets';
 import { differenceLargest, onSegment, ptsClose, type Pt } from '../polyclip';
 import type {
@@ -29,8 +30,10 @@ import {
 import Colorbar, { fmtAttrVal } from './Colorbar';
 import SectionAttrPanel from './SectionAttrPanel';
 
-const AXIS_LEFT = 56;
+export const AXIS_LEFT = 56;
 const AXIS_TOP = 40;
+/** 右侧色标宽度（图片模式不显示色标） */
+export const COLORBAR_W = 74;
 /** Google Maps 式画多边形：光标落在起点该半径内单击即闭合 */
 const FIRST_HIT_R = 12;
 /** 形状描边的白色衬底宽度(白边+彩芯,叠在黑白地震波形上始终可辨) */
@@ -38,12 +41,6 @@ const SHAPE_CASE_W = 5;
 const SHAPE_LINE_W = 2.2;
 /** 顶点编辑历史上限（撤销/重做栈） */
 const HIST_MAX = 50;
-
-/** 标注形状配色（8 色循环，按 id）。 */
-const SHAPE_PALETTE = [
-  '#e69f00', '#56b4e9', '#009e73', '#cc79a7',
-  '#d55e00', '#0072b2', '#b8a000', '#66a6ff',
-];
 
 interface SectionCanvasProps {
   filename: string;
@@ -64,12 +61,17 @@ interface SectionCanvasProps {
   readOnly?: boolean;
   /** 十字线投影到平面图（il/xl/twt）；null = 移出。 */
   onCrosshair?: (ch: { il: number; xl: number; twt: number } | null) => void;
+  /** 外部位图源（剖面图片配准裁切后的原图）：给定时跳过 int16 色标烘焙，其余交互不变。 */
+  srcCanvas?: HTMLCanvasElement;
+  /** 图片模式：无振幅数据——HUD 不读振幅、不显示色标。 */
+  imageMode?: boolean;
 }
 
 export default function SectionCanvas(props: SectionCanvasProps) {
   const {
     filename, panel, sel, cols, tool, km, cmap, size, win, setWin,
     annotations, onAnnotationsChanged, prefillSf, onToolDone, onCrosshair, readOnly,
+    srcCanvas, imageMode,
   } = props;
   const [cursor, setCursor] = useState<{ col: number; row: number } | null>(null);
   const [draft, setDraft] = useState<Array<[number, number]>>([]);
@@ -95,10 +97,11 @@ export default function SectionCanvas(props: SectionCanvasProps) {
   const [attr, setAttr] = useState<{ pts: Array<[number, number]>; tool: ShapeTool; editing: SeismicAnnotation | null } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drag = useRef<{ x: number; y: number; win: ViewWin } | null>(null);
-  const src = useMemo(() => renderToCanvas(panel, cmap), [panel, cmap]);
+  const src = useMemo(() => srcCanvas ?? renderToCanvas(panel, cmap), [srcCanvas, panel, cmap]);
   const kmSrc = useMemo(() => (km ? renderLabelsToCanvas(km) : null), [km]);
 
-  const plotW = size.w - AXIS_LEFT - 74;
+  // 右侧色标预留宽度；图片模式不显示色标，剖面铺到容器右缘
+  const plotW = size.w - AXIS_LEFT - (imageMode ? 0 : COLORBAR_W);
   // 剖面铺满整个容器高度：横轴（标题+道号刻度）叠加绘制在剖面上方（半透明白底）
   const plotH = size.h;
   const isPath = sel.kind === 'path';
@@ -216,6 +219,11 @@ export default function SectionCanvas(props: SectionCanvasProps) {
     const rect = canvasRef.current!.getBoundingClientRect();
     const col = pxToCol(e.clientX - rect.left);
     const row = pxToRow(e.clientY - rect.top);
+    if (imageMode) {
+      // 图片剖面：像素 ↔ 线号/时间是任意比例（配准后可能几百像素才 1 个线号），
+      // 不能按整道 / 0.1 ms 取整——那会把落点吸附到粗网格上（表现为标注"漂移"）
+      return [Math.round(colToTrace(col) * 1e4) / 1e4, Math.round(rowToMs(row) * 1e3) / 1e3];
+    }
     return [isPath ? Math.round(col - 0.5) : Math.round(colToTrace(col)), Math.round(rowToMs(row) * 10) / 10];
   };
   // 顶点拖拽用未取整坐标：取整会让拖动变成 1 道跳步
@@ -587,13 +595,16 @@ export default function SectionCanvas(props: SectionCanvasProps) {
   const hudText = (() => {
     if (!cursor) return '';
     const ms = rowToMs(cursor.row);
-    const amp = ampAt(panel, Math.floor(cursor.row), Math.floor(cursor.col));
+    // 图片模式无振幅数据，HUD 只报线号/时间
+    const amp = imageMode ? null : ampAt(panel, Math.floor(cursor.row), Math.floor(cursor.col));
     let loc: string;
     if (isPath && cols) {
       const ci = Math.min(Math.max(Math.round(cursor.col - 0.5), 0), cols.length - 1);
       loc = `IL ${cols[ci][0]} / XL ${cols[ci][1]}`;
     } else {
-      loc = `${sel.kind === 'il' ? 'XL' : 'IL'} ${clampTrace(Math.round(colToTrace(cursor.col)), panel)}`;
+      const t = clampTrace(colToTrace(cursor.col), panel);
+      // 图片剖面线号是连续量，显示两位小数；SEG-Y 按整道
+      loc = `${sel.kind === 'il' ? 'XL' : 'IL'} ${imageMode ? t.toFixed(2) : Math.round(t)}`;
     }
     const vLabel = ATTR_LABELS[panel.attr] ?? '振幅';
     const vText =
@@ -616,14 +627,19 @@ export default function SectionCanvas(props: SectionCanvasProps) {
         kmText = ` · 类 ${km.labels[r * km.cols + c] + 1}`;
       }
     }
-    return `${loc} · TWT ${ms.toFixed(0)} ms${vText}${kmText}`;
+    return `${loc} · TWT ${imageMode ? ms.toFixed(2) : ms.toFixed(0)} ms${vText}${kmText}`;
   })();
 
+  // 轴向可递增也可递减（图片配准允许反向轴）：过滤一律按 [min, max] 区间
+  const traceLo = Math.min(panel.traceAxis[0], panel.traceAxis[1]);
+  const traceHi = Math.max(panel.traceAxis[0], panel.traceAxis[1]);
+  const msLo = Math.min(panel.yAxis[0], panel.yAxis[1]);
+  const msHi = Math.max(panel.yAxis[0], panel.yAxis[1]);
   const traceTicks = niceTicks(colToTrace(win.c0), colToTrace(win.c1), Math.floor(plotW / 90)).filter(
-    (t) => t >= panel.traceAxis[0] && t <= panel.traceAxis[1],
+    (t) => t >= traceLo && t <= traceHi,
   );
   const msTicks = niceTicks(rowToMs(win.r0), rowToMs(win.r1), Math.floor(plotH / 70)).filter(
-    (t) => t >= panel.yAxis[0] && t <= panel.yAxis[1],
+    (t) => t >= msLo && t <= msHi,
   );
 
   const axisTitle = isPath
@@ -728,7 +744,7 @@ export default function SectionCanvas(props: SectionCanvasProps) {
           {shapes.filter((a) => a.kind !== 'roi').map((a) => {
             const pts = (a.pts ?? []).map(toPx);
             if (!pts.length) return null;
-            const color = SHAPE_PALETTE[a.id % SHAPE_PALETTE.length];
+            const color = shapeColor(a.id);
             const label = sfLabel(a.sf ?? undefined);
             const isSel = tool === 'edit' && a.id === editId;
             const clickable = !readOnly && (tool === 'view' || tool === 'edit');
@@ -958,7 +974,7 @@ export default function SectionCanvas(props: SectionCanvasProps) {
           />
         )}
       </div>
-      <Colorbar panel={panel} cmap={cmap ?? defaultCmap(panel.signed)} h={plotH} />
+      {!imageMode && <Colorbar panel={panel} cmap={cmap ?? defaultCmap(panel.signed)} h={plotH} />}
     </div>
   );
 }
