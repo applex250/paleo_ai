@@ -560,9 +560,9 @@ export const externalV1Router = (): Router => {
       const model = (
         ref === 'latest'
           ? db
-              .prepare(`${MODEL_SELECT} WHERE deployed = 1 ORDER BY created_at DESC LIMIT 1`)
+              .prepare(`${MODEL_SELECT} WHERE m.deployed = 1 ORDER BY m.created_at DESC LIMIT 1`)
               .get()
-          : db.prepare(`${MODEL_SELECT} WHERE id = ?`).get(ref)
+          : db.prepare(`${MODEL_SELECT} WHERE m.id = ?`).get(ref)
       ) as ModelRow | undefined;
       if (!model || !model.deployed) {
         res.locals.apiMeta = { error: 'MODEL_NOT_FOUND' };
