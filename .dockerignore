@@ -1,0 +1,13 @@
+data01/
+.git/
+node_modules/
+dist/
+*.tar.gz
+__pycache__/
+.venv/
+ml/runs/
+ml/runs_smoke/
+ml/data/
+.playwright-cli/
+output/
+*.log
