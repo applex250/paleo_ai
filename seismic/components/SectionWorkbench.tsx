@@ -22,6 +22,7 @@ import type {
 import { fetchKmeans, fetchSeismicBin, listSeismicAnnotations } from '../../services/seismic';
 import type { SeismicPanelData } from '../types';
 import { exportSlicePair, renderSegySectionPng, RENDER_NOTE_SEGY, segyExportSize } from '../exportAnno';
+import { parsePathColumns } from '../annoGeoJson';
 import MapPanel from './MapPanel';
 import SectionCanvas, { AXIS_LEFT, COLORBAR_W } from './SectionCanvas';
 import Volume3D from './Volume3D';
@@ -211,6 +212,8 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
         pngBlob: blob,
         imageSize,
         annotations,
+        // 任意测线剖面：逐道 (Inline, Xline) 一并导出（道序号 → 实际线号的地图坐标溯源）
+        pathColumns: parsePathColumns(rawPanel.headers),
         render: RENDER_NOTE_SEGY,
       });
       showNotice(

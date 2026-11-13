@@ -3,9 +3,10 @@
 // PNG 在浏览器端生成：SEG-Y 用现成的 renderToCanvas 烘焙（原始振幅 + 灰阶，全幅 1px/采样，
 // 与当前显示配色/属性无关，导出确定性）；图片剖面直接用配准裁切 canvas（原图像素）。
 import { renderToCanvas } from './colormaps';
-import { buildSliceExportJson, exportBaseName, type ImageSize } from './annoGeoJson';
+import { buildSliceExportJson, exportBaseName, type ExportPathColumns, type ImageSize } from './annoGeoJson';
 import { apiFetch } from '../services/http';
 import { fetchSeismicBin } from '../services/seismic';
+import type { ImageRegistration } from '../shared/seismicImage';
 import type { SectionSel, SeismicAnnotation, SeismicPanelData } from './types';
 
 export { segyExportSize } from './annoGeoJson';
@@ -83,6 +84,10 @@ export interface ExportSliceInput {
   /** PNG 实际尺寸（缺省 = 数据网格 cols×rows，如图片剖面的裁切图） */
   imageSize?: ImageSize;
   annotations: SeismicAnnotation[];
+  /** 任意测线剖面：逐道 (Inline, Xline)，随导出写入 metadata.pathColumns */
+  pathColumns?: ExportPathColumns;
+  /** 图片剖面：配准记录，随导出写入 metadata.registration */
+  registration?: ImageRegistration;
   render: string;
 }
 
@@ -111,6 +116,8 @@ export const exportSlicePair = async (input: ExportSliceInput): Promise<ExportSl
     annotations: input.annotations,
     imageName: pngName,
     imageSize: input.imageSize,
+    pathColumns: input.pathColumns,
+    registration: input.registration,
     render: input.render,
   });
   if (json.features.length === 0) return { ok: false, error: '当前剖面没有可导出的标注' };

@@ -120,8 +120,8 @@ const SliceExportTab: React.FC = () => {
           </div>
         </div>
         <p className="text-xs text-slate-500 mt-1">
-          共 {pairs.length} 对 · 每对 = 剖面 PNG + GeoJSON 风格的 mask JSON（像素坐标，可直接用于模型训练）·
-          在地震标注工作台点「导出标注数据」生成，同一剖面再次导出即覆盖
+          共 {pairs.length} 对 · 每对 = 剖面 PNG + GeoJSON 风格的 mask JSON（像素坐标 + 坐标尺度，
+          可直接用于模型训练）· 在地震标注工作台点「导出标注数据」生成，同一剖面再次导出即覆盖
         </p>
       </div>
 
@@ -219,6 +219,11 @@ const SliceExportTab: React.FC = () => {
                             <td className="px-6 py-4 text-slate-500 whitespace-nowrap">
                               {p.width && p.height ? `${p.width}×${p.height}` : '—'}
                               <span className="text-xs text-slate-400"> · {p.sizeText}</span>
+                              {p.scaleText && (
+                                <div className="text-[11px] text-slate-400 truncate" title={`坐标尺度：${p.scaleText}`}>
+                                  {p.scaleText}
+                                </div>
+                              )}
                             </td>
                             <td className="px-6 py-4 text-slate-500 whitespace-nowrap">
                               {(p.exportedAt ?? p.date).slice(0, 16).replace('T', ' ')}

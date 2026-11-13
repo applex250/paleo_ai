@@ -3,10 +3,13 @@
 // 像素坐标采用 GIS 栅格约定：左上角为原点、x 向右 y 向下，像素 (i, j) 的中心在 (i+0.5, j+0.5)；
 // 与 SectionCanvas 的 texel-center 契约同源（makePanelGeom.traceToCol / msToRow 在全幅视窗下
 // 直接给出该约定的连续像素坐标），故 JSON 里的多边形与 PNG 严格对齐。
-import { makePanelGeom, sectionKey } from './geo';
+import { makePanelGeom, niceTicks, sectionKey } from './geo';
+import type { ImageRegistration } from '../shared/seismicImage';
 import type { SectionSel, SeismicAnnotation, SeismicPanelData } from './types';
 
-export const SLICE_EXPORT_VERSION = 1;
+/** v2：metadata 增加显式坐标尺度 scale（每像素/每道/每采样增量 + 双向仿射）、
+ *  任意测线的逐道 (Inline, Xline)、图片剖面的配准记录。v1 字段全部保留，旧文件仍可读。 */
+export const SLICE_EXPORT_VERSION = 2;
 
 export type ExportCoord = [number, number];
 
@@ -32,6 +35,55 @@ export interface SliceExportFeature {
   geometry: ExportGeometry;
 }
 
+/** 单轴线性尺度：连续像素坐标（像素中心在 i+0.5）与物理值之间的双向映射。 */
+export interface ExportAxisScale {
+  /** 轴名：Xline / Inline / 道序号 / TWT */
+  label: string;
+  /** 物理单位：线号 / 道 / ms */
+  unit: string;
+  /** 首/末像素中心的物理值（= metadata.traceAxis / yAxis） */
+  from: number;
+  to: number;
+  /** 该轴上的 PNG 像素数 */
+  pixels: number;
+  /** 该轴上的数据网格数（道数 / 采样数） */
+  dataSteps: number;
+  /** 每个 PNG 像素的物理增量（带符号：负 = 数值随像素递减，如反向截图的纵轴） */
+  perPixel: number;
+  /** 每个数据列/数据行的物理增量（SEG-Y 纵轴即采样间隔 dt） */
+  perDataStep: number;
+  /** 连续像素坐标 x → 物理值：value = a·x + b */
+  toValue: { a: number; b: number };
+  /** 物理值 → 连续像素坐标：x = a·value + b */
+  toPixel: { a: number; b: number };
+}
+
+/** 坐标尺度（v2 起）：不必再用端点差自行推导，直接给出每像素/每道/每采样的增量与双向仿射。 */
+export interface ExportScale {
+  x: ExportAxisScale;
+  y: ExportAxisScale;
+  /** 纵向采样间隔 ms = |y.perDataStep|；SEG-Y 即 dt */
+  sampleIntervalMs: number;
+  /** 1 道 / 1 数据行 在 PNG 上占的像素跨度（按显示比例重采样时 ≠ 1） */
+  pixelsPerCol: number;
+  pixelsPerRow: number;
+}
+
+/** 任意测线剖面：每一道的 (Inline, Xline)——道序号 → 实际线号的映射（地图坐标溯源）。 */
+export interface ExportPathColumns {
+  inline: number[];
+  xline: number[];
+}
+
+/** 图片剖面：配准记录 + 原图像素 → 线号/TWT 的仿射（裁切与缩放的完整溯源）。 */
+export interface ExportRegistration {
+  registration: ImageRegistration;
+  /** 原图像素 px → 横轴值：value = a·px + b */
+  imagePixelToTrace: { a: number; b: number };
+  /** 原图像素 py → 纵轴值：value = a·py + b */
+  imagePixelToTwt: { a: number; b: number };
+}
+
 export interface SliceExportMetadata {
   version: number;
   /** 源数据集文件名（地震数据分类下的 SEG-Y 或剖面图片） */
@@ -52,6 +104,12 @@ export interface SliceExportMetadata {
   yAxis: [number, number];
   traceAxisLabel: string;
   yAxisLabel: string;
+  /** 坐标尺度（v2+）：每像素/每道/每采样增量 + 像素↔物理值双向仿射；v1 文件无此字段 */
+  scale: ExportScale;
+  /** 任意测线剖面：逐道 (Inline, Xline)；il/xl 剖面由 traceAxis 直接给出线号 */
+  pathColumns?: ExportPathColumns;
+  /** 图片剖面：配准记录与原图像素映射（裁切范围、标定点、原图尺寸） */
+  registration?: ExportRegistration;
   pixelCoord: string;
   render: string;
   counts: { total: number; confirmed: number; draft: number; byKind: Record<string, number> };
@@ -66,11 +124,111 @@ export interface SliceExportJson {
 
 const PIXEL_COORD_NOTE =
   '像素坐标：左上角为原点，x 向右、y 向下，单位为 PNG 像素；像素 (i, j) 的中心在 (i+0.5, j+0.5)。' +
-  '换算（PNG 像素 → 物理值，两步）：dataCol = (x - 0.5) * (dataCols - 1) / (width - 1) + 0.5，' +
+  '坐标尺度见 metadata.scale：scale.x.toValue / scale.y.toValue 直接把连续像素坐标换成线号/TWT' +
+  '（value = a·x + b），scale.x.perPixel / scale.y.perPixel 是每像素增量（带符号，负 = 数值随像素递减），' +
+  'scale.x.perDataStep / scale.y.perDataStep 是每道/每采样增量，scale.sampleIntervalMs 是纵向采样间隔；' +
+  '反算（物理值 → 像素）用 scale.x.toPixel / scale.y.toPixel。' +
+  '等价的两步公式（PNG 像素 → 物理值）：dataCol = (x - 0.5) * (dataCols - 1) / (width - 1) + 0.5，' +
   'trace = traceAxis[0] + (dataCol - 0.5) * (traceAxis[1] - traceAxis[0]) / (dataCols - 1)；' +
   'y 同理：dataRow = (y - 0.5) * (dataRows - 1) / (height - 1) + 0.5，' +
   'twt = yAxis[0] + (dataRow - 0.5) * (yAxis[1] - yAxis[0]) / (dataRows - 1)' +
-  '（width==dataCols 时第一步为恒等，即 1 像素 = 1 道 × 1 采样）';
+  '（width==dataCols 时第一步为恒等，即 1 像素 = 1 道 × 1 采样）。' +
+  '任意测线剖面（section.kind=path）的横轴值即道序号，四舍五入后取 pathColumns.inline/xline 的' +
+  '下标即可还原该道的实际 (Inline, Xline)；图片剖面用 registration.imagePixelToTrace/Twt' +
+  '把原图像素换成线号/TWT。';
+
+/** 6 位小数取整：尺度参数可读又不丢精度。 */
+const r6 = (v: number): number => Math.round(v * 1e6) / 1e6;
+
+/**
+ * 单轴尺度：首/末像素中心值为 from/to，PNG 像素数 pixels，数据步数 dataSteps。
+ * 像素中心在 i+0.5 → value = a·x + b 且 a = (to-from)/(pixels-1)、b = from - a/2，
+ * 与 makePanelGeom 的 texel-center 契约、metadata.pixelCoord 里的公式完全等价，只是显式给出。
+ */
+export const axisScale = (
+  label: string,
+  unit: string,
+  from: number,
+  to: number,
+  pixels: number,
+  dataSteps: number,
+): ExportAxisScale => {
+  const n = Math.max(1, Math.round(pixels));
+  const span = to - from;
+  const a = n > 1 ? span / (n - 1) : 0;
+  const b = from - a * 0.5;
+  return {
+    label,
+    unit,
+    from: r6(from),
+    to: r6(to),
+    pixels: n,
+    dataSteps,
+    perPixel: r6(a),
+    perDataStep: dataSteps > 1 ? r6(span / (dataSteps - 1)) : 0,
+    toValue: { a: r6(a), b: r6(b) },
+    // value = a·x + b → x = (value - b)/a；退化轴（单像素）无法反算，给 0
+    toPixel: a === 0 ? { a: 0, b: 0 } : { a: r6(1 / a), b: r6(-b / a) },
+  };
+};
+
+/** 坐标尺度：横轴（Xline/Inline/道序号）+ 纵轴（TWT ms）+ 采样间隔 + 数据步的像素跨度。 */
+export const buildExportScale = (
+  sel: SectionSel,
+  panel: Pick<SeismicPanelData, 'rows' | 'cols' | 'traceAxis' | 'yAxis'>,
+  width: number,
+  height: number,
+): ExportScale => {
+  const x = axisScale(
+    traceAxisLabel(sel),
+    sel.kind === 'path' ? '道' : '线号',
+    panel.traceAxis[0],
+    panel.traceAxis[1],
+    width,
+    panel.cols,
+  );
+  const y = axisScale('TWT', 'ms', panel.yAxis[0], panel.yAxis[1], height, panel.rows);
+  const pxPerStep = (px: number, steps: number): number =>
+    px > 1 && steps > 1 ? r6((px - 1) / (steps - 1)) : 0;
+  return {
+    x,
+    y,
+    sampleIntervalMs: Math.abs(y.perDataStep),
+    pixelsPerCol: pxPerStep(width, panel.cols),
+    pixelsPerRow: pxPerStep(height, panel.rows),
+  };
+};
+
+/** 两个（像素, 值）点的仿射：value = a·pixel + b。像素相同则退化为常数。 */
+const affineOf = (p1: number, v1: number, p2: number, v2: number): { a: number; b: number } => {
+  const a = p2 === p1 ? 0 : (v2 - v1) / (p2 - p1);
+  return { a: r6(a), b: r6(v1 - a * p1) };
+};
+
+/** 图片剖面配准 → 导出用配准块：原图像素 → 线号/TWT 的仿射由两个标定点唯一确定。 */
+export const registrationToExport = (reg: ImageRegistration): ExportRegistration => {
+  const [c1, c2] = reg.calib;
+  return {
+    registration: reg,
+    imagePixelToTrace: affineOf(c1.px, c1.x, c2.px, c2.x),
+    imagePixelToTwt: affineOf(c1.py, c1.y, c2.py, c2.y),
+  };
+};
+
+/** 任意测线剖面：从 X-Cols-Il / X-Cols-Xl 头解析逐道 (Inline, Xline)；非 path 剖面无此头 → undefined。 */
+export const parsePathColumns = (
+  headers: { get(name: string): string | null },
+): ExportPathColumns | undefined => {
+  const rawIl = headers.get('X-Cols-Il');
+  const rawXl = headers.get('X-Cols-Xl');
+  if (!rawIl || !rawXl) return undefined;
+  const nums = (s: string): number[] => s.split(',').map(Number);
+  const inline = nums(rawIl);
+  const xline = nums(rawXl);
+  if (!inline.length || inline.length !== xline.length) return undefined;
+  if (![...inline, ...xline].every((v) => Number.isFinite(v))) return undefined;
+  return { inline, xline };
+};
 
 /** djb2 → 8 位十六进制：任意测线路径点的稳定短标识（文件名用）。 */
 export const hash8 = (s: string): string => {
@@ -207,6 +365,10 @@ export interface BuildSliceExportInput {
   imageName: string;
   /** 实际 PNG 尺寸；缺省 = 数据网格 cols×rows */
   imageSize?: ImageSize;
+  /** 任意测线剖面：逐道 (Inline, Xline)，来自 X-Cols-Il/X-Cols-Xl 头 */
+  pathColumns?: ExportPathColumns;
+  /** 图片剖面：配准记录（原图像素 → 线号/TWT 的溯源） */
+  registration?: ImageRegistration;
   render: string;
   now?: Date;
 }
@@ -246,6 +408,9 @@ export const buildSliceExportJson = (input: BuildSliceExportInput): SliceExportJ
       yAxis: [panel.yAxis[0], panel.yAxis[1]],
       traceAxisLabel: traceAxisLabel(sel),
       yAxisLabel: 'TWT (ms)',
+      scale: buildExportScale(sel, panel, width, height),
+      ...(input.pathColumns ? { pathColumns: input.pathColumns } : {}),
+      ...(input.registration ? { registration: registrationToExport(input.registration) } : {}),
       pixelCoord: PIXEL_COORD_NOTE,
       render,
       counts: { total: features.length, confirmed, draft: features.length - confirmed, byKind },
@@ -253,6 +418,87 @@ export const buildSliceExportJson = (input: BuildSliceExportInput): SliceExportJ
     },
     features,
   };
+};
+
+/** 一行尺度摘要（列表/预览共用）：`1 px = 1 Xline · 4 ms`；v1 文件无 scale 返回 null。 */
+export const sliceScaleText = (m: { scale?: ExportScale | null }): string | null => {
+  const s = m.scale;
+  if (!s) return null;
+  const fmt = (v: number): string => {
+    const a = Math.abs(v);
+    if (a === 0) return '0';
+    if (a < 0.001) return v.toExponential(1);
+    const digits = a < 1 ? 3 : a < 100 ? 2 : 1;
+    return String(Number(v.toFixed(digits)));
+  };
+  return `1 px = ${fmt(s.x.perPixel)} ${s.x.label} · ${fmt(s.y.perPixel)} ms`;
+};
+
+/**
+ * 取坐标尺度：v2 直接用 metadata.scale；v1 旧文件没有 scale，用端点值现算（同一公式），
+ * 让老导出的预览也能画出尺标。早期图片剖面导出没记 dataCols/dataRows，此时 PNG 即数据网格
+ * （其 pixelCoord 亦按 width-1 写明）。轴信息缺失/坏文件返回 null。
+ */
+export const resolveExportScale = (m: SliceExportMetadata): ExportScale | null => {
+  if (m.scale) return m.scale;
+  const finite = (...vs: unknown[]): boolean => vs.every((v) => Number.isFinite(Number(v)));
+  const [t0, t1] = m.traceAxis ?? [];
+  const [y0, y1] = m.yAxis ?? [];
+  if (!m.section || !finite(t0, t1, y0, y1, m.width, m.height)) return null;
+  if (Number(m.width) <= 0 || Number(m.height) <= 0) return null;
+  const cols = Number(m.dataCols);
+  const rows = Number(m.dataRows);
+  return buildExportScale(
+    m.section,
+    {
+      rows: Number.isFinite(rows) && rows > 0 ? rows : Number(m.height),
+      cols: Number.isFinite(cols) && cols > 0 ? cols : Number(m.width),
+      traceAxis: [Number(t0), Number(t1)],
+      yAxis: [Number(y0), Number(y1)],
+    },
+    Number(m.width),
+    Number(m.height),
+  );
+};
+
+/** 尺标刻度：物理值 + 绘图区屏幕坐标（pos 相对绘图区左/上边界，像素）。 */
+export interface RulerTick {
+  value: number;
+  pos: number;
+  label: string;
+}
+
+const tickLabel = (v: number): string => String(Number(v.toFixed(3)));
+
+/**
+ * 把某轴在当前视窗内的刻度换算成绘图区屏幕坐标（预览尺标用）。
+ * view = 当前 viewBox 的起点与跨度（用户坐标）；map = 用户坐标 → 屏幕（meet 适配后的缩放与留白）；
+ * count = 期望刻度数；screenSize = 该方向绘图区像素尺寸（用于裁掉画外刻度）。
+ */
+export const axisRulerTicks = (
+  axis: ExportAxisScale,
+  view: { from: number; span: number },
+  map: { scale: number; offset: number },
+  count: number,
+  screenSize: number,
+): RulerTick[] => {
+  if (!(map.scale > 0) || !(view.span > 0)) return [];
+  const v0 = axis.toValue.a * view.from + axis.toValue.b;
+  const v1 = axis.toValue.a * (view.from + view.span) + axis.toValue.b;
+  const lo = Math.min(axis.from, axis.to);
+  const hi = Math.max(axis.from, axis.to);
+  const values = niceTicks(
+    Math.min(v0, v1),
+    Math.max(v0, v1),
+    Math.max(2, Math.floor(count)),
+  ).filter((t) => t >= lo - 1e-9 && t <= hi + 1e-9);
+  const out: RulerTick[] = [];
+  for (const value of values) {
+    const pos = map.offset + (axis.toPixel.a * value + axis.toPixel.b - view.from) * map.scale;
+    if (!Number.isFinite(pos) || pos < -0.5 || pos > screenSize + 0.5) continue;
+    out.push({ value, pos, label: tickLabel(value) });
+  }
+  return out;
 };
 
 /** 预览端的宽松结构校验（服务端列表接口与浏览器预览共用）。 */

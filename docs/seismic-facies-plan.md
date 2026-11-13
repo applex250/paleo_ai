@@ -192,3 +192,34 @@ seismic/
 - 层位叠合与井轨迹：需先定义井位坐标/时深数据上传格式（可复用 file_dataset 加类别）。
 - 训练导出：按源 `training_export.py` 契约（完备区 → mask/npy + manifest，行列换算与本 §10 契约一致）。
 - 比例锁定、多剖面并排、导出图片等 UX 增强。
+
+## 16. 标注导出（切片数据）JSON 契约 v2：补坐标尺度
+
+工作台「导出标注数据」把当前剖面成对写入「切片数据」（`qiepian`）：
+`<源名>__<剖面片段>.png`（全幅剖面图）+ `.json`（FeatureCollection + metadata），
+同一剖面再次导出即覆盖。结构与纯函数实现见 `seismic/annoGeoJson.ts`
+（自测 `npm run test:seismic-export`）。
+
+**v1 的问题**：metadata 只有首末像素中心值（`traceAxis` / `yAxis`）加一段散文公式，
+每像素/每道增量、采样间隔、反向轴方向都得自己推，任意测线的道序号也无法还原成实际线号，
+图片剖面丢了配准。**v2 起显式给出坐标尺度**（v1 字段全部保留，旧文件仍可读）：
+
+| 字段 | 含义 |
+|---|---|
+| `scale.x` / `scale.y` | 单轴尺度：`from`/`to`（首末像素中心的线号/TWT）、`pixels`、`dataSteps`（道数/采样数）、`perPixel`（每像素增量，带符号，负 = 随像素递减）、`perDataStep`（每道/每采样增量）、`toValue{a,b}`（value = a·x + b）、`toPixel{a,b}`（反算） |
+| `scale.sampleIntervalMs` | 纵向采样间隔（SEG-Y 即 dt，= \\|`y.perDataStep`\\|） |
+| `scale.pixelsPerCol` / `scale.pixelsPerRow` | 1 道 / 1 采样在 PNG 上占的像素跨度（按显示比例重采样时 ≠ 1，取 patch 窗用） |
+| `pathColumns` | 任意测线剖面逐道 (Inline, Xline)，来自 `X-Cols-Il`/`X-Cols-Xl` 头；il/xl 剖面的线号由 `traceAxis` 直接给出 |
+| `registration` | 图片剖面：配准记录（原图尺寸、标定点、裁切框、边缘轴值）+ 原图像素 → 线号/TWT 的仿射 |
+
+坐标约定不变（GIS 栅格：左上原点，x 向右 y 向下，像素中心在 `i+0.5`）。`metadata.pixelCoord`
+里的两步公式与 `scale.*.toValue` 严格等价（自测逐点对拍）；用真实剖面（200P_seismic il 1380）
+重新导出，要素像素坐标与 v1 偏差 0.0000 px。前端列表/预览用 `sliceScaleText()` 显示
+`1 px = 0.319 Xline · 1.55 ms`；v1 旧文件没有 `scale`，列表与预览都按端点值现算同一尺度
+（`resolveExportScale`），因此老数据无需重导也能带尺标。
+
+预览（切片数据 →「预览」，`SliceExportViewer.tsx`）按同一份尺度画**坐标尺标**：左侧 TWT 轴占位
+56 px（与工作台剖面同款刻度/轴名），顶部横轴条（Xline/Inline/道序号，半透明白底）叠在图上；
+刻度由 `axisRulerTicks()` 按当前 viewBox 与绘图区尺寸实时换算，缩放/平移后自动重算，光标移动时
+左下角给出「线号 · TWT ms」读数（自测保证刻度位置 → 像素 → 物理值可复原）。v1 旧文件由
+`resolveExportScale()` 用端点值现算同一尺度，尺标照常显示（与 v2 刻度逐点重合）。

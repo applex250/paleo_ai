@@ -305,6 +305,8 @@ export default function ImageWorkbench({ filename, mode = 'edit', project, onReg
         panel,
         pngBlob: blob,
         annotations,
+        // 配准记录一并导出：原图像素 → 线号/TWT 的仿射，供裁切/缩放溯源
+        registration: reg ?? undefined,
         render: RENDER_NOTE_IMAGE,
       });
       flash(

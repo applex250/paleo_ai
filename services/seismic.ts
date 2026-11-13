@@ -267,6 +267,8 @@ export interface SliceExportPair {
   section?: SectionSel;
   width?: number;
   height?: number;
+  /** 坐标尺度摘要（v2+ 导出才有；v1 旧文件无 scale） */
+  scaleText?: string;
   counts?: { total: number; confirmed: number; draft: number; byKind: Record<string, number> };
   exportedAt?: string;
 }

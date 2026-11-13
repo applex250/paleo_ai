@@ -1,7 +1,7 @@
 // 切片数据配对（地震相标注导出）：qiepian 分类下 <基名>.png + <基名>.json 成对即一条导出记录。
 // 纯函数：文件行 + JSON 读取器注入，便于自测；路由层负责 scope 过滤与磁盘读取。
 import { formatBytes } from './util';
-import { isSliceExportJson } from '../seismic/annoGeoJson';
+import { isSliceExportJson, resolveExportScale, sliceScaleText } from '../seismic/annoGeoJson';
 import type { SectionSel } from '../seismic/types';
 
 export interface SliceFileRow {
@@ -25,6 +25,8 @@ export interface SlicePairOut {
   section?: SectionSel;
   width?: number;
   height?: number;
+  /** 坐标尺度摘要（v2+ 才有；v1 旧文件无 scale） */
+  scaleText?: string;
   counts?: { total: number; confirmed: number; draft: number; byKind: Record<string, number> };
   exportedAt?: string;
 }
@@ -67,6 +69,8 @@ export const pairSliceExports = (
         item.section = m.section;
         item.width = Number(m.width);
         item.height = Number(m.height);
+        // v2 直接读 metadata.scale；v1 旧文件按端点值现算同一尺度（与预览尺标一致）
+        item.scaleText = sliceScaleText({ scale: resolveExportScale(m) }) ?? undefined;
         item.counts = m.counts;
         item.exportedAt = m.exportedAt;
       }

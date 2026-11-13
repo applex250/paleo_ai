@@ -5,10 +5,24 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Download, Image as ImageIcon, Loader2 } from 'lucide-react';
 import { sfLabel } from '../../shared/seismicFacets';
 import { fetchSliceExportJson, sliceFileUrl, type SliceExportPair } from '../../services/seismic';
-import { sectionTitle, type SliceExportFeature, type SliceExportJson } from '../annoGeoJson';
+import {
+  axisRulerTicks,
+  resolveExportScale,
+  sectionTitle,
+  sliceScaleText,
+  type SliceExportFeature,
+  type SliceExportJson,
+} from '../annoGeoJson';
 import { shapeColor } from '../palette';
 
 const KIND_LABEL: Record<string, string> = { point: '点', line: '线', polygon: '面', roi: '完备区' };
+
+/** 尺标条尺寸（像素）：左轴与工作台剖面一致，顶部横轴条高度取 26。 */
+const AXIS_W = 56;
+const AXIS_TOP = 26;
+
+/** 坐标读数：整数就原样，小数保留 1 位。 */
+const fmtCoord = (v: number): string => String(Number(v.toFixed(1)));
 
 interface ViewBox {
   x: number;
@@ -41,6 +55,8 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
   const [vb, setVb] = useState<ViewBox | null>(null);
   const [hoverId, setHoverId] = useState<number | null>(null);
   const [svgSize, setSvgSize] = useState({ w: 800, h: 600 });
+  /** 光标在图片用户坐标（像素）上的位置：尺标读数用。 */
+  const [hoverPos, setHoverPos] = useState<{ x: number; y: number } | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const drag = useRef<{ x: number; y: number; vb: ViewBox } | null>(null);
 
@@ -121,6 +137,8 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
     drag.current = { x: e.clientX, y: e.clientY, vb };
   };
   const onMouseMove = (e: React.MouseEvent): void => {
+    const p = toUser(e.clientX, e.clientY);
+    if (p) setHoverPos({ x: p[0], y: p[1] });
     const d = drag.current;
     if (!d) return;
     // 屏幕位移 → viewBox 位移：按 meet 缩放比换算
@@ -129,6 +147,10 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
   };
   const endDrag = (): void => {
     drag.current = null;
+  };
+  const onMouseLeave = (): void => {
+    drag.current = null;
+    setHoverPos(null);
   };
 
   const fitAll = (): void => {
@@ -157,6 +179,53 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
   };
 
   const m = data?.metadata;
+  // 坐标尺度：v2 直接读 metadata.scale，v1 旧文件按端点值现算（同一公式），尺标照常显示
+  const sc = useMemo(() => (m ? resolveExportScale(m) : null), [m]);
+  const scaleText = sc ? sliceScaleText({ scale: sc }) : null;
+
+  // meet 适配：用户坐标（图内像素）→ 绘图区屏幕坐标的缩放与留白
+  const fit = useMemo(() => {
+    if (!vb || !svgSize.w || !svgSize.h) return null;
+    const s = Math.min(svgSize.w / vb.w, svgSize.h / vb.h);
+    return { s, offX: (svgSize.w - vb.w * s) / 2, offY: (svgSize.h - vb.h * s) / 2 };
+  }, [vb, svgSize]);
+
+  const xRuler = useMemo(
+    () =>
+      sc && vb && fit
+        ? axisRulerTicks(
+            sc.x,
+            { from: vb.x, span: vb.w },
+            { scale: fit.s, offset: fit.offX },
+            svgSize.w / 90,
+            svgSize.w,
+          )
+        : [],
+    [sc, vb, fit, svgSize.w],
+  );
+  const yRuler = useMemo(
+    () =>
+      sc && vb && fit
+        ? axisRulerTicks(
+            sc.y,
+            { from: vb.y, span: vb.h },
+            { scale: fit.s, offset: fit.offY },
+            svgSize.h / 70,
+            svgSize.h,
+          )
+        : [],
+    [sc, vb, fit, svgSize.h],
+  );
+
+  // 光标读数（线号 / TWT）：只在图片范围内给值，留白处不显示
+  const readout = useMemo(() => {
+    if (!hoverPos || !sc || !m) return null;
+    if (hoverPos.x < 0 || hoverPos.y < 0 || hoverPos.x > m.width || hoverPos.y > m.height) return null;
+    return {
+      x: sc.x.toValue.a * hoverPos.x + sc.x.toValue.b,
+      y: sc.y.toValue.a * hoverPos.y + sc.y.toValue.b,
+    };
+  }, [hoverPos, sc, m]);
 
   return (
     <div className="annotation-shell fixed inset-0 z-50 bg-slate-50 flex flex-col">
@@ -205,9 +274,17 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
               <>
                 <span>横轴 {m.traceAxisLabel} {m.traceAxis[0]} → {m.traceAxis[1]}</span>
                 <span>· 纵轴 {m.yAxisLabel} {m.yAxis[0]} → {m.yAxis[1]}</span>
+                {scaleText && (
+                  <span className="text-amber-700 bg-amber-50 border border-amber-100 rounded px-1.5 py-0.5" title="坐标尺度：每像素的线号/TWT 增量与采样间隔（v2 导出写入 metadata.scale；v1 旧文件按端点值现算）">
+                    尺度 {scaleText}
+                  </span>
+                )}
+                {sc?.sampleIntervalMs ? <span>· 采样间隔 {sc.sampleIntervalMs} ms</span> : null}
                 {m.dataCols && m.dataRows && (m.dataCols !== m.width || m.dataRows !== m.height) && (
                   <span>· 数据网格 {m.dataCols} 道 × {m.dataRows} 采样</span>
                 )}
+                {m.pathColumns && <span>· 逐道 Inline/Xline {m.pathColumns.inline.length} 道</span>}
+                {m.registration && <span>· 配准原图 {m.registration.registration.imgW}×{m.registration.registration.imgH} px</span>}
                 <span className="text-stone-400">· {m.render}</span>
               </>
             ) : (
@@ -226,69 +303,145 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
               </div>
             )}
             {data && vb && (
-              <svg
-                ref={svgRef}
-                className="block w-full h-full cursor-grab active:cursor-grabbing select-none"
-                viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
-                preserveAspectRatio="xMidYMid meet"
-                onMouseDown={onMouseDown}
-                onMouseMove={onMouseMove}
-                onMouseUp={endDrag}
-                onMouseLeave={endDrag}
-              >
-                <image
-                  href={sliceFileUrl(pair.png)}
-                  x={0} y={0}
-                  width={data.metadata.width} height={data.metadata.height}
-                  preserveAspectRatio="none"
-                  style={{ imageRendering: unit < 0.5 ? 'pixelated' : 'auto' }}
-                />
-                {data.features.map((f) => {
-                  const color = shapeColor(f.id);
-                  const hot = hoverId === f.id;
-                  const g = f.geometry;
-                  const label = f.properties.kind === 'roi' ? `完备区#${f.id}` : sfLabel(f.properties.facets ?? undefined);
-                  if (g.type === 'Point') {
-                    const [x, y] = g.coordinates;
-                    return (
-                      <g key={f.id}>
-                        <circle cx={x} cy={y} r={(hot ? 7 : 5) * unit} fill={color} stroke="#fff" strokeWidth={1.5 * unit} />
-                        {label && (
-                          <text x={x + 7 * unit} y={y + 4 * unit} fontSize={11 * unit} fill={color}
-                            stroke="#fff" strokeWidth={3 * unit} paintOrder="stroke">{label}</text>
+              <div className="absolute inset-0 flex">
+                {/* 左轴：TWT 尺标（占位，与工作台剖面同一风格） */}
+                {sc && (
+                  <svg
+                    className="block shrink-0 bg-white border-r border-stone-300"
+                    width={AXIS_W}
+                    height={svgSize.h}
+                    aria-hidden
+                  >
+                    {yRuler.map((t) => (
+                      <g key={`y${t.value}`}>
+                        <line x1={AXIS_W - 8} y1={t.pos} x2={AXIS_W} y2={t.pos} stroke="#9a9a9a" />
+                        {t.pos >= 9 && t.pos <= svgSize.h - 9 && (
+                          <text
+                            x={AXIS_W - 10}
+                            y={t.pos}
+                            dy="0.32em"
+                            textAnchor="end"
+                            className="fill-stone-500"
+                            fontSize={10}
+                          >
+                            {t.label}
+                          </text>
                         )}
                       </g>
-                    );
-                  }
-                  const closed = g.type === 'Polygon';
-                  const pts = closed ? g.coordinates[0] ?? [] : g.coordinates;
-                  if (!pts.length) return null;
-                  const d = pathOf(pts, closed);
-                  const isRoi = f.properties.kind === 'roi';
-                  return (
-                    <g key={f.id}>
-                      {closed && !isRoi && (
-                        <path d={d} fill={color} fillOpacity={hot ? 0.35 : 0.22} stroke="none" />
-                      )}
-                      <path d={d} fill="none" stroke="rgba(255,255,255,0.85)" strokeWidth={hot ? 6 : 5}
-                        vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
-                      <path d={d} fill="none" stroke={isRoi ? '#b8541a' : color} strokeWidth={hot ? 3.4 : 2.2}
-                        strokeDasharray={isRoi ? '8 4' : undefined}
-                        vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
-                      {label && (
-                        <text x={pts[0][0] + 4 * unit} y={pts[0][1] - 4 * unit} fontSize={11 * unit}
-                          fill={isRoi ? '#b8541a' : color} stroke="#fff" strokeWidth={3 * unit} paintOrder="stroke">
-                          {label}
-                        </text>
-                      )}
-                    </g>
-                  );
-                })}
-              </svg>
+                    ))}
+                    <text
+                      transform={`translate(12,${svgSize.h / 2}) rotate(-90)`}
+                      textAnchor="middle"
+                      className="fill-stone-500"
+                      fontSize={11}
+                    >
+                      {sc.y.label} (ms)
+                    </text>
+                  </svg>
+                )}
+                <div className="relative flex-1 min-h-0">
+                  <svg
+                    ref={svgRef}
+                    className="block w-full h-full cursor-grab active:cursor-grabbing select-none"
+                    viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
+                    preserveAspectRatio="xMidYMid meet"
+                    onMouseDown={onMouseDown}
+                    onMouseMove={onMouseMove}
+                    onMouseUp={endDrag}
+                    onMouseLeave={onMouseLeave}
+                  >
+                    <image
+                      href={sliceFileUrl(pair.png)}
+                      x={0} y={0}
+                      width={data.metadata.width} height={data.metadata.height}
+                      preserveAspectRatio="none"
+                      style={{ imageRendering: unit < 0.5 ? 'pixelated' : 'auto' }}
+                    />
+                    {data.features.map((f) => {
+                      const color = shapeColor(f.id);
+                      const hot = hoverId === f.id;
+                      const g = f.geometry;
+                      const label = f.properties.kind === 'roi' ? `完备区#${f.id}` : sfLabel(f.properties.facets ?? undefined);
+                      if (g.type === 'Point') {
+                        const [x, y] = g.coordinates;
+                        return (
+                          <g key={f.id}>
+                            <circle cx={x} cy={y} r={(hot ? 7 : 5) * unit} fill={color} stroke="#fff" strokeWidth={1.5 * unit} />
+                            {label && (
+                              <text x={x + 7 * unit} y={y + 4 * unit} fontSize={11 * unit} fill={color}
+                                stroke="#fff" strokeWidth={3 * unit} paintOrder="stroke">{label}</text>
+                            )}
+                          </g>
+                        );
+                      }
+                      const closed = g.type === 'Polygon';
+                      const pts = closed ? g.coordinates[0] ?? [] : g.coordinates;
+                      if (!pts.length) return null;
+                      const d = pathOf(pts, closed);
+                      const isRoi = f.properties.kind === 'roi';
+                      return (
+                        <g key={f.id}>
+                          {closed && !isRoi && (
+                            <path d={d} fill={color} fillOpacity={hot ? 0.35 : 0.22} stroke="none" />
+                          )}
+                          <path d={d} fill="none" stroke="rgba(255,255,255,0.85)" strokeWidth={hot ? 6 : 5}
+                            vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
+                          <path d={d} fill="none" stroke={isRoi ? '#b8541a' : color} strokeWidth={hot ? 3.4 : 2.2}
+                            strokeDasharray={isRoi ? '8 4' : undefined}
+                            vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
+                          {label && (
+                            <text x={pts[0][0] + 4 * unit} y={pts[0][1] - 4 * unit} fontSize={11 * unit}
+                              fill={isRoi ? '#b8541a' : color} stroke="#fff" strokeWidth={3 * unit} paintOrder="stroke">
+                              {label}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                  {/* 顶部横轴：半透明白底条叠在图上（与工作台「顶轴」同款），刻度随缩放/平移重算 */}
+                  {sc && (
+                    <svg
+                      className="absolute top-0 left-0 pointer-events-none"
+                      width={svgSize.w}
+                      height={AXIS_TOP}
+                      aria-hidden
+                    >
+                      <rect x={0} y={0} width={svgSize.w} height={AXIS_TOP} fill="rgba(255,255,255,0.88)" />
+                      <text x={6} y={AXIS_TOP - 8} className="fill-stone-500" fontSize={11}>
+                        {sc.x.label} →
+                      </text>
+                      {xRuler.map((t) => (
+                        <line key={`xt${t.value}`} x1={t.pos} y1={AXIS_TOP - 10} x2={t.pos} y2={AXIS_TOP} stroke="#9a9a9a" />
+                      ))}
+                      {xRuler
+                        .filter((t) => t.pos > 104)
+                        .map((t) => {
+                          // 贴右边缘的刻度标签改为右对齐，避免文字被绘图区裁掉
+                          const atEnd = t.pos > svgSize.w - 20;
+                          return (
+                            <text
+                              key={`xl${t.value}`}
+                              x={atEnd ? Math.min(t.pos, svgSize.w - 2) : t.pos}
+                              y={AXIS_TOP - 13}
+                              textAnchor={atEnd ? 'end' : 'middle'}
+                              className="fill-stone-500"
+                              fontSize={10}
+                            >
+                              {t.label}
+                            </text>
+                          );
+                        })}
+                    </svg>
+                  )}
+                  <div className="absolute bottom-2 left-2 rounded bg-stone-100/90 text-stone-600 text-[11px] px-2 py-1 pointer-events-none tabular-nums">
+                    {readout && sc
+                      ? `${sc.x.label} ${fmtCoord(readout.x)} · TWT ${fmtCoord(readout.y)} ms`
+                      : '滚轮缩放 · 拖动平移 · 右侧列表点击定位'}
+                  </div>
+                </div>
+              </div>
             )}
-            <div className="absolute bottom-2 left-2 rounded bg-stone-100/90 text-stone-600 text-[11px] px-2 py-1 pointer-events-none">
-              滚轮缩放 · 拖动平移 · 右侧列表点击定位
-            </div>
           </div>
         </div>
 
