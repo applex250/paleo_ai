@@ -84,6 +84,7 @@
 | `GET /section.bin?name=&il=\|xl=&attr=&fixed=1` | 剖面 int16（§7 线协议） |
 | `GET /timeslice.bin?name=&tMs=` | 时间切片 [nIl, nXl] |
 | `GET /path_section.bin?name=&points=il,xl;…&attr=` | 任意测线（双线性 + X-Cols-Il/X-Cols-Xl） |
+| `GET /section.sgy?name=&il=\|xl=` / `GET /path_section.sgy?name=&points=` | 当前 2D 剖面的 SEG-Y（原始振幅、SEG-Y rev1 IBM 浮点，供标注导出伴生 .sgy） |
 | `GET /kmeans.bin?name=&il=\|xl=\|points=&k=&seed=` | uint8 标签 + X-Meta 统计（\u 转义中文） |
 | `GET/POST /annotations`、`PATCH/DELETE /annotations/:id` | 标注 CRUD（§6.1） |
 
@@ -193,10 +194,11 @@ seismic/
 - 训练导出：按源 `training_export.py` 契约（完备区 → mask/npy + manifest，行列换算与本 §10 契约一致）。
 - 比例锁定、多剖面并排、导出图片等 UX 增强。
 
-## 16. 标注导出（切片数据）JSON 契约 v2：补坐标尺度
+## 16. 标注导出（地震数据标注结果）JSON 契约 v4：坐标尺度 + 2D 剖面 SEG-Y 对齐
 
-工作台「导出标注数据」把当前剖面成对写入「切片数据」（`qiepian`）：
+工作台「导出标注数据」把当前剖面成组写入「地震数据标注结果」（`qiepian`）：
 `<源名>__<剖面片段>.png`（全幅剖面图）+ `.json`（FeatureCollection + metadata），
+SEG-Y 来源剖面另带 `<源名>__<剖面片段>.sgy`（2D 剖面 SEG-Y，图片剖面不生成），
 同一剖面再次导出即覆盖。结构与纯函数实现见 `seismic/annoGeoJson.ts`
 （自测 `npm run test:seismic-export`）。
 
@@ -211,6 +213,7 @@ seismic/
 | `scale.pixelsPerCol` / `scale.pixelsPerRow` | 1 道 / 1 采样在 PNG 上占的像素跨度（按显示比例重采样时 ≠ 1，取 patch 窗用） |
 | `pathColumns` | 任意测线剖面逐道 (Inline, Xline)，来自 `X-Cols-Il`/`X-Cols-Xl` 头；il/xl 剖面的线号由 `traceAxis` 直接给出 |
 | `registration` | 图片剖面：配准记录（原图尺寸、标定点、裁切框、边缘轴值）+ 原图像素 → 线号/TWT 的仿射 |
+| `sgy` / `sgyInfo` | 配对 2D 剖面 SEG-Y 文件名；`sgyInfo` 给出格式（rev1、大端、IBM float32 码 1）、道头字节位、`traces`/`samplesPerTrace`/`sampleIntervalUs`/`t0Ms`、逐道 `traceColumns`（Inline/Xline）与道序号/采样序号换算公式（均 0-based） |
 
 坐标约定不变（GIS 栅格：左上原点，x 向右 y 向下，像素中心在 `i+0.5`）。`metadata.pixelCoord`
 里的两步公式与 `scale.*.toValue` 严格等价（自测逐点对拍）；用真实剖面（200P_seismic il 1380）
@@ -218,8 +221,34 @@ seismic/
 `1 px = 0.319 Xline · 1.55 ms`；v1 旧文件没有 `scale`，列表与预览都按端点值现算同一尺度
 （`resolveExportScale`），因此老数据无需重导也能带尺标。
 
-预览（切片数据 →「预览」，`SliceExportViewer.tsx`）按同一份尺度画**坐标尺标**：左侧 TWT 轴占位
+预览（地震数据标注结果 →「预览」，`SliceExportViewer.tsx`）按同一份尺度画**坐标尺标**：左侧 TWT 轴占位
 56 px（与工作台剖面同款刻度/轴名），顶部横轴条（Xline/Inline/道序号，半透明白底）叠在图上；
 刻度由 `axisRulerTicks()` 按当前 viewBox 与绘图区尺寸实时换算，缩放/平移后自动重算，光标移动时
 左下角给出「线号 · TWT ms」读数（自测保证刻度位置 → 像素 → 物理值可复原）。v1 旧文件由
 `resolveExportScale()` 用端点值现算同一尺度，尺标照常显示（与 v2 刻度逐点重合）。
+
+**v3（2D 剖面 SEG-Y）**：导出当前标注数据时，工作台额外调用服务端
+`GET /api/seismic/section.sgy?name=&il=|xl=`（任意测线为 `GET /api/seismic/path_section.sgy?name=&points=`）。
+服务端从 `CubeReader` 取该剖面的原始振幅（不是浏览器展示用的 int16 量化/99% 裁剪数据），写成单卷
+SEG-Y rev1（大端、4 字节 IBM 浮点）：3600 B 卷头 + 每道 240 B 道头 + 每样值 4 B；文本卷头写明来源、
+剖面名、道数、采样数、采样间隔与起始时间；道头标准字节位写入 Inline（189–192）/ Crossline
+（193–196）、采样数（115–116）、采样间隔（117–118，μs）、延迟（109–110，ms）。任意折线的线号按四舍五入
+写入 int32 道头（原始分数值仍见 JSON 的 `pathColumns`/`sgyInfo.traceColumns`）。metadata 增加 `sgy`
+字段记录伴生文件名；v4 起另有 `sgyInfo` 把 JSON 与 SEG-Y 严格对齐：
+
+- `sgyInfo.traces = metadata.dataCols` ⇔ SEG-Y 道数；`sgyInfo.samplesPerTrace = metadata.dataRows` ⇔ 每道采样数；
+- `sgyInfo.sampleIntervalUs = round(metadata.scale.sampleIntervalMs × 1000)` ⇔ 卷头/道头采样间隔；
+  `sgyInfo.t0Ms = round(metadata.yAxis[0])` ⇔ 道头延迟记录时间；
+- `sgyInfo.traceColumns.inline/xline[c]` 是 SEG-Y 第 c 道（0-based）的精确 Inline/Xline（il/xl 整数相当于
+  `traceAxis` 线性插值；path 为分数线号，道头取整方式见 `traceHeaderRounding`）；
+- `sectionCoords=[traceX,twt]` → 道序号/采样序号：il/xl 用
+  `(traceX - traceAxis[0]) / scale.x.perDataStep`，path 的 `traceX` 即道序号；
+  `twt` 用 `(twt - yAxis[0]) / scale.sampleIntervalMs`，再按需四舍五入到最近样点。
+
+自测用同一份数据/参数写出 SEG-Y 后按上述公式定位道/采样并核对道头与样值；真实四个 `il` 切面的
+`sgyInfo` 与 `openSegyHeader` 读出的头、全部 641 道 Inline/Xline 和所有标注顶点的样值已逐项对拍通过。
+
+结果列表与预览页提供 PNG / JSON / SEG-Y 分别下载；删除时同组文件一并删除（图片剖面无原始地震道，
+界面显示 SEG-Y 不可用，旧版导出重新导出后补齐）。已标注的 SEG-Y 切面 il 1380 / 1400 / 1442 / 1520
+已批量补齐 PNG + JSON(v4) + SEG-Y（各 641 道 × 901 采样，2 ms，2,467,604 B）；自测
+`npm run test:segy-write`（写出器/IBM 浮点/道头）与 `npm run test:seismic-export`（元数据与配对）覆盖。

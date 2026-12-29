@@ -1,4 +1,5 @@
-// 切片数据配对（地震相标注导出）：qiepian 分类下 <基名>.png + <基名>.json 成对即一条导出记录。
+// 地震数据标注结果配对：qiepian 分类下 <基名>.png + <基名>.json 成对即一条导出记录，
+// SEG-Y 来源剖面另可带 <基名>.sgy（2D 剖面 SEG-Y）；图片剖面没有 .sgy。
 // 纯函数：文件行 + JSON 读取器注入，便于自测；路由层负责 scope 过滤与磁盘读取。
 import { formatBytes } from './util';
 import { isSliceExportJson, resolveExportScale, sliceScaleText } from '../seismic/annoGeoJson';
@@ -15,6 +16,8 @@ export interface SlicePairOut {
   name: string;
   png: string;
   json: string;
+  /** 配对的 2D 剖面 SEG-Y 文件名（旧导出/图片剖面可能没有） */
+  sgy?: string;
   project?: string;
   date: string;
   sizeText: string;
@@ -37,14 +40,15 @@ export const pairSliceExports = (
   rows: SliceFileRow[],
   readJson: (filename: string) => unknown,
 ): SlicePairOut[] => {
-  const groups = new Map<string, { png?: SliceFileRow; json?: SliceFileRow }>();
+  const groups = new Map<string, { png?: SliceFileRow; json?: SliceFileRow; sgy?: SliceFileRow }>();
   for (const r of rows) {
     const ext = extOf(r.filename);
-    if (ext !== 'png' && ext !== 'json') continue;
+    if (ext !== 'png' && ext !== 'json' && ext !== 'sgy') continue;
     const base = r.filename.slice(0, -(ext.length + 1));
     const g = groups.get(base) ?? {};
     if (ext === 'png') g.png = r;
-    else g.json = r;
+    else if (ext === 'json') g.json = r;
+    else g.sgy = r;
     groups.set(base, g);
   }
   const out: SlicePairOut[] = [];
@@ -54,9 +58,10 @@ export const pairSliceExports = (
       name,
       png: g.png.filename,
       json: g.json.filename,
+      sgy: g.sgy?.filename,
       project: g.png.project ?? g.json.project,
-      date: g.png.date > g.json.date ? g.png.date : g.json.date,
-      sizeText: formatBytes((g.png.sizeBytes || 0) + (g.json.sizeBytes || 0)),
+      date: [g.png.date, g.json.date, g.sgy?.date ?? ''].sort().reverse()[0],
+      sizeText: formatBytes((g.png.sizeBytes || 0) + (g.json.sizeBytes || 0) + (g.sgy?.sizeBytes || 0)),
       ok: false,
     };
     try {

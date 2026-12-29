@@ -46,7 +46,8 @@
     "test:seismic-attr": "tsx server/seismicAttr.selftest.ts",
     "test:seismic-anno": "tsx server/seismicAnno.selftest.ts",
     "test:seismic-image": "tsx server/seismicImage.selftest.ts",
-    "test:seismic-export": "tsx server/seismicExport.selftest.ts"
+    "test:seismic-export": "tsx server/seismicExport.selftest.ts",
+    "test:segy-write": "tsx server/segyWrite.selftest.ts"
   },
   "dependencies": {
     "@types/three": "^0.185.4",

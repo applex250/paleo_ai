@@ -1,5 +1,5 @@
-// 地震相标注数据导出（切片数据）：浏览器端渲染当前剖面 PNG + 组装 GeoJSON mask，
-// 成对上传到「切片数据」（qiepian）分类，复用现有通用上传路由（需项目可编辑权限）。
+// 地震相标注数据导出（地震数据标注结果）：浏览器端渲染当前剖面 PNG + 组装 GeoJSON mask，
+// SEG-Y 来源剖面另附 2D 剖面 SEG-Y（原始振幅，服务端生成），一起上传到 qiepian 分类。
 // PNG 在浏览器端生成：SEG-Y 用现成的 renderToCanvas 烘焙（原始振幅 + 灰阶，全幅 1px/采样，
 // 与当前显示配色/属性无关，导出确定性）；图片剖面直接用配准裁切 canvas（原图像素）。
 import { renderToCanvas } from './colormaps';
@@ -51,6 +51,27 @@ export const renderSegySectionPng = async (
   return { blob, panel, imageSize };
 };
 
+/** 请求当前剖面的 2D SEG-Y（原始振幅、大端 IBM 浮点，仅 SEG-Y 来源剖面）。 */
+export const fetchSegySectionBlob = async (filename: string, sel: SectionSel): Promise<Blob> => {
+  const q = `name=${encodeURIComponent(filename)}`;
+  const url =
+    sel.kind === 'path'
+      ? `/api/seismic/path_section.sgy?${q}&points=${sel.points.map((p) => p.join(',')).join(';')}`
+      : `/api/seismic/section.sgy?${q}&${sel.kind}=${sel.pos}`;
+  const res = await apiFetch(url);
+  if (!res.ok) {
+    let reason = `HTTP ${res.status}`;
+    try {
+      const d = (await res.json()) as { error?: string };
+      if (d?.error) reason = String(d.error);
+    } catch {
+      /* 非 JSON 响应保留状态码 */
+    }
+    throw new Error(reason);
+  }
+  return res.blob();
+};
+
 interface UploadResult {
   ok: boolean;
   error?: string;
@@ -96,18 +117,27 @@ export interface ExportSliceResult {
   error?: string;
   baseName?: string;
   count?: number;
+  /** 已上传的 2D 剖面 SEG-Y 文件名（图片剖面无原始地震道，不生成） */
+  sgy?: string;
 }
 
+const deleteQiepian = async (name: string): Promise<void> => {
+  await apiFetch(`/api/datasets/qiepian?name=${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(
+    () => undefined,
+  );
+};
+
 /**
- * 成对上传（先 PNG 后 JSON）；JSON 失败则回删 PNG，保证切片数据里不出现孤儿文件。
+ * 上传 PNG + JSON（SEG-Y 来源剖面另附 .sgy）；任一步失败回删已上传文件，不留下孤儿文件。
  * 同一剖面再次导出 = 覆盖（服务端 file_dataset INSERT OR REPLACE + 覆盖写盘）。
  */
 export const exportSlicePair = async (input: ExportSliceInput): Promise<ExportSliceResult> => {
   const project = input.project.trim();
-  if (!project) return { ok: false, error: '该数据集没有项目归属，无法导出到切片数据' };
+  if (!project) return { ok: false, error: '该数据集没有项目归属，无法导出到地震数据标注结果' };
   const baseName = exportBaseName(input.source, input.sel);
   const pngName = `${baseName}.png`;
   const jsonName = `${baseName}.json`;
+  const sgyName = input.sourceFormat === 'segy' ? `${baseName}.sgy` : undefined;
   const json = buildSliceExportJson({
     source: input.source,
     sourceFormat: input.sourceFormat,
@@ -118,19 +148,40 @@ export const exportSlicePair = async (input: ExportSliceInput): Promise<ExportSl
     imageSize: input.imageSize,
     pathColumns: input.pathColumns,
     registration: input.registration,
+    sgy: sgyName,
     render: input.render,
   });
   if (json.features.length === 0) return { ok: false, error: '当前剖面没有可导出的标注' };
+  let sgyBlob: Blob | null = null;
+  if (sgyName) {
+    try {
+      sgyBlob = await fetchSegySectionBlob(input.source, input.sel);
+    } catch (e) {
+      return { ok: false, error: `SEG-Y 生成失败：${e instanceof Error ? e.message : String(e)}` };
+    }
+  }
 
+  const uploaded: string[] = [];
+  const rollback = async (): Promise<void> => {
+    for (const name of uploaded.reverse()) await deleteQiepian(name);
+  };
   const up1 = await uploadQiepian(pngName, project, input.pngBlob);
   if (!up1.ok) return { ok: false, error: `PNG 上传失败：${up1.error}` };
+  uploaded.push(pngName);
   const jsonBlob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/octet-stream' });
   const up2 = await uploadQiepian(jsonName, project, jsonBlob);
   if (!up2.ok) {
-    await apiFetch(`/api/datasets/qiepian?name=${encodeURIComponent(pngName)}`, { method: 'DELETE' }).catch(
-      () => undefined,
-    );
+    await rollback();
     return { ok: false, error: `JSON 上传失败：${up2.error}` };
   }
-  return { ok: true, baseName, count: json.features.length };
+  uploaded.push(jsonName);
+  if (sgyName && sgyBlob) {
+    const up3 = await uploadQiepian(sgyName, project, sgyBlob);
+    if (!up3.ok) {
+      await rollback();
+      return { ok: false, error: `SEG-Y 上传失败：${up3.error}` };
+    }
+    uploaded.push(sgyName);
+  }
+  return { ok: true, baseName, count: json.features.length, sgy: sgyName };
 };

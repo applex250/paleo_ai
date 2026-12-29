@@ -156,7 +156,7 @@ SEG-Y（地震）走**独立流式上传**：体数据可达数 GB，不用内�
 |---|---|---|---|---|
 | 单井数据 | `danjing` | `danjing_dataset` 表 | `data01/danjing/<id>.xlsx` | `.xls`→`.xlsx`（worker） |
 | 地震数据 | `dizhen` | `file_dataset` 表 | `data01/dizhen/` 原格式（.sgy/.segy） | 不转 |
-| 切片数据 | `qiepian` | `file_dataset` 表 | `data01/qiepian/` 原格式 | 不转 |
+| 地震数据标注结果 | `qiepian` | `file_dataset` 表 | `data01/qiepian/` 原格式 | 不转 |
 
 > 早期版本地震/切片靠"扫文件夹"，现已统一登记到 `file_dataset` 表并纳入 RBAC。
 

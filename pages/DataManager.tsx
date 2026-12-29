@@ -10,22 +10,22 @@ import { PageHeader, PrimaryButton, SecondaryButton } from '../components/ui/Oil
 import { useProjects } from '../components/ProjectContext';
 
 // 三类数据（互斥）→ 后端文件夹 key
-const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '切片数据'];
+const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '地震数据标注结果'];
 const TYPE_KEY: Record<DataType, string> = {
   '单井数据': 'danjing',
   '地震数据': 'dizhen',
-  '切片数据': 'qiepian',
+  '地震数据标注结果': 'qiepian',
 };
 const TYPE_ICON: Record<DataType, React.FC<any>> = {
   '单井数据': Activity,
   '地震数据': Waves,
-  '切片数据': LayoutGrid,
+  '地震数据标注结果': LayoutGrid,
 };
 // 单井数据：仅 XLS/XLSX 导入，后端统一存为 .xlsx
 const TO_XLSX: Record<DataType, boolean> = {
   '单井数据': true,
   '地震数据': false,
-  '切片数据': false,
+  '地震数据标注结果': false,
 };
 
 interface Msg {

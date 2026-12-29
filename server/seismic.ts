@@ -29,6 +29,7 @@ import {
 import { CubeReader, SegyError, cubeMetaReady } from './segyCore';
 import { computeAttr, isAttrName } from './seismicAttr';
 import { runKmeans, runParse, type KmeansSpec } from './seismicCube';
+import { buildSectionSegy } from './segyWrite';
 import { pairSliceExports } from './sliceExports';
 import { checkSeismicFacets } from '../shared/seismicFacets';
 import { isImageExt, validateImageRegistration, type ImageRegistration } from '../shared/seismicImage';
@@ -648,6 +649,65 @@ export const seismicRouter = (): express.Router => {
       if (e instanceof SegyError) return sectionError(res, e);
       throw e;
     }
+  });
+
+  // ---- 2D 剖面 SEG-Y 导出（原始振幅 raw；单卷 2D 剖面，不是整个数据体）----
+  // 供工作台「导出标注数据」随 PNG/JSON 一起写入 qiepian（.sgy 伴生文件）。
+  type SegySelection =
+    | { kind: 'il' | 'xl'; pos: number }
+    | { kind: 'path'; points: Array<[number, number]> };
+  const serveSectionSegy = (
+    req: express.Request,
+    res: express.Response,
+    sel: SegySelection,
+  ): void => {
+    const name = String(req.query.name ?? '');
+    const file = scopedDizhenFile(name, req.user!.id);
+    if (!file) {
+      res.status(404).json({ error: '文件不存在' });
+      return;
+    }
+    const row = getSeismicCube(file.fileName);
+    if (!row || row.status !== 'ready') {
+      res.status(409).json({ error: '尚未解析完成' });
+      return;
+    }
+    try {
+      const reader = getReader(row.sha1);
+      const buf = buildSectionSegy(reader, sel, file.fileName);
+      res.set({
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(buf.length),
+        'X-Segy-Format': 'rev1-ibm-float',
+      });
+      res.status(200).send(buf);
+    } catch (e) {
+      if (e instanceof SegyError) {
+        sectionError(res, e);
+        return;
+      }
+      throw e;
+    }
+  };
+
+  // GET /section.sgy?name=&il=|xl= —— 原始 inline / crossline 剖面 SEG-Y
+  router.get('/section.sgy', (req, res) => {
+    const sel = parseIlXl(req);
+    if ('error' in sel) {
+      res.status(400).json({ error: sel.error });
+      return;
+    }
+    serveSectionSegy(req, res, sel);
+  });
+
+  // GET /path_section.sgy?name=&points=il,xl;… —— 任意测线剖面 SEG-Y
+  router.get('/path_section.sgy', (req, res) => {
+    const pts = parsePoints(req.query.points);
+    if ('error' in pts) {
+      res.status(400).json({ error: pts.error });
+      return;
+    }
+    serveSectionSegy(req, res, { kind: 'path', points: pts });
   });
 
   // GET /kmeans.bin?name=&il=|&xl=|&points=&k=&seed= —— uint8 标签 + X-Meta 统计/建议词

@@ -1,5 +1,6 @@
 // 地震相标注数据导出（切片数据）：GeoJSON 风格的矢量 mask 构建 —— 纯函数、无 DOM 依赖
-//（服务端自测可直接 import）。一对导出 = 剖面 PNG（全幅 cols×rows，1px/采样）+ 本 JSON。
+//（服务端自测可直接 import）。一组导出 = 剖面 PNG（全幅 cols×rows，1px/采样）+ 本 JSON；
+// SEG-Y 来源剖面另带同基名 2D 剖面 .sgy（metadata.sgy 记录文件名）。
 // 像素坐标采用 GIS 栅格约定：左上角为原点、x 向右 y 向下，像素 (i, j) 的中心在 (i+0.5, j+0.5)；
 // 与 SectionCanvas 的 texel-center 契约同源（makePanelGeom.traceToCol / msToRow 在全幅视窗下
 // 直接给出该约定的连续像素坐标），故 JSON 里的多边形与 PNG 严格对齐。
@@ -7,9 +8,9 @@ import { makePanelGeom, niceTicks, sectionKey } from './geo';
 import type { ImageRegistration } from '../shared/seismicImage';
 import type { SectionSel, SeismicAnnotation, SeismicPanelData } from './types';
 
-/** v2：metadata 增加显式坐标尺度 scale（每像素/每道/每采样增量 + 双向仿射）、
- *  任意测线的逐道 (Inline, Xline)、图片剖面的配准记录。v1 字段全部保留，旧文件仍可读。 */
-export const SLICE_EXPORT_VERSION = 2;
+/** v4：在 v3（配对 2D 剖面 SEG-Y）基础上补 metadata.sgyInfo（SEG-Y 头格式/道采样索引对齐/各道线号）；
+ *  图片剖面无原始地震道，不生成 .sgy。v1/v2/v3 字段全部保留，旧文件仍可读。 */
+export const SLICE_EXPORT_VERSION = 4;
 
 export type ExportCoord = [number, number];
 
@@ -75,6 +76,49 @@ export interface ExportPathColumns {
   xline: number[];
 }
 
+/** 配对 2D 剖面 SEG-Y 的格式与索引对齐信息（写入 metadata.sgyInfo）。 */
+export interface SliceExportSegyInfo {
+  /** SEG-Y 修订、字节序、样值格式（与 .sgy 文件实际写出完全一致） */
+  revision: 1;
+  byteOrder: 'big-endian';
+  formatCode: 1;
+  sampleFormat: '4-byte IBM float';
+  /** 道数 = metadata.dataCols = SEG-Y trace 数 */
+  traces: number;
+  /** 每道采样数 = metadata.dataRows = SEG-Y samples/trace */
+  samplesPerTrace: number;
+  /** 二进制头/道头采样间隔（μs） = round(scale.sampleIntervalMs × 1000) */
+  sampleIntervalUs: number;
+  /** 延迟记录时间（ms，道头 109–110） = round(yAxis[0]) */
+  t0Ms: number;
+  /** SEG-Y rev1 道头字节位（从 1 起）：与写出器一致 */
+  headerBytes: {
+    inline: [189, 192];
+    crossline: [193, 196];
+    sampleCount: [115, 116];
+    sampleInterval: [117, 118];
+    delay: [109, 110];
+  };
+  /**
+   * JSON sectionCoords（[traceX, twt]）→ SEG-Y 0-based 道/采样索引：
+   * il/xl：traceIndex = (traceX - traceAxis[0]) / scale.x.perDataStep；
+   * path：traceX 即道序号（0-based 列索引），traceIndex = traceX；
+   * 两者：sampleIndex = (twt - yAxis[0]) / scale.sampleIntervalMs。
+   */
+  traceIndexBase: 0;
+  sampleIndexBase: 0;
+  traceIndexFormula: string;
+  sampleIndexFormula: string;
+  /**
+   * 每道（0-based 道序号对应）Inline / Xline 精确值：
+   * il/xl 为线号（整数）；path 为插值后的分数线号（与 pathColumns 相同）。
+   * 道头写入 int32 时非整数按四舍五入，见 traceHeaderRounding。
+   */
+  traceColumns?: ExportPathColumns;
+  /** 道头线号写值方式：il/xl 整数为 exact；path 分数线号四舍五入为 nearest */
+  traceHeaderRounding: 'exact' | 'nearest';
+}
+
 /** 图片剖面：配准记录 + 原图像素 → 线号/TWT 的仿射（裁切与缩放的完整溯源）。 */
 export interface ExportRegistration {
   registration: ImageRegistration;
@@ -110,6 +154,10 @@ export interface SliceExportMetadata {
   pathColumns?: ExportPathColumns;
   /** 图片剖面：配准记录与原图像素映射（裁切范围、标定点、原图尺寸） */
   registration?: ExportRegistration;
+  /** 配对的 2D 剖面 SEG-Y 文件名（仅 SEG-Y 来源剖面；图片剖面无原始地震道，无此字段） */
+  sgy?: string;
+  /** 配对 SEG-Y 的格式与道/采样索引对齐信息（仅 SEG-Y 来源剖面，v4+） */
+  sgyInfo?: SliceExportSegyInfo;
   pixelCoord: string;
   render: string;
   counts: { total: number; confirmed: number; draft: number; byKind: Record<string, number> };
@@ -228,6 +276,61 @@ export const parsePathColumns = (
   if (!inline.length || inline.length !== xline.length) return undefined;
   if (![...inline, ...xline].every((v) => Number.isFinite(v))) return undefined;
   return { inline, xline };
+};
+
+/**
+ * 生成 metadata.sgyInfo：把 JSON 的坐标尺度与配对 2D SEG-Y 的卷头/道头/道序/采样序对齐。
+ * 与 server/segyWrite.ts 的写出约定一一对应；只有 SEG-Y 来源剖面（有 sgy 文件）才调用。
+ */
+export const buildSegyInfo = (
+  sel: SectionSel,
+  panel: Pick<SeismicPanelData, 'rows' | 'cols' | 'traceAxis' | 'yAxis'>,
+  pathColumns?: ExportPathColumns,
+): SliceExportSegyInfo => {
+  const cols = Math.max(1, panel.cols);
+  const traceSpan = panel.traceAxis[1] - panel.traceAxis[0];
+  const traceStep = cols > 1 ? traceSpan / (cols - 1) : 0;
+  let traceColumns: ExportPathColumns | undefined;
+  if (sel.kind === 'path') {
+    // path 的 sectionCoords x 是道序号（列索引）；实际 Inline/Xline 看 pathColumns
+    if (pathColumns) {
+      traceColumns = { inline: [...pathColumns.inline], xline: [...pathColumns.xline] };
+    }
+  } else {
+    const lineValues = Array.from({ length: cols }, (_, i) => r6(panel.traceAxis[0] + i * traceStep));
+    traceColumns =
+      sel.kind === 'il'
+        ? { inline: new Array<number>(cols).fill(sel.pos), xline: lineValues }
+        : { inline: lineValues, xline: new Array<number>(cols).fill(sel.pos) };
+  }
+  const msStep = panel.rows > 1 ? (panel.yAxis[1] - panel.yAxis[0]) / (panel.rows - 1) : 0;
+  const allIntegral = traceColumns
+    ? [...traceColumns.inline, ...traceColumns.xline].every((v) => Number.isInteger(v))
+    : false;
+  return {
+    revision: 1,
+    byteOrder: 'big-endian',
+    formatCode: 1,
+    sampleFormat: '4-byte IBM float',
+    traces: cols,
+    samplesPerTrace: panel.rows,
+    sampleIntervalUs: Math.max(1, Math.round(Math.abs(msStep) * 1000)),
+    t0Ms: Math.round(panel.yAxis[0]),
+    headerBytes: {
+      inline: [189, 192],
+      crossline: [193, 196],
+      sampleCount: [115, 116],
+      sampleInterval: [117, 118],
+      delay: [109, 110],
+    },
+    traceIndexBase: 0,
+    sampleIndexBase: 0,
+    traceIndexFormula:
+      'il/xl: (traceX - traceAxis[0]) / scale.x.perDataStep; path: traceX (0-based column index)',
+    sampleIndexFormula: '(twt - yAxis[0]) / scale.sampleIntervalMs',
+    ...(traceColumns ? { traceColumns } : {}),
+    traceHeaderRounding: sel.kind === 'path' || !allIntegral ? 'nearest' : 'exact',
+  };
 };
 
 /** djb2 → 8 位十六进制：任意测线路径点的稳定短标识（文件名用）。 */
@@ -369,6 +472,8 @@ export interface BuildSliceExportInput {
   pathColumns?: ExportPathColumns;
   /** 图片剖面：配准记录（原图像素 → 线号/TWT 的溯源） */
   registration?: ImageRegistration;
+  /** 配对的 2D 剖面 SEG-Y 文件名（仅 SEG-Y 来源剖面） */
+  sgy?: string;
   render: string;
   now?: Date;
 }
@@ -411,6 +516,9 @@ export const buildSliceExportJson = (input: BuildSliceExportInput): SliceExportJ
       scale: buildExportScale(sel, panel, width, height),
       ...(input.pathColumns ? { pathColumns: input.pathColumns } : {}),
       ...(input.registration ? { registration: registrationToExport(input.registration) } : {}),
+      ...(input.sgy
+        ? { sgy: input.sgy, sgyInfo: buildSegyInfo(sel, panel, input.pathColumns) }
+        : {}),
       pixelCoord: PIXEL_COORD_NOTE,
       render,
       counts: { total: features.length, confirmed, draft: features.length - confirmed, byKind },

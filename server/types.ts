@@ -28,7 +28,7 @@ export const ANNOTATION_STATUS = {
 export const FOLDERS = {
   danjing: { label: '单井数据', toXlsx: true, useDb: true },
   dizhen: { label: '地震数据', toXlsx: false, useDb: false },
-  qiepian: { label: '切片数据', toXlsx: false, useDb: false },
+  qiepian: { label: '地震数据标注结果', toXlsx: false, useDb: false },
 } as const;
 
 export type FolderKey = keyof typeof FOLDERS;

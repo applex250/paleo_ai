@@ -220,7 +220,7 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
         r.ok
           ? {
               type: 'success',
-              text: `已导出到「切片数据」：${r.baseName}.png（${imageSize.width}×${imageSize.height}）+ .json（${r.count} 条标注）`,
+              text: `已导出到「地震数据标注结果」：${r.baseName}.png（${imageSize.width}×${imageSize.height}）+ .json${r.sgy ? ' + .sgy' : ''}（${r.count} 条标注）`,
             }
           : { type: 'error', text: `导出失败：${r.error ?? '未知错误'}` },
       );
@@ -393,7 +393,7 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
               ? '该数据集没有项目归属，无法导出'
               : curCount === 0
                 ? '当前剖面没有标注'
-                : '导出当前剖面：PNG（原始振幅灰阶）+ GeoJSON mask，成对存入「切片数据」'
+                : '导出当前剖面：PNG（原始振幅灰阶）+ GeoJSON mask，成对存入「地震数据标注结果」'
           }
           onClick={() => void exportCurrent()}
         >

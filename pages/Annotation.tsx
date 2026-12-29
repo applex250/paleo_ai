@@ -34,11 +34,11 @@ import SliceExportTab from '../seismic/components/SliceExportTab';
 import { PageHeader, PrimaryButton, SecondaryButton } from '../components/ui/OilUI';
 
 // 三类数据（互斥），与「数据与样本管理」页保持一致的类型切换
-const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '切片数据'];
+const DATA_TYPES: DataType[] = ['单井数据', '地震数据', '地震数据标注结果'];
 const TYPE_ICON: Record<DataType, React.FC<any>> = {
   '单井数据': Activity,
   '地震数据': Waves,
-  '切片数据': LayoutGrid,
+  '地震数据标注结果': LayoutGrid,
 };
 
 interface Msg {
@@ -488,7 +488,7 @@ const Annotation: React.FC = () => {
     <div className="space-y-6">
       <PageHeader
         title="数据标注"
-        subtitle="按数据类型组织标注任务：单井数据的测井相/岩性标注（四级状态流转 + 并发编辑锁）、地震数据的地震相剖面标注（2D/3D 工作台 + 无监督分类 + 图片剖面配准），切片数据为标注导出的训练样本（剖面 PNG + mask JSON）。"
+        subtitle="按数据类型组织标注任务：单井数据的测井相/岩性标注（四级状态流转 + 并发编辑锁）、地震数据的地震相剖面标注（2D/3D 工作台 + 无监督分类 + 图片剖面配准），地震数据标注结果为标注导出的训练样本（剖面 PNG + mask JSON）。"
         actions={
           <button
             onClick={fetchFiles}
@@ -521,7 +521,7 @@ const Annotation: React.FC = () => {
         </div>
       </div>
 
-      {activeType === '切片数据' ? null : activeType === '单井数据' ? (
+      {activeType === '地震数据标注结果' ? null : activeType === '单井数据' ? (
       <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
         <div className="p-4 border-b border-slate-100">
           <div className="flex items-center gap-2">
@@ -729,8 +729,8 @@ const Annotation: React.FC = () => {
       {/* 地震数据页签：与 space-y-6 容器平级。其列表视图根节点自带 mt-6 维持与
           类型切换条的间距；预览/标注抽屉在此位置不再被容器注入 margin-top。 */}
       {activeType === '地震数据' && <SeismicAnnotationTab />}
-      {/* 切片数据页签：地震相标注导出对（PNG + GeoJSON mask）的管理与预览，同样平级挂载 */}
-      {activeType === '切片数据' && <SliceExportTab />}
+      {/* 地震数据标注结果页签：地震相标注导出对（PNG + GeoJSON mask）的管理与预览，同样平级挂载 */}
+      {activeType === '地震数据标注结果' && <SliceExportTab />}
     </>
   );
 };

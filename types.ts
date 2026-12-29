@@ -9,7 +9,7 @@ export enum JobStatus {
 export interface Dataset {
   id: string;
   name: string;
-  type: '单井数据' | '地震数据' | '切片数据';
+  type: '单井数据' | '地震数据' | '地震数据标注结果';
   size: string;
   sampleCount: number;
   uploadedBy: string;
@@ -49,7 +49,7 @@ export interface ModelVersion {
 }
 
 // 数据集分类（对应后端 data01 子文件夹）
-export type DataType = '单井数据' | '地震数据' | '切片数据';
+export type DataType = '单井数据' | '地震数据' | '地震数据标注结果';
 
 // 后端真实文件夹扫描得到的单个数据集文件（data01/<key>/ 下的一个文件）
 export interface DatasetFile {

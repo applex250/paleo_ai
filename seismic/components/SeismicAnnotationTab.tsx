@@ -1,5 +1,5 @@
 // 数据标注页·地震数据页签（docs/seismic-facies-plan.md §13 入口并入）：
-// 管理方式与单井数据完全同构——项目分组折叠列表、相同列结构与操作（预览/标注/导出/删除）、
+// 管理方式与单井数据完全同构——项目分组折叠列表、相同列结构与操作（预览/标注/导出原始数据/删除）、
 // 状态机对齐单井（进入标注→2 工作中，退出→1 未完成，完成→3 已完成，复用 STATUS_*）。
 // 剖面标注为逐形状即时保存（无批量未保存窗口），故不引入单井的编辑锁/心跳，仅取其状态语义。
 // 未解析文件点「标注」自动触发解析并轮询，就绪后进入工作台抽屉。
@@ -190,7 +190,7 @@ const SeismicAnnotationTab: React.FC = () => {
       document.body.removeChild(a);
       URL.revokeObjectURL(a.href);
     } catch {
-      flash({ type: 'error', text: '导出失败' });
+      flash({ type: 'error', text: '导出原始数据失败' });
     }
   };
 
@@ -580,9 +580,10 @@ const SeismicAnnotationTab: React.FC = () => {
                                   </button>
                                   <button
                                     onClick={() => void handleExportRow(f)}
+                                    title="下载原始地震数据文件（不做转换）"
                                     className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0"
                                   >
-                                    <Download size={14} /> 导出
+                                    <Download size={14} /> 导出原始数据
                                   </button>
                                   <button
                                     onClick={() => setDeleteTarget(f)}

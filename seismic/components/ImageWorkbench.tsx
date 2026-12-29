@@ -311,7 +311,7 @@ export default function ImageWorkbench({ filename, mode = 'edit', project, onReg
       });
       flash(
         r.ok
-          ? { type: 'success', text: `已导出到「切片数据」：${r.baseName}.png + .json（${r.count} 条标注）` }
+          ? { type: 'success', text: `已导出到「地震数据标注结果」：${r.baseName}.png + .json（${r.count} 条标注）` }
           : { type: 'error', text: `导出失败：${r.error ?? '未知错误'}` },
       );
     } catch (e) {
@@ -413,7 +413,7 @@ export default function ImageWorkbench({ filename, mode = 'edit', project, onReg
                 ? '该数据集没有项目归属，无法导出'
                 : curCount === 0
                   ? '当前剖面没有标注'
-                  : '导出当前剖面：配准裁切图 PNG + GeoJSON mask，成对存入「切片数据」'
+                  : '导出当前剖面：配准裁切图 PNG + GeoJSON mask，成对存入「地震数据标注结果」'
             }
             onClick={() => void exportCurrent()}
           >

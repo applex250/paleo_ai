@@ -1,7 +1,7 @@
-// 数据标注页·切片数据页签：地震相标注导出对（剖面 PNG + GeoJSON mask）的管理列表。
-// 数据来自「切片数据」（qiepian）分类中 <基名>.png + <基名>.json 成对的文件；
+// 数据标注页·地震数据标注结果页签：地震相标注导出（剖面 PNG + GeoJSON mask，SEG-Y 来源另带 2D 剖面 .sgy）的管理列表。
+// 数据来自「地震数据标注结果」（qiepian）分类中 <基名>.png + <基名>.json（+ <基名>.sgy）成组的文件；
 // 由工作台「导出标注数据」生成。列表按项目分组（同地震页签），支持预览（叠加 mask）、
-// 下载两个文件、删除配对。文件本身也出现在「数据与样本管理 → 切片数据」。
+// 下载各文件、删除整组。文件本身也出现在「数据与样本管理 → 地震数据标注结果」。
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Download, Eye, FolderOpen,
@@ -67,10 +67,11 @@ const SliceExportTab: React.FC = () => {
     try {
       const r1 = await deleteSliceFile(p.png);
       const r2 = await deleteSliceFile(p.json);
-      if (!r1.ok || !r2.ok) {
-        flash({ type: 'error', text: `删除失败：${r1.error ?? r2.error ?? '未知错误'}` });
+      const r3 = p.sgy ? await deleteSliceFile(p.sgy) : { ok: true };
+      if (!r1.ok || !r2.ok || !r3.ok) {
+        flash({ type: 'error', text: `删除失败：${r1.error ?? r2.error ?? r3.error ?? '未知错误'}` });
       } else {
-        flash({ type: 'success', text: `已删除「${p.name}」（PNG + JSON）` });
+        flash({ type: 'success', text: `已删除「${p.name}」（PNG + JSON${p.sgy ? ' + SEG-Y' : ''}）` });
       }
       setDeleteTarget(null);
       setTick((t) => t + 1);
@@ -104,7 +105,7 @@ const SliceExportTab: React.FC = () => {
       <div className="p-4 border-b border-slate-100">
         <div className="flex items-center gap-2">
           <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2 min-w-0">
-            <LayoutGrid size={18} className="text-oil-red shrink-0" /> 切片数据 · 标注导出
+            <LayoutGrid size={18} className="text-oil-red shrink-0" /> 地震数据标注结果
             {groups.length > 0 && (
               <span className="text-sm font-normal text-slate-500">· {groups.length} 个项目</span>
             )}
@@ -121,7 +122,8 @@ const SliceExportTab: React.FC = () => {
         </div>
         <p className="text-xs text-slate-500 mt-1">
           共 {pairs.length} 对 · 每对 = 剖面 PNG + GeoJSON 风格的 mask JSON（像素坐标 + 坐标尺度，
-          可直接用于模型训练）· 在地震标注工作台点「导出标注数据」生成，同一剖面再次导出即覆盖
+          可直接用于模型训练）{pairs.some((p) => p.sgy) ? ' + 2D 剖面 SEG-Y（原始振幅）' : ''} ·
+          在地震标注工作台点「导出标注数据」生成，同一剖面再次导出即覆盖
         </p>
       </div>
 
@@ -166,14 +168,14 @@ const SliceExportTab: React.FC = () => {
                 </button>
                 {!collapsed && (
                   <div className="overflow-x-auto">
-                    <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
+                    <table className="table-fixed w-full min-w-[1240px] text-left text-sm">
                       <colgroup>
-                        <col style={{ width: '26%' }} />
-                        <col style={{ width: '22%' }} />
-                        <col style={{ width: '12%' }} />
+                        <col style={{ width: '24%' }} />
+                        <col style={{ width: '21%' }} />
+                        <col style={{ width: '11%' }} />
                         <col style={{ width: '12%' }} />
                         <col style={{ width: '10%' }} />
-                        <col style={{ width: '18%' }} />
+                        <col style={{ width: '22%' }} />
                       </colgroup>
                       <thead className="bg-slate-50 text-slate-500 font-medium">
                         <tr>
@@ -191,7 +193,7 @@ const SliceExportTab: React.FC = () => {
                             <td className="px-6 py-4 font-medium text-slate-900">
                               <div className="flex items-center gap-2 min-w-0">
                                 <ImageIcon size={16} className="text-slate-400 shrink-0" />
-                                <span className="truncate" title={`${p.png} + ${p.json}`}>{p.name}</span>
+                                <span className="truncate" title={`${p.png} + ${p.json}${p.sgy ? ` + ${p.sgy}` : ''}`}>{p.name}</span>
                               </div>
                             </td>
                             <td className="px-6 py-4 text-slate-600">
@@ -250,6 +252,22 @@ const SliceExportTab: React.FC = () => {
                                 >
                                   <Download size={14} /> JSON
                                 </button>
+                                {p.sgy ? (
+                                  <button
+                                    onClick={() => download(p.sgy!)}
+                                    className="text-slate-600 hover:text-slate-900 font-medium flex items-center gap-1 shrink-0"
+                                    title="下载 2D 剖面 SEG-Y（原始振幅，大端 IBM 浮点）"
+                                  >
+                                    <Download size={14} /> SEG-Y
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="text-slate-300 font-medium flex items-center gap-1 shrink-0"
+                                    title="该结果没有 SEG-Y：图片剖面没有原始地震道，或旧版导出可重新导出生成"
+                                  >
+                                    <Download size={14} /> SEG-Y
+                                  </span>
+                                )}
                                 <button
                                   onClick={() => setDeleteTarget(p)}
                                   className="text-red-600 hover:text-red-700 font-medium flex items-center gap-1 shrink-0"
@@ -271,8 +289,8 @@ const SliceExportTab: React.FC = () => {
       ) : (
         <div className="p-12 text-center text-slate-400">
           <LayoutGrid size={40} className="mx-auto mb-3 text-slate-300" />
-          <p>暂无导出的切片数据</p>
-          <p className="text-xs mt-1">在「地震数据」页签进入标注或预览工作台，点工具栏「导出标注数据」即可生成 PNG + JSON 对</p>
+          <p>暂无导出的地震数据标注结果</p>
+          <p className="text-xs mt-1">在「地震数据」页签进入标注或预览工作台，点工具栏「导出标注数据」即可生成 PNG + JSON（SEG-Y 来源另带 .sgy）</p>
         </div>
       )}
 
@@ -289,7 +307,7 @@ const SliceExportTab: React.FC = () => {
               <div>
                 <h3 className="text-lg font-bold text-slate-800">确认删除？</h3>
                 <p className="text-sm text-slate-500 mt-1.5">
-                  将删除「{deleteTarget.name}」的 PNG 与 JSON 两个文件，<span className="text-red-600">不可恢复</span>
+                  将删除「{deleteTarget.name}」的 PNG、JSON{deleteTarget.sgy ? ' 与 SEG-Y' : ''} 文件，<span className="text-red-600">不可恢复</span>
                   （不影响源数据集及其标注，可重新导出）。
                 </p>
               </div>

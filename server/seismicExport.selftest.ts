@@ -28,6 +28,8 @@ import {
 import { makePanelGeom } from '../seismic/geo';
 import type { SeismicAnnotation, SeismicPanelData } from '../seismic/types';
 import { pairSliceExports } from './sliceExports';
+import { ibmToF32 } from './segyCore';
+import { buildSegySectionBuffer } from './segyWrite';
 
 let passed = 0;
 let failed = 0;
@@ -150,7 +152,7 @@ console.log('--- 坐标尺度 v2（每像素/每道/每采样增量 + 双向仿�
     imageName: 'demo__il_1500.png', render: 'x',
   });
   const s = json.metadata.scale;
-  assert(SLICE_EXPORT_VERSION === 2 && json.metadata.version === 2, '导出格式版本 2');
+  assert(SLICE_EXPORT_VERSION === 4 && json.metadata.version === 4, '导出格式版本 4（v2 坐标尺度 + v3 SEG-Y + v4 sgyInfo）');
   assert(s.x.from === 2000 && s.x.to === 2800 && s.x.pixels === 800 && s.x.dataSteps === 800, '横轴端点/像素数/道数');
   assert(s.y.from === 0 && s.y.to === 2000 && s.y.pixels === 500 && s.y.dataSteps === 500, '纵轴端点/像素数/采样数');
   assert(s.x.label === 'Xline' && s.x.unit === '线号' && s.y.label === 'TWT' && s.y.unit === 'ms', '轴名与单位');
@@ -342,6 +344,84 @@ console.log('--- 预览尺标（刻度 → 屏幕坐标）---');
   );
 }
 
+console.log('--- JSON ↔ 2D SEG-Y 对齐（sgyInfo）---');
+{
+  const SEL = { kind: 'il' as const, pos: 7 };
+  const panel = { rows: 3, cols: 2, traceAxis: [100, 101] as [number, number], yAxis: [10, 16] as [number, number] };
+  const data = new Float32Array([11, 21, 12, 22, 13, 23]); // 行主序 [rows, cols]：trace0=[11,12,13], trace1=[21,22,23]
+  const json = buildSliceExportJson({
+    source: 'align.sgy', sourceFormat: 'segy', sel: SEL, panel,
+    annotations: [
+      anno({ id: 1, kind: 'point', pts: [[100, 10]], section: SEL }),
+      anno({ id: 2, kind: 'point', pts: [[101, 16]], section: SEL }),
+    ],
+    imageName: 'align__il_7.png', sgy: 'align__il_7.sgy', render: 'x',
+  });
+  const info = json.metadata.sgyInfo!;
+  assert(!!info, '有 sgy 时附带 sgyInfo');
+  assert(info.traces === json.metadata.dataCols && info.samplesPerTrace === json.metadata.dataRows && info.traces === 2 && info.samplesPerTrace === 3, 'sgyInfo 道数/采样数与 metadata 一致');
+  assert(info.revision === 1 && info.byteOrder === 'big-endian' && info.formatCode === 1 && info.sampleFormat === '4-byte IBM float', 'SEG-Y 格式约定与写出器一致');
+  assert(info.sampleIntervalUs === Math.round(json.metadata.scale.sampleIntervalMs * 1000) && info.sampleIntervalUs === 3000, `采样间隔换算 ${info.sampleIntervalUs} μs`);
+  assert(info.t0Ms === Math.round(json.metadata.yAxis[0]) && info.t0Ms === 10, '延迟时间 = yAxis[0] 取整');
+  assert(info.headerBytes.inline[0] === 189 && info.headerBytes.crossline[0] === 193 && info.headerBytes.sampleCount[0] === 115 && info.headerBytes.sampleInterval[0] === 117 && info.headerBytes.delay[0] === 109, '标准道头字节位');
+  assert(info.traceColumns?.inline.join() === '7,7' && info.traceColumns?.xline.join() === '100,101', '逐道 Inline/Xline 与 metadata 道轴一致');
+  assert(info.traceHeaderRounding === 'exact' && info.traceIndexBase === 0 && info.sampleIndexBase === 0, '索引基准 0 且整数线号精确写入');
+  // 用 JSON 里的 sgyInfo 参数写出 SEG-Y，按 JSON 公式定位道/采样并核对道头与样值
+  const sgy = buildSegySectionBuffer({
+    sourceName: 'align.sgy', sectionLabel: 'INLINE 7', data, rows: 3, cols: 2,
+    inlineNo: info.traceColumns!.inline, crosslineNo: info.traceColumns!.xline,
+    sampleIntervalUs: info.sampleIntervalUs, t0Ms: info.t0Ms,
+  });
+  const base = 3600;
+  const stride = 240 + 3 * 4;
+  const checkPoint = (
+    feature: (typeof json.features)[number],
+    expectTrace: number,
+    expectSample: number,
+    expectValue: number,
+  ): void => {
+    const [traceX, twt] = feature.properties.sectionCoords[0];
+    const traceIndex = json.metadata.section.kind === 'path'
+      ? traceX
+      : (traceX - json.metadata.traceAxis[0]) / json.metadata.scale.x.perDataStep;
+    const sampleIndex = (twt - json.metadata.yAxis[0]) / json.metadata.scale.sampleIntervalMs;
+    const c = Math.round(traceIndex);
+    const r = Math.round(sampleIndex);
+    const h = base + c * stride;
+    const inline = sgy.readInt32BE(h + 188);
+    const xline = sgy.readInt32BE(h + 192);
+    const value = ibmToF32(sgy.readUInt32BE(h + 240 + r * 4));
+    assert(
+      c === expectTrace && r === expectSample && inline === info.traceColumns!.inline[c] &&
+        xline === info.traceColumns!.xline[c] && value === expectValue,
+      `feature#${feature.id} → 道 c=${c}, 采样 r=${r}, 道头 (${inline},${xline})，样值 ${value}`,
+    );
+  };
+  checkPoint(json.features[0], 0, 0, 11);
+  checkPoint(json.features[1], 1, 2, 23);
+  // path：sectionCoords x = 道序号（0-based），JSON 保留分数线号，道头取整
+  const pathPanel = { rows: 2, cols: 2, traceAxis: [0, 1] as [number, number], yAxis: [0, 2] as [number, number] };
+  const pathJson = buildSliceExportJson({
+    source: 'path.sgy', sourceFormat: 'segy', sel: SEL_PATH, panel: pathPanel,
+    annotations: [anno({ id: 3, kind: 'point', pts: [[1, 0]], section: SEL_PATH })],
+    imageName: 'path.png', sgy: 'path.sgy',
+    pathColumns: { inline: [1500.6, 1501.4], xline: [2000.4, 2001.6] }, render: 'x',
+  });
+  const pi = pathJson.metadata.sgyInfo!;
+  assert(pi.traceHeaderRounding === 'nearest' && pi.traceColumns?.inline[0] === 1500.6 && pi.traceColumns?.xline[1] === 2001.6, 'path 分数线路 JSON 保留，道头标注取整');
+  const pathSgy = buildSegySectionBuffer({
+    sourceName: 'path.sgy', sectionLabel: 'ARBITRARY PATH', data: new Float32Array([1, 2, 3, 4]), rows: 2, cols: 2,
+    inlineNo: pi.traceColumns!.inline, crosslineNo: pi.traceColumns!.xline,
+    sampleIntervalUs: pi.sampleIntervalUs, t0Ms: pi.t0Ms,
+  });
+  const pTrace = pathJson.features[0].properties.sectionCoords[0][0]; // 道序号 = 1
+  const pb = base + pTrace * (240 + 2 * 4);
+  assert(
+    pathSgy.readInt32BE(pb + 188) === 1501 && pathSgy.readInt32BE(pb + 192) === 2002,
+    'path 道序号 1 对应道头取整后的 (1501, 2002)',
+  );
+}
+
 console.log('--- 标注 → Feature ---');
 {
   const toPx = makePixelMapper(SEL_IL, PANEL);
@@ -435,6 +515,28 @@ console.log('--- 切片文件配对 ---');
     () => v1Json,
   );
   assert(v1Pairs.length === 1 && !!v1Pairs[0].scaleText, `v1 旧文件列表也给尺度摘要 ${v1Pairs[0]?.scaleText}`);
+  // v3：SEG-Y 来源剖面带 <基名>.sgy，配对结果列出可下载的 SEG-Y
+  const sgyJson = buildSliceExportJson({
+    source: 'f.sgy', sourceFormat: 'segy', sel: SEL_IL, panel: PANEL,
+    annotations: [anno({ id: 1, kind: 'point', pts: [[2400, 1000]] })],
+    imageName: 'f__il_1500.png', sgy: 'f__il_1500.sgy', render: 'x',
+  });
+  assert(sgyJson.metadata.sgy === 'f__il_1500.sgy', 'metadata.sgy 记录配对 SEG-Y 文件名');
+  const sgyPairs = pairSliceExports(
+    [
+      { filename: 'f__il_1500.png', project: 'P1', sizeBytes: 1000, date: '2026-09-14T06:00:00.000Z' },
+      { filename: 'f__il_1500.json', project: 'P1', sizeBytes: 24, date: '2026-09-14T06:00:00.000Z' },
+      { filename: 'f__il_1500.sgy', project: 'P1', sizeBytes: 2000, date: '2026-09-14T06:00:01.000Z' },
+      { filename: 'g__il_1500.png', project: 'P1', sizeBytes: 1000, date: '2026-09-14T06:00:00.000Z' },
+      { filename: 'g__il_1500.json', project: 'P1', sizeBytes: 24, date: '2026-09-14T06:00:00.000Z' },
+    ],
+    (fn) => (fn.startsWith('f__') || fn.startsWith('g__') ? sgyJson : (() => { throw new Error('bad'); })()),
+  );
+  assert(sgyPairs.length === 2, '带/不带 SEG-Y 的 PNG+JSON 都可配对');
+  const f = sgyPairs.find((p) => p.name === 'f__il_1500')!;
+  const g = sgyPairs.find((p) => p.name === 'g__il_1500')!;
+  assert(f.sgy === 'f__il_1500.sgy' && g.sgy === undefined, 'SEG-Y 配对：有则列出、无则缺省');
+  assert(f.date === '2026-09-14T06:00:01.000Z' && /KB/.test(f.sizeText), 'SEG-Y 参与日期/合计大小');
 }
 
 console.log(`\n结果: ${passed} passed, ${failed} failed`);

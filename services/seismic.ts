@@ -257,6 +257,8 @@ export interface SliceExportPair {
   name: string;
   png: string;
   json: string;
+  /** 配对的 2D 剖面 SEG-Y（仅 SEG-Y 来源剖面；图片剖面/旧导出可能没有） */
+  sgy?: string;
   project?: string;
   date: string;
   sizeText: string;

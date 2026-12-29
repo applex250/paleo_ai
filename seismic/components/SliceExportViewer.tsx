@@ -264,6 +264,13 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
             className="text-sm text-slate-600 hover:text-slate-900 flex items-center gap-1">
             <Download size={14} /> JSON
           </button>
+          {pair.sgy && (
+            <button type="button" onClick={() => download(pair.sgy!)}
+              className="text-sm text-slate-600 hover:text-slate-900 flex items-center gap-1"
+              title="下载 2D 剖面 SEG-Y（原始振幅，大端 IBM 浮点）">
+              <Download size={14} /> SEG-Y
+            </button>
+          )}
         </div>
       </div>
 

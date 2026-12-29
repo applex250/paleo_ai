@@ -35,7 +35,7 @@ const gallery = [
 const servicePanels = [
   {
     title: '数据与样本治理',
-    description: '统一管理单井、地震及切片数据，形成清晰、规范、可追溯的数据资产体系。',
+    description: '统一管理单井、地震及地震数据标注结果，形成清晰、规范、可追溯的数据资产体系。',
     image: '/oil-assets/hero-platform.jpg',
   },
   {

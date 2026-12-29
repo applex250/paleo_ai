@@ -8,9 +8,9 @@ export const mockDatasets: Dataset[] = [
   // 地震数据
   { id: '3', name: '惠州凹陷惠西南-地震数据A组', type: '地震数据', size: '4.5 TB', sampleCount: 12000, uploadedBy: '张三 (专家)', date: '2023-10-01', status: '已清洗' },
   { id: '4', name: '惠州凹陷惠西南-三维叠前时间偏移体', type: '地震数据', size: '8.2 TB', sampleCount: 24000, uploadedBy: '处理组', date: '2023-12-15', status: '原始' },
-  // 切片数据
-  { id: '5', name: '惠州凹陷惠西南-岩心切片库', type: '切片数据', size: '1.2 TB', sampleCount: 50000, uploadedBy: 'AI组', date: '2023-10-12', status: '原始' },
-  { id: '6', name: '岩心薄片显微图像集', type: '切片数据', size: '680 GB', sampleCount: 18500, uploadedBy: '岩心实验室', date: '2024-01-08', status: '已清洗' },
+  // 地震数据标注结果
+  { id: '5', name: '惠州凹陷惠西南-岩心切片库', type: '地震数据标注结果', size: '1.2 TB', sampleCount: 50000, uploadedBy: 'AI组', date: '2023-10-12', status: '原始' },
+  { id: '6', name: '岩心薄片显微图像集', type: '地震数据标注结果', size: '680 GB', sampleCount: 18500, uploadedBy: '岩心实验室', date: '2024-01-08', status: '已清洗' },
 ];
 
 export const mockAnnotationTasks: AnnotationTask[] = [
