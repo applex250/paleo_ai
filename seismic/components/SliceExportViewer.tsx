@@ -244,7 +244,7 @@ export default function SliceExportViewer({ pair, onClose }: Props) {
               来源 {m.source}
             </span>
             <span className="px-2 py-0.5 rounded-full text-xs bg-slate-100 text-slate-600 shrink-0">
-              {sectionTitle(m.section)}
+              {sectionTitle(m.section, m.traceOrdered === true)}
             </span>
             <span className="px-2 py-0.5 rounded-full text-xs bg-slate-100 text-slate-600 shrink-0">
               {m.width}×{m.height} px

@@ -171,7 +171,7 @@ export interface SeismicOverviewFile {
   date: string;
   project?: string;
   annoStatus: number; // 0原始/1未完成/2工作中/3已完成（对齐单井状态机）
-  /** segy=SEG-Y 体数据；image=PNG/JPG 剖面图片（配准后按二维剖面标注） */
+  /** segy=SEG-Y（二维单测线或三维体数据）；image=PNG/JPG 剖面图片（配准后按二维剖面标注） */
   format?: 'segy' | 'image';
   /** 图片是否已完成二维剖面配准（仅 format=image 时有意义） */
   registered?: boolean;
@@ -267,6 +267,8 @@ export interface SliceExportPair {
   source?: string;
   sourceFormat?: 'segy' | 'image';
   section?: SectionSel;
+  /** 二维无 Inline/Crossline 道头（v5+）：横轴为道号 */
+  traceOrdered?: boolean;
   width?: number;
   height?: number;
   /** 坐标尺度摘要（v2+ 导出才有；v1 旧文件无 scale） */
@@ -286,6 +288,44 @@ export const listSliceExports = (
         return { ok: false, error: d.error ?? `加载失败 (${r.status})` };
       }),
   );
+
+/**
+ * 批量导出选中的标注结果：POST /api/seismic/exports/zip → ZIP Blob。
+ * 每条结果为一个文件夹（<基名>/<基名>.png、.json、存在则 .sgy）；服务端逐文件鉴权并流式打包。
+ */
+export const downloadSliceExportsZip = (
+  names: string[],
+): Promise<ApiResult & { blob?: Blob; filename?: string; count?: number }> =>
+  apiFetch('/api/seismic/exports/zip', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ names }),
+  })
+    .then(async (r) => {
+      if (!r.ok) {
+        let error = `批量导出失败（HTTP ${r.status}）`;
+        try {
+          const d = (await r.json()) as { error?: string };
+          if (d?.error) error = d.error;
+        } catch {
+          /* 非 JSON 错误保留状态码 */
+        }
+        return { ok: false, error };
+      }
+      const blob = await r.blob();
+      const cd = r.headers.get('Content-Disposition') ?? '';
+      const m = /filename="([^"]+)"/i.exec(cd);
+      return {
+        ok: true,
+        blob,
+        filename: m?.[1] ?? 'seismic-annotation-results.zip',
+        count: Number(r.headers.get('X-Batch-Count')) || names.length,
+      };
+    })
+    .catch((e): ApiResult & { blob?: Blob } => ({
+      ok: false,
+      error: e instanceof Error ? e.message : '网络错误，请重试',
+    }));
 
 /** 切片文件地址（<img> 直连 / 下载；attachment 头不影响 <img> 渲染）。 */
 export const sliceFileUrl = (name: string): string =>

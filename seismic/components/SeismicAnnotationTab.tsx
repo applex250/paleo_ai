@@ -10,6 +10,7 @@ import {
   Download, FileText, RefreshCw, ChevronDown, ChevronRight, FolderOpen, Waves, Image as ImageIcon,
 } from 'lucide-react';
 import { apiFetch } from '../../services/http';
+import { downloadDatasetBatchZip } from '../../services/datasetExport';
 import {
   getSeismicInfo,
   getSeismicOverview,
@@ -47,6 +48,8 @@ const SeismicAnnotationTab: React.FC = () => {
   const [pendingEnter, setPendingEnter] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const pollRef = useRef<number | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const flash = (m: Msg) => {
     setMsg(m);
@@ -80,6 +83,16 @@ const SeismicAnnotationTab: React.FC = () => {
       if (pollRef.current) window.clearTimeout(pollRef.current);
     };
   }, [loadOverview, tick]);
+
+  // 刷新/切换项目/删除后，清掉已不在列表里的勾选
+  useEffect(() => {
+    setSelectedFiles((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(files.map((f) => f.filename));
+      const next = new Set(Array.from(prev).filter((name) => valid.has(name)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [files]);
 
   // pendingEnter：就绪自动进入工作台，失败提示
   useEffect(() => {
@@ -191,6 +204,48 @@ const SeismicAnnotationTab: React.FC = () => {
       URL.revokeObjectURL(a.href);
     } catch {
       flash({ type: 'error', text: '导出原始数据失败' });
+    }
+  };
+
+  const toggleSeismicFile = (filename: string): void => {
+    setSelectedFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(filename)) next.delete(filename);
+      else next.add(filename);
+      return next;
+    });
+  };
+
+  const allSelected = files.length > 0 && files.every((f) => selectedFiles.has(f.filename));
+  const toggleAllSeismic = (): void => {
+    setSelectedFiles(allSelected ? new Set() : new Set(files.map((f) => f.filename)));
+  };
+
+  const handleBatchExport = async (): Promise<void> => {
+    if (batchBusy || selectedFiles.size === 0) return;
+    const names = files.filter((f) => selectedFiles.has(f.filename)).map((f) => f.filename);
+    if (names.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const r = await downloadDatasetBatchZip({ key: 'dizhen', names });
+      if (!r.ok || !r.blob) {
+        flash({ type: 'error', text: `批量导出失败：${r.error ?? '未知错误'}` });
+        return;
+      }
+      const url = URL.createObjectURL(r.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = r.filename ?? 'dizhen-export.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      flash({ type: 'success', text: `已导出 ${r.count ?? names.length} 个原始地震数据文件（ZIP）` });
+      setSelectedFiles(new Set());
+    } catch (e) {
+      flash({ type: 'error', text: `批量导出失败：${e instanceof Error ? e.message : '未知错误'}` });
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -385,14 +440,28 @@ const SeismicAnnotationTab: React.FC = () => {
   return (
     <div className="mt-6 bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
       <div className="p-4 border-b border-slate-100">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2 min-w-0">
             <Waves size={18} className="text-oil-red shrink-0" /> 地震数据 · 标注列表
             {projectGroups.length > 0 && (
               <span className="text-sm font-normal text-slate-500">· {projectGroups.length} 个项目</span>
             )}
           </h3>
-          <div className="ml-auto shrink-0">
+          <div className="ml-auto shrink-0 flex items-center gap-3">
+            <PrimaryButton
+              size="sm"
+              icon={batchBusy ? Loader2 : Download}
+              disabled={selectedFiles.size === 0 || batchBusy || loading || files.length === 0}
+              onClick={() => void handleBatchExport()}
+              className={batchBusy ? '[&_svg]:animate-spin' : undefined}
+              title={
+                selectedFiles.size === 0
+                  ? '先勾选要导出的地震数据'
+                  : '把选中的原始地震数据文件打包为 ZIP 下载'
+              }
+            >
+              {batchBusy ? '打包中…' : `批量导出${selectedFiles.size ? `（${selectedFiles.size}）` : ''}`}
+            </PrimaryButton>
             <button
               type="button"
               onClick={() => setTick((t) => t + 1)}
@@ -403,9 +472,36 @@ const SeismicAnnotationTab: React.FC = () => {
           </div>
         </div>
         <p className="text-xs text-slate-500 mt-1">
-          共 {files.length} 个数据集 · SEG-Y（.sgy / .segy / .seg）点「标注」自动解析后进入剖面工作台；
+          共 {files.length} 个数据集 · SEG-Y（.sgy / .segy / .seg，支持二维单测线或三维数据体）点「标注」自动解析后进入剖面工作台；
           剖面图片（.png / .jpg / .jpeg）进入工作台后先做「二维剖面配准」再标注
         </p>
+        {files.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+            <label className="inline-flex items-center gap-1.5 text-sm text-slate-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                className="h-4 w-4 shrink-0 accent-[#0B5CAD]"
+                checked={allSelected}
+                onChange={toggleAllSeismic}
+                disabled={batchBusy || loading}
+              />
+              全选当前列表
+            </label>
+            <span className="text-xs text-slate-500">
+              已选 {selectedFiles.size} 条 · 导出为 ZIP（保留选中地震数据的原始文件）
+            </span>
+            {selectedFiles.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedFiles(new Set())}
+                disabled={batchBusy}
+                className="text-xs text-oil-red hover:underline disabled:opacity-50"
+              >
+                清空选择
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {msg && (
@@ -451,12 +547,13 @@ const SeismicAnnotationTab: React.FC = () => {
                   <div className="overflow-x-auto">
                     <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
                       <colgroup>
-                        <col style={{ width: '26%' }} />
-                        <col style={{ width: '8%' }} />
-                        <col style={{ width: '10%' }} />
-                        <col style={{ width: '14%' }} />
+                        <col style={{ width: '24%' }} />
+                        <col style={{ width: '7%' }} />
+                        <col style={{ width: '9%' }} />
                         <col style={{ width: '12%' }} />
-                        <col style={{ width: '30%' }} />
+                        <col style={{ width: '11%' }} />
+                        <col style={{ width: '29%' }} />
+                        <col style={{ width: '8%' }} />
                       </colgroup>
                       <thead className="bg-slate-50 text-slate-500 font-medium">
                         <tr>
@@ -466,6 +563,7 @@ const SeismicAnnotationTab: React.FC = () => {
                           <th className="px-6 py-3">创建日期</th>
                           <th className="px-6 py-3">状态</th>
                           <th className="px-6 py-3">操作</th>
+                          <th className="px-6 py-3">选择</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -593,6 +691,16 @@ const SeismicAnnotationTab: React.FC = () => {
                                   </button>
                                 </div>
                               </td>
+                              <td className="px-6 py-4">
+                                <input
+                                  type="checkbox"
+                                  className="h-4 w-4 shrink-0 accent-[#0B5CAD] disabled:opacity-40"
+                                  checked={selectedFiles.has(f.filename)}
+                                  onChange={() => toggleSeismicFile(f.filename)}
+                                  disabled={batchBusy}
+                                  aria-label={`选择地震数据 ${f.filename}`}
+                                />
+                              </td>
                             </tr>
                           );
                         })}
@@ -608,7 +716,7 @@ const SeismicAnnotationTab: React.FC = () => {
         <div className="p-12 text-center text-slate-400">
           <Waves size={40} className="mx-auto mb-3 text-slate-300" />
           <p>暂无可标注的地震数据</p>
-          <p className="text-xs mt-1">请先在「数据与样本管理 → 地震数据」导入 .sgy / .segy 体数据或 .png / .jpg 剖面图片</p>
+          <p className="text-xs mt-1">请先在「数据与样本管理 → 地震数据」导入二维 / 三维 SEG-Y（.sgy / .segy / .seg）或剖面图片（.png / .jpg / .jpeg）</p>
         </div>
       )}
 

@@ -26,6 +26,8 @@ export interface SlicePairOut {
   source?: string;
   sourceFormat?: 'segy' | 'image';
   section?: SectionSel;
+  /** 二维无 Inline/Crossline 道头（v5+）：剖面横轴为道号，列表/预览不按 Inline/Xline 命名 */
+  traceOrdered?: boolean;
   width?: number;
   height?: number;
   /** 坐标尺度摘要（v2+ 才有；v1 旧文件无 scale） */
@@ -72,6 +74,7 @@ export const pairSliceExports = (
         item.source = m.source;
         item.sourceFormat = m.sourceFormat;
         item.section = m.section;
+        item.traceOrdered = m.traceOrdered === true;
         item.width = Number(m.width);
         item.height = Number(m.height);
         // v2 直接读 metadata.scale；v1 旧文件按端点值现算同一尺度（与预览尺标一致）

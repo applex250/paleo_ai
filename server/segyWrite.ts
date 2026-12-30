@@ -2,6 +2,8 @@
 // 数据来自 CubeReader 的原始剖面（raw 振幅），不是浏览器展示用的 int16 量化/裁剪结果；
 // 每道 240 B 道头 + 每样值 4 B，道头标准位置：Inline 189–192、Crossline 193–196（big-endian int32），
 // 采样数 115–116，采样间隔 117–118（μs），延迟记录时间 109–110（ms）。
+// 无 Inline/Crossline 道头的二维单测线（CubeMeta.traceOrdered）不伪造线号：IL/XL 清零、只按物理道序；
+// 有真实线号的二维/三维剖面仍按真实线号写道头。
 // 仅写单条 2D 剖面（il / xl / 任意折线），不是整个三维数据体。
 import type { CubeReader } from './segyCore';
 
@@ -146,6 +148,7 @@ export const buildSectionSegy = (reader: CubeReader, sel: SegySel, sourceName: s
   const meta = reader.meta;
   const dtUs = Math.max(1, Math.round(meta.dtMs * 1000));
   const t0Ms = Math.round(meta.samplesMs[0] ?? meta.t0Ms);
+  const traceOrdered = meta.traceOrdered === true;
   if (sel.kind === 'path') {
     const { section, cols: pathCols } = reader.pathSection(sel.points);
     const pathText = sel.points.map((p) => `${p[0]},${p[1]}`).join('; ');
@@ -167,6 +170,22 @@ export const buildSectionSegy = (reader: CubeReader, sel: SegySel, sourceName: s
   }
   if (sel.kind === 'il') {
     const section = reader.inlineSection(sel.pos);
+    if (traceOrdered) {
+      // 无真实线号：不要用内部虚拟的 ilines=[1]/xlines=[1..N] 伪造 Inline/Crossline 道头。
+      // 导出 SEG-Y 仅按物理道序承载数据，JSON 侧同样按道号（traceOrdered）对齐。
+      return buildSegySectionBuffer({
+        sourceName,
+        sectionLabel: '2D TRACE-ORDERED PROFILE',
+        data: section.data,
+        rows: section.rows,
+        cols: section.cols,
+        inlineNo: new Array<number>(section.cols).fill(0),
+        crosslineNo: new Array<number>(section.cols).fill(0),
+        sampleIntervalUs: dtUs,
+        t0Ms,
+        notes: ['2D TRACE-ORDERED: NO INLINE/CROSSLINE HEADERS (189-196 ZERO); TRACES IN PHYSICAL ORDER'],
+      });
+    }
     const xlines = meta.xlines;
     const span = xlines[xlines.length - 1] - xlines[0];
     const step = section.cols > 1 ? span / (section.cols - 1) : 0;
@@ -186,6 +205,20 @@ export const buildSectionSegy = (reader: CubeReader, sel: SegySel, sourceName: s
     });
   }
   const section = reader.xlineSection(sel.pos);
+  if (traceOrdered) {
+    return buildSegySectionBuffer({
+      sourceName,
+      sectionLabel: '2D TRACE-ORDERED PROFILE',
+      data: section.data,
+      rows: section.rows,
+      cols: section.cols,
+      inlineNo: new Array<number>(section.cols).fill(0),
+      crosslineNo: new Array<number>(section.cols).fill(0),
+      sampleIntervalUs: dtUs,
+      t0Ms,
+      notes: ['2D TRACE-ORDERED: NO INLINE/CROSSLINE HEADERS (189-196 ZERO); TRACES IN PHYSICAL ORDER'],
+    });
+  }
   const ilines = meta.ilines;
   const span = ilines[ilines.length - 1] - ilines[0];
   const step = section.cols > 1 ? span / (section.cols - 1) : 0;

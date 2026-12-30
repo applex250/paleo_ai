@@ -8,8 +8,14 @@ import {
   Image as ImageIcon, LayoutGrid, Loader2, RefreshCw, Trash2,
 } from 'lucide-react';
 import { useProjects } from '../../components/ProjectContext';
-import { SecondaryButton } from '../../components/ui/OilUI';
-import { deleteSliceFile, listSliceExports, sliceFileUrl, type SliceExportPair } from '../../services/seismic';
+import { PrimaryButton, SecondaryButton } from '../../components/ui/OilUI';
+import {
+  deleteSliceFile,
+  downloadSliceExportsZip,
+  listSliceExports,
+  sliceFileUrl,
+  type SliceExportPair,
+} from '../../services/seismic';
 import { sectionTitle } from '../annoGeoJson';
 import SliceExportViewer from './SliceExportViewer';
 
@@ -36,6 +42,8 @@ const SliceExportTab: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
   const [previewing, setPreviewing] = useState<SliceExportPair | null>(null);
   const [tick, setTick] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
   const { selectedProject } = useProjects();
 
   const flash = (m: Msg): void => {
@@ -60,6 +68,16 @@ const SliceExportTab: React.FC = () => {
     };
   }, [load, tick]);
 
+  // 刷新/切换项目/删除后，清掉已不在列表里的选择
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(pairs.map((p) => p.name));
+      const next = new Set(Array.from(prev).filter((name) => valid.has(name)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [pairs]);
+
   const handleDelete = async (): Promise<void> => {
     const p = deleteTarget;
     if (!p || deleting) return;
@@ -77,6 +95,50 @@ const SliceExportTab: React.FC = () => {
       setTick((t) => t + 1);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const toggleOne = (name: string): void => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const allSelected = pairs.length > 0 && selected.size === pairs.length;
+  const toggleAll = (): void => {
+    setSelected(allSelected ? new Set() : new Set(pairs.map((p) => p.name)));
+  };
+
+  const handleBatchExport = async (): Promise<void> => {
+    if (batchBusy || selected.size === 0) return;
+    const names = pairs.filter((p) => selected.has(p.name)).map((p) => p.name);
+    setBatchBusy(true);
+    try {
+      const r = await downloadSliceExportsZip(names);
+      if (!r.ok || !r.blob) {
+        flash({ type: 'error', text: `批量导出失败：${r.error ?? '未知错误'}` });
+        return;
+      }
+      const url = URL.createObjectURL(r.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = r.filename ?? 'seismic-annotation-results.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      flash({
+        type: 'success',
+        text: `已导出 ${r.count ?? names.length} 条结果（PNG + JSON + 可用 SEG-Y）`,
+      });
+      setSelected(new Set());
+    } catch (e) {
+      flash({ type: 'error', text: `批量导出失败：${e instanceof Error ? e.message : '未知错误'}` });
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -110,7 +172,21 @@ const SliceExportTab: React.FC = () => {
               <span className="text-sm font-normal text-slate-500">· {groups.length} 个项目</span>
             )}
           </h3>
-          <div className="ml-auto shrink-0">
+          <div className="ml-auto shrink-0 flex items-center gap-3">
+            <PrimaryButton
+              size="sm"
+              icon={batchBusy ? Loader2 : Download}
+              disabled={selected.size === 0 || batchBusy || loading}
+              onClick={() => void handleBatchExport()}
+              className={batchBusy ? '[&_svg]:animate-spin' : undefined}
+              title={
+                selected.size === 0
+                  ? '先勾选要导出的结果'
+                  : '把选中的结果打包为 ZIP 下载（每条含 PNG、JSON，有 SEG-Y 时一并打包）'
+              }
+            >
+              {batchBusy ? '打包中…' : `批量导出${selected.size ? `（${selected.size}）` : ''}`}
+            </PrimaryButton>
             <button
               type="button"
               onClick={() => setTick((t) => t + 1)}
@@ -125,6 +201,33 @@ const SliceExportTab: React.FC = () => {
           可直接用于模型训练）{pairs.some((p) => p.sgy) ? ' + 2D 剖面 SEG-Y（原始振幅）' : ''} ·
           在地震标注工作台点「导出标注数据」生成，同一剖面再次导出即覆盖
         </p>
+        {pairs.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+            <label className="inline-flex items-center gap-1.5 text-sm text-slate-600 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                className="h-4 w-4 shrink-0 accent-[#0B5CAD]"
+                checked={allSelected}
+                onChange={toggleAll}
+                disabled={batchBusy || loading}
+              />
+              全选当前列表
+            </label>
+            <span className="text-xs text-slate-500">
+              已选 {selected.size} 条 · 每条结果导出为独立文件夹（PNG + JSON，有 SEG-Y 时一并打包）
+            </span>
+            {selected.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelected(new Set())}
+                disabled={batchBusy}
+                className="text-xs text-oil-red hover:underline disabled:opacity-50"
+              >
+                清空选择
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {msg && (
@@ -168,14 +271,15 @@ const SliceExportTab: React.FC = () => {
                 </button>
                 {!collapsed && (
                   <div className="overflow-x-auto">
-                    <table className="table-fixed w-full min-w-[1240px] text-left text-sm">
+                    <table className="table-fixed w-full min-w-[1340px] text-left text-sm">
                       <colgroup>
-                        <col style={{ width: '24%' }} />
-                        <col style={{ width: '21%' }} />
-                        <col style={{ width: '11%' }} />
-                        <col style={{ width: '12%' }} />
+                        <col style={{ width: '19%' }} />
+                        <col style={{ width: '17%' }} />
+                        <col style={{ width: '8%' }} />
                         <col style={{ width: '10%' }} />
-                        <col style={{ width: '22%' }} />
+                        <col style={{ width: '10%' }} />
+                        <col style={{ width: '28%' }} />
+                        <col style={{ width: '8%' }} />
                       </colgroup>
                       <thead className="bg-slate-50 text-slate-500 font-medium">
                         <tr>
@@ -185,6 +289,7 @@ const SliceExportTab: React.FC = () => {
                           <th className="px-6 py-3">尺寸</th>
                           <th className="px-6 py-3">导出时间</th>
                           <th className="px-6 py-3">操作</th>
+                          <th className="px-6 py-3">选择</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -201,7 +306,7 @@ const SliceExportTab: React.FC = () => {
                                 <div className="min-w-0">
                                   <div className="truncate" title={p.source}>{p.source}</div>
                                   <div className="text-xs text-slate-400">
-                                    {sectionTitle(p.section)} · {p.sourceFormat === 'image' ? '图片剖面' : 'SEG-Y'}
+                                    {sectionTitle(p.section, p.traceOrdered === true)} · {p.sourceFormat === 'image' ? '图片剖面' : 'SEG-Y'}
                                   </div>
                                 </div>
                               ) : (
@@ -275,6 +380,16 @@ const SliceExportTab: React.FC = () => {
                                   <Trash2 size={14} /> 删除
                                 </button>
                               </div>
+                            </td>
+                            <td className="px-6 py-4">
+                              <input
+                                type="checkbox"
+                                className="h-4 w-4 shrink-0 accent-[#0B5CAD]"
+                                checked={selected.has(p.name)}
+                                onChange={() => toggleOne(p.name)}
+                                disabled={batchBusy}
+                                aria-label={`选择结果 ${p.name}`}
+                              />
                             </td>
                           </tr>
                         ))}

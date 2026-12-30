@@ -8,9 +8,10 @@ import { makePanelGeom, niceTicks, sectionKey } from './geo';
 import type { ImageRegistration } from '../shared/seismicImage';
 import type { SectionSel, SeismicAnnotation, SeismicPanelData } from './types';
 
-/** v4：在 v3（配对 2D 剖面 SEG-Y）基础上补 metadata.sgyInfo（SEG-Y 头格式/道采样索引对齐/各道线号）；
- *  图片剖面无原始地震道，不生成 .sgy。v1/v2/v3 字段全部保留，旧文件仍可读。 */
-export const SLICE_EXPORT_VERSION = 4;
+/** v5：在 v4（sgyInfo）基础上补二维无道头时的 traceOrdered 语义：
+ *  JSON 横轴=道号，配对 SEG-Y 的 IL/XL 线号字段清零、仅按 trace 顺序对齐；
+ *  有 Inline/Crossline 的二维线与三维剖面仍按真实线号写入道头。v1-v4 全部保留，旧文件仍可读。 */
+export const SLICE_EXPORT_VERSION = 5;
 
 export type ExportCoord = [number, number];
 
@@ -83,6 +84,13 @@ export interface SliceExportSegyInfo {
   byteOrder: 'big-endian';
   formatCode: 1;
   sampleFormat: '4-byte IBM float';
+  /** 来源是否为无可用 Inline/Crossline 的二维单测线（traceOrdered） */
+  traceOrdered: boolean;
+  /**
+   * 道头线号模式：actual=IL/XL 写入真实线号（path 为取整后的插值线号）；
+   * zero=无真实线号，IL/XL（189–196）清零，JSON 与 SEG-Y 仅按道序对齐。
+   */
+  lineHeaderMode: 'actual' | 'zero';
   /** 道数 = metadata.dataCols = SEG-Y trace 数 */
   traces: number;
   /** 每道采样数 = metadata.dataRows = SEG-Y samples/trace */
@@ -112,11 +120,15 @@ export interface SliceExportSegyInfo {
   /**
    * 每道（0-based 道序号对应）Inline / Xline 精确值：
    * il/xl 为线号（整数）；path 为插值后的分数线号（与 pathColumns 相同）。
+   * traceOrdered=true（lineHeaderMode=zero）时省略——二维无道头，不能把虚拟道序当线号。
    * 道头写入 int32 时非整数按四舍五入，见 traceHeaderRounding。
    */
   traceColumns?: ExportPathColumns;
-  /** 道头线号写值方式：il/xl 整数为 exact；path 分数线号四舍五入为 nearest */
-  traceHeaderRounding: 'exact' | 'nearest';
+  /**
+   * 道头线号写值方式：il/xl 整数为 exact；path 分数线号四舍五入为 nearest；
+   * traceOrdered（lineHeaderMode=zero）为 none（不写线号）。
+   */
+  traceHeaderRounding: 'exact' | 'nearest' | 'none';
 }
 
 /** 图片剖面：配准记录 + 原图像素 → 线号/TWT 的仿射（裁切与缩放的完整溯源）。 */
@@ -152,6 +164,11 @@ export interface SliceExportMetadata {
   scale: ExportScale;
   /** 任意测线剖面：逐道 (Inline, Xline)；il/xl 剖面由 traceAxis 直接给出线号 */
   pathColumns?: ExportPathColumns;
+  /**
+   * 仅 SEG-Y 来源：无可用 Inline/Crossline 道头的二维单测线。
+   * true 时 traceAxis/scale.x 是物理道号（1..N），配对 SEG-Y 的 IL/XL 清零、按道序对应。
+   */
+  traceOrdered?: boolean;
   /** 图片剖面：配准记录与原图像素映射（裁切范围、标定点、原图尺寸） */
   registration?: ExportRegistration;
   /** 配对的 2D 剖面 SEG-Y 文件名（仅 SEG-Y 来源剖面；图片剖面无原始地震道，无此字段） */
@@ -184,6 +201,12 @@ const PIXEL_COORD_NOTE =
   '任意测线剖面（section.kind=path）的横轴值即道序号，四舍五入后取 pathColumns.inline/xline 的' +
   '下标即可还原该道的实际 (Inline, Xline)；图片剖面用 registration.imagePixelToTrace/Twt' +
   '把原图像素换成线号/TWT。';
+
+/** 二维无 Inline/Crossline 道头时的额外坐标说明（v5+）。 */
+const TRACE_ORDERED_NOTE =
+  '本剖面为无 Inline/Crossline 道头的二维单测线：traceAxis/scale.x 是物理道号（1..N），' +
+  'sectionCoords[][0] 即道号；配对 SEG-Y 按 trace 顺序一一对应，道头 189–196 的 Inline/Crossline ' +
+  '字段清零，不能按 Inline/Xline 解读。';
 
 /** 6 位小数取整：尺度参数可读又不丢精度。 */
 const r6 = (v: number): number => Math.round(v * 1e6) / 1e6;
@@ -226,10 +249,11 @@ export const buildExportScale = (
   panel: Pick<SeismicPanelData, 'rows' | 'cols' | 'traceAxis' | 'yAxis'>,
   width: number,
   height: number,
+  traceOrdered = false,
 ): ExportScale => {
   const x = axisScale(
-    traceAxisLabel(sel),
-    sel.kind === 'path' ? '道' : '线号',
+    traceAxisLabel(sel, traceOrdered),
+    traceOrdered || sel.kind === 'path' ? '道' : '线号',
     panel.traceAxis[0],
     panel.traceAxis[1],
     width,
@@ -286,12 +310,16 @@ export const buildSegyInfo = (
   sel: SectionSel,
   panel: Pick<SeismicPanelData, 'rows' | 'cols' | 'traceAxis' | 'yAxis'>,
   pathColumns?: ExportPathColumns,
+  traceOrdered = false,
 ): SliceExportSegyInfo => {
   const cols = Math.max(1, panel.cols);
   const traceSpan = panel.traceAxis[1] - panel.traceAxis[0];
   const traceStep = cols > 1 ? traceSpan / (cols - 1) : 0;
   let traceColumns: ExportPathColumns | undefined;
-  if (sel.kind === 'path') {
+  if (traceOrdered) {
+    // 无真实线号：不输出 traceColumns，配对 SEG-Y 的 IL/XL 道头由写出器清零
+    traceColumns = undefined;
+  } else if (sel.kind === 'path') {
     // path 的 sectionCoords x 是道序号（列索引）；实际 Inline/Xline 看 pathColumns
     if (pathColumns) {
       traceColumns = { inline: [...pathColumns.inline], xline: [...pathColumns.xline] };
@@ -312,6 +340,8 @@ export const buildSegyInfo = (
     byteOrder: 'big-endian',
     formatCode: 1,
     sampleFormat: '4-byte IBM float',
+    traceOrdered,
+    lineHeaderMode: traceOrdered ? 'zero' : 'actual',
     traces: cols,
     samplesPerTrace: panel.rows,
     sampleIntervalUs: Math.max(1, Math.round(Math.abs(msStep) * 1000)),
@@ -325,11 +355,12 @@ export const buildSegyInfo = (
     },
     traceIndexBase: 0,
     sampleIndexBase: 0,
-    traceIndexFormula:
-      'il/xl: (traceX - traceAxis[0]) / scale.x.perDataStep; path: traceX (0-based column index)',
+    traceIndexFormula: traceOrdered
+      ? 'traceOrdered: (traceX - traceAxis[0]) / scale.x.perDataStep (traceX = 1-based trace number)'
+      : 'il/xl: (traceX - traceAxis[0]) / scale.x.perDataStep; path: traceX (0-based column index)',
     sampleIndexFormula: '(twt - yAxis[0]) / scale.sampleIntervalMs',
     ...(traceColumns ? { traceColumns } : {}),
-    traceHeaderRounding: sel.kind === 'path' || !allIntegral ? 'nearest' : 'exact',
+    traceHeaderRounding: traceOrdered ? 'none' : sel.kind === 'path' || !allIntegral ? 'nearest' : 'exact',
   };
 };
 
@@ -348,12 +379,14 @@ export const sectionSlug = (sel: SectionSel): string =>
 export const exportBaseName = (sourceFilename: string, sel: SectionSel): string =>
   `${sourceFilename.replace(/\.[^.]+$/, '')}__${sectionSlug(sel)}`;
 
-export const traceAxisLabel = (sel: SectionSel): string =>
-  sel.kind === 'il' ? 'Xline' : sel.kind === 'xl' ? 'Inline' : '道序号';
+export const traceAxisLabel = (sel: SectionSel, traceOrdered = false): string =>
+  traceOrdered ? '道号' : sel.kind === 'il' ? 'Xline' : sel.kind === 'xl' ? 'Inline' : '道序号';
 
 /** 剖面人类可读名：Inline 1500 / Xline 2300 / 任意测线（N 路径点）。 */
-export const sectionTitle = (sel: SectionSel): string =>
-  sel.kind === 'path'
+export const sectionTitle = (sel: SectionSel, traceOrdered = false): string =>
+  traceOrdered
+    ? '二维单测线（道序）'
+    : sel.kind === 'path'
     ? `任意测线（${sel.points.length} 路径点）`
     : sel.kind === 'il'
       ? `Inline ${sel.pos}`
@@ -474,6 +507,8 @@ export interface BuildSliceExportInput {
   registration?: ImageRegistration;
   /** 配对的 2D 剖面 SEG-Y 文件名（仅 SEG-Y 来源剖面） */
   sgy?: string;
+  /** 二维单测线无可用 Inline/Crossline 道头（来源由 X-Trace-Ordered 头或调用方传入） */
+  traceOrdered?: boolean;
   render: string;
   now?: Date;
 }
@@ -481,6 +516,9 @@ export interface BuildSliceExportInput {
 /** 构建一对导出的 JSON（FeatureCollection + metadata）。 */
 export const buildSliceExportJson = (input: BuildSliceExportInput): SliceExportJson => {
   const { source, sourceFormat, sel, panel, annotations, imageName, render } = input;
+  // path 剖面总是按道序号 + pathColumns 对齐；traceOrdered 仅用于 il/xl 单测线剖面
+  const traceOrdered =
+    sourceFormat === 'segy' && sel.kind !== 'path' && input.traceOrdered === true;
   const width = input.imageSize?.width ?? panel.cols;
   const height = input.imageSize?.height ?? panel.rows;
   const key = sectionKey(sel);
@@ -511,15 +549,16 @@ export const buildSliceExportJson = (input: BuildSliceExportInput): SliceExportJ
       dataRows: panel.rows,
       traceAxis: [panel.traceAxis[0], panel.traceAxis[1]],
       yAxis: [panel.yAxis[0], panel.yAxis[1]],
-      traceAxisLabel: traceAxisLabel(sel),
+      traceAxisLabel: traceAxisLabel(sel, traceOrdered),
       yAxisLabel: 'TWT (ms)',
-      scale: buildExportScale(sel, panel, width, height),
+      scale: buildExportScale(sel, panel, width, height, traceOrdered),
       ...(input.pathColumns ? { pathColumns: input.pathColumns } : {}),
+      ...(sourceFormat === 'segy' ? { traceOrdered } : {}),
       ...(input.registration ? { registration: registrationToExport(input.registration) } : {}),
       ...(input.sgy
-        ? { sgy: input.sgy, sgyInfo: buildSegyInfo(sel, panel, input.pathColumns) }
+        ? { sgy: input.sgy, sgyInfo: buildSegyInfo(sel, panel, input.pathColumns, traceOrdered) }
         : {}),
-      pixelCoord: PIXEL_COORD_NOTE,
+      pixelCoord: traceOrdered ? PIXEL_COORD_NOTE + TRACE_ORDERED_NOTE : PIXEL_COORD_NOTE,
       render,
       counts: { total: features.length, confirmed, draft: features.length - confirmed, byKind },
       exportedAt: (input.now ?? new Date()).toISOString(),
@@ -566,6 +605,7 @@ export const resolveExportScale = (m: SliceExportMetadata): ExportScale | null =
     },
     Number(m.width),
     Number(m.height),
+    Boolean(m.traceOrdered),
   );
 };
 

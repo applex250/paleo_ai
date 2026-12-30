@@ -30,6 +30,8 @@ import { CubeReader, SegyError, cubeMetaReady } from './segyCore';
 import { computeAttr, isAttrName } from './seismicAttr';
 import { runKmeans, runParse, type KmeansSpec } from './seismicCube';
 import { buildSectionSegy } from './segyWrite';
+import { sendZipDownload } from './zipDownload';
+import type { ZipSource } from './zipWrite';
 import { pairSliceExports } from './sliceExports';
 import { checkSeismicFacets } from '../shared/seismicFacets';
 import { isImageExt, validateImageRegistration, type ImageRegistration } from '../shared/seismicImage';
@@ -506,6 +508,72 @@ export const seismicRouter = (): express.Router => {
     return res.json({ pairs });
   });
 
+  // POST /exports/zip {names: [结果基名]} —— 多选结果打包下载：
+  // 每条结果一个文件夹（<基名>/<基名>.png、.json、存在则 .sgy）；ZIP store 流式输出，
+  // 不把整个压缩包/大文件载入内存。逐文件按 qiepian 的 scope 校验，文件缺失/无权返回明确错误。
+  const BATCH_EXPORT_MAX_GROUPS = 200;
+  router.post('/exports/zip', async (req, res) => {
+    const body = req.body as { names?: unknown } | null;
+    const raw = body?.names;
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return res.status(400).json({ error: '请选择要导出的标注结果' });
+    }
+    if (raw.length > BATCH_EXPORT_MAX_GROUPS) {
+      return res.status(400).json({ error: `一次最多导出 ${BATCH_EXPORT_MAX_GROUPS} 条结果，请分批选择` });
+    }
+    const names: string[] = [];
+    for (const v of raw) {
+      if (typeof v !== 'string') return res.status(400).json({ error: '结果名称格式错误' });
+      const n = v.trim();
+      if (
+        !n ||
+        n.length > 240 ||
+        n !== path.basename(n) ||
+        n.includes('..') ||
+        n.includes('/') ||
+        n.includes('\\') ||
+        n.includes('\0')
+      ) {
+        return res.status(400).json({ error: '结果名称格式错误' });
+      }
+      if (!names.includes(n)) names.push(n);
+    }
+    if (names.length === 0) return res.status(400).json({ error: '请选择要导出的标注结果' });
+
+    const dir = path.join(DATA_DIR, 'qiepian');
+    const scope = toDanjingAccessScope(resolveProjectScope(req.user!.id));
+    const sources: ZipSource[] = [];
+    for (const base of names) {
+      for (const [ext, required] of [
+        ['.png', true],
+        ['.json', true],
+        ['.sgy', false],
+      ] as const) {
+        const filename = `${base}${ext}`;
+        const found = findFileDatasetScoped('qiepian', filename, scope);
+        if (!found) {
+          if (required) return res.status(404).json({ error: '部分结果不存在或无权访问' });
+          continue;
+        }
+        const safe = path.basename(found);
+        if (!safe || safe !== found || safe.includes('..')) {
+          return res.status(400).json({ error: '非法结果文件名' });
+        }
+        const fp = path.join(dir, safe);
+        if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+          return res.status(404).json({ error: `结果文件不存在：${safe}` });
+        }
+        sources.push({ name: `${base}/${filename}`, filePath: fp });
+      }
+    }
+
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const zipName = `seismic-annotation-results-${stamp}.zip`;
+    await sendZipDownload(res, sources, { zipName, count: names.length });
+  });
+
   // GET /info?name= —— 几何信息（三维视图初始化）
   router.get('/info', (req, res) => {
     const name = String(req.query.name ?? '');
@@ -528,6 +596,9 @@ export const seismicRouter = (): express.Router => {
       scatter: Boolean(meta.scatter),
       n_traces: meta.nTraces,
       format: meta.formatName,
+      // 单测线二维：有 Inline/Crossline 时 nIl 或 nXl 为 1；无道头回退时 traceOrdered=true
+      dimension: (meta.dimension ?? (meta.nIl === 1 || meta.nXl === 1 ? '2d' : '3d')) as '2d' | '3d',
+      traceOrdered: Boolean(meta.traceOrdered),
     });
   });
 
@@ -569,6 +640,8 @@ export const seismicRouter = (): express.Router => {
           'X-Pos': String(sel.pos),
           'X-Attr': attr,
           'X-Signed': out.signed ? '1' : '0',
+          // 无 Inline/Crossline 道头的二维单测线：横向是道号，导出 JSON 也按此语义
+          'X-Trace-Ordered': reader.meta.traceOrdered ? '1' : '0',
           'X-Trace-Axis': `${axis0},${axis1}`,
           'X-Time-Axis': `${g(t0)},${g(t1)}`,
         },

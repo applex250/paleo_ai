@@ -15,6 +15,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiFetch } from '../services/http';
+import { downloadDatasetBatchZip } from '../services/datasetExport';
 import { useProjects } from '../components/ProjectContext';
 import {
   lockAnnotation,
@@ -68,6 +69,8 @@ const Annotation: React.FC = () => {
   const [ruleSubPhaseCount, setRuleSubPhaseCount] = useState(0);
   const [ruleMicroPhaseCount, setRuleMicroPhaseCount] = useState(0);
   const [importingRules, setImportingRules] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
   const rulesFileInputRef = useRef<HTMLInputElement>(null);
 
   const editorRef = useRef<WellLogEditorHandle>(null);
@@ -122,6 +125,18 @@ const Annotation: React.FC = () => {
     fetchFiles();
     void loadMicroPhaseRules();
   }, [fetchFiles, loadMicroPhaseRules]);
+
+  // 刷新/切换项目后清掉已不在列表中的勾选
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(
+        files.map((f) => f.id).filter((id): id is number => typeof id === 'number'),
+      );
+      const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [files]);
 
   const flash = (m: Msg) => {
     setMsg(m);
@@ -259,6 +274,65 @@ const Annotation: React.FC = () => {
       URL.revokeObjectURL(a.href);
     } catch {
       flash({ type: 'error', text: '导出失败' });
+    }
+  };
+
+  const toggleDataset = (id: number): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allSelected =
+    files.length > 0 &&
+    files.every((f) => typeof f.id === 'number' && selectedIds.has(f.id));
+  const toggleAllDatasets = (): void => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+      return;
+    }
+    setSelectedIds(
+      new Set(
+        files
+          .map((f) => f.id)
+          .filter((id): id is number => typeof id === 'number'),
+      ),
+    );
+  };
+
+  const handleBatchExportDatasets = async (): Promise<void> => {
+    if (batchBusy || selectedIds.size === 0) return;
+    const ids = files
+      .map((f) => f.id)
+      .filter((id): id is number => typeof id === 'number' && selectedIds.has(id));
+    if (ids.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const r = await downloadDatasetBatchZip({ key: 'danjing', ids });
+      if (!r.ok || !r.blob) {
+        flash({ type: 'error', text: `批量导出失败：${r.error ?? '未知错误'}` });
+        return;
+      }
+      const url = URL.createObjectURL(r.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = r.filename ?? 'danjing-export.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      flash({
+        type: 'success',
+        text: `已导出 ${r.count ?? ids.length} 条单井数据（ZIP，xlsx 原文件）`,
+      });
+      setSelectedIds(new Set());
+    } catch (e) {
+      flash({ type: 'error', text: `批量导出失败：${e instanceof Error ? e.message : '未知错误'}` });
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -524,14 +598,28 @@ const Annotation: React.FC = () => {
       {activeType === '地震数据标注结果' ? null : activeType === '单井数据' ? (
       <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
         <div className="p-4 border-b border-slate-100">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h3 className="font-bold text-slate-800 text-lg flex items-center gap-2 min-w-0">
               <Activity size={18} className="text-oil-red shrink-0" /> 单井数据 · 标注列表
               <span className="text-sm font-normal text-slate-500">
                 · {selectedProject ?? '全部项目'}
               </span>
             </h3>
-            <div className="ml-auto shrink-0">
+            <div className="ml-auto shrink-0 flex flex-wrap items-center justify-end gap-3">
+            <PrimaryButton
+              size="sm"
+              icon={batchBusy ? Loader2 : Download}
+              disabled={selectedIds.size === 0 || batchBusy || loading || files.length === 0}
+              onClick={() => void handleBatchExportDatasets()}
+              className={batchBusy ? '[&_svg]:animate-spin' : undefined}
+              title={
+                selectedIds.size === 0
+                  ? '先勾选要导出的单井数据'
+                  : '把选中的单井数据（xlsx 原文件）打包为 ZIP 下载'
+              }
+            >
+              {batchBusy ? '打包中…' : `批量导出${selectedIds.size ? `（${selectedIds.size}）` : ''}`}
+            </PrimaryButton>
             <button
               type="button"
               disabled={importingRules}
@@ -564,6 +652,33 @@ const Annotation: React.FC = () => {
           <p className="text-xs text-slate-400 mt-0.5">
             规则表：首个工作表按列导入；每列第 1 行亚相名，第 2 行起为该亚相微相。编辑微相时按区间中心深度所在亚相推荐。
           </p>
+          {files.length > 0 && (
+            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+              <label className="inline-flex items-center gap-1.5 text-sm text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 shrink-0 accent-[#0B5CAD]"
+                  checked={allSelected}
+                  onChange={toggleAllDatasets}
+                  disabled={batchBusy || loading}
+                />
+                全选当前列表
+              </label>
+              <span className="text-xs text-slate-500">
+                已选 {selectedIds.size} 条 · 导出为 ZIP（保留选中单井数据的 .xlsx 原文件）
+              </span>
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  disabled={batchBusy}
+                  className="text-xs text-oil-red hover:underline disabled:opacity-50"
+                >
+                  清空选择
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {msg && (
@@ -588,13 +703,14 @@ const Annotation: React.FC = () => {
           <div className="overflow-x-auto">
             <table className="table-fixed w-full min-w-[1100px] text-left text-sm">
               <colgroup>
-                <col style={{ width: '24%' }} />
-                <col style={{ width: '7%' }} />
-                <col style={{ width: '12%' }} />
-                <col style={{ width: '9%' }} />
+                <col style={{ width: '22%' }} />
+                <col style={{ width: '6%' }} />
                 <col style={{ width: '11%' }} />
+                <col style={{ width: '8%' }} />
                 <col style={{ width: '10%' }} />
+                <col style={{ width: '8%' }} />
                 <col style={{ width: '27%' }} />
+                <col style={{ width: '8%' }} />
               </colgroup>
               <thead className="bg-slate-50 text-slate-500 font-medium">
                 <tr>
@@ -605,6 +721,7 @@ const Annotation: React.FC = () => {
                   <th className="px-6 py-3">所属项目</th>
                   <th className="px-6 py-3">状态</th>
                   <th className="px-6 py-3">操作</th>
+                  <th className="px-6 py-3">选择</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -669,6 +786,18 @@ const Annotation: React.FC = () => {
                           <Trash2 size={14} /> 删除
                         </button>
                       </div>
+                    </td>
+                    <td className="px-6 py-4">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 shrink-0 accent-[#0B5CAD] disabled:opacity-40"
+                        checked={typeof d.id === 'number' && selectedIds.has(d.id)}
+                        onChange={() => {
+                          if (typeof d.id === 'number') toggleDataset(d.id);
+                        }}
+                        disabled={batchBusy || typeof d.id !== 'number'}
+                        aria-label={`选择单井数据 ${d.name}${typeof d.id === 'number' ? `（${d.id}）` : ''}`}
+                      />
                     </td>
                   </tr>
                 ))}

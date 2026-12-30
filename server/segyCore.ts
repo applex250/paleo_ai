@@ -261,6 +261,16 @@ export interface CubeMeta {
   xlByte: number;
   nTraces: number;
   scatter: boolean; // 散布回退（缺道补零）
+  /**
+   * 二维单测线（nIl === 1 或 nXl === 1，含无 Inline/Crossline 道头时的道序回退）。
+   * 旧缓存没有该字段，调用方需按 nIl/nXl 兜底判断。
+   */
+  dimension?: '2d' | '3d';
+  /**
+   * 道头缺少可用的 Inline/Crossline 时的二维回退：横向坐标是道序号（1..nTraces），
+   * 内部用虚拟 ilines=[1]、xlines=[1..nTraces] 存放，不代表真实线号。
+   */
+  traceOrdered?: boolean;
 }
 
 export const CUBE_FILE = 'cube.f32';
@@ -402,7 +412,8 @@ export const buildCube = (
       onProgress?.((t0 + nT) / h.nTraces * 0.2);
     }
 
-    // 候选评分：第一个构成规整体的；全不规整 → 有效道最多的（散布回退）
+    // 候选评分：第一个构成规整体的；单测线且无可用规整网格 → 按道序回退为二维剖面；
+    // 其余情况 → 有效道最多的（三维散布回退）。
     let geom: Geometry | null = null;
     for (let c = 0; c < cands.length; c++) {
       const g = evalGeometry(
@@ -417,10 +428,28 @@ export const buildCube = (
       }
       if (!geom || g.validCount > geom.validCount) geom = g;
     }
+    const sequential2d = (nTraces: number): Geometry => ({
+      ilines: Int32Array.of(1),
+      xlines: Int32Array.from({ length: nTraces }, (_, i) => i + 1),
+      regular: true,
+      sorting: 'inline',
+      ilByte: 0,
+      xlByte: 0,
+      ii: new Int32Array(nTraces),
+      xi: Int32Array.from({ length: nTraces }, (_, i) => i),
+      validCount: nTraces,
+    });
+    let traceOrdered = false;
     if (!geom || geom.validCount === 0 || geom.ilines.length === 0 || geom.xlines.length === 0) {
-      throw new SegyError(
-        `无法解读 (il,xl) 网格：候选字节位 ${JSON.stringify(IL_XL_CANDIDATES)} 均无有效道`,
-      );
+      // 常见二维 SEG-Y：道头没有 Inline/Crossline（全 0），或只有一条线号、没有道坐标。
+      // 整个文件就是一条二维测线，按物理道序铺成单行剖面，不丢弃重复/无效线号的道。
+      geom = sequential2d(h.nTraces);
+      traceOrdered = true;
+    } else if (!geom.regular && (geom.ilines.length === 1 || geom.xlines.length === 1)) {
+      // 有 Inline/Crossline 但只构成单条线且道数对不上网格（例如整条线复用同一组线号）：
+      // 仍按道序保留全部道，避免散布回退把同格的后续道覆盖掉。
+      geom = sequential2d(h.nTraces);
+      traceOrdered = true;
     }
     const nIl = geom.ilines.length;
     const nXl = geom.xlines.length;
@@ -500,6 +529,8 @@ export const buildCube = (
       xlByte: geom.xlByte,
       nTraces: h.nTraces,
       scatter: !geom.regular,
+      dimension: geom.ilines.length === 1 || geom.xlines.length === 1 ? '2d' : '3d',
+      traceOrdered,
     };
     writeMetaAtomic(cacheDir, meta);
     onProgress?.(1);

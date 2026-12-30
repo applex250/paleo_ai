@@ -1165,6 +1165,18 @@ export const getDanjingFileScoped = (id: number, s: DanjingAccessScope): string 
   return row?.f ?? null;
 };
 
+/** 批量导出单井数据时取友好名与存储文件名（同样按项目成员范围过滤）。 */
+export const getDanjingExportMetaScoped = (
+  id: number,
+  s: DanjingAccessScope,
+): { id: number; name: string; storedFile: string } | null => {
+  const { sql, params } = danjingScopeSql(s);
+  const row = cachedPrepare(
+    `SELECT id, name, stored_file AS storedFile FROM danjing_dataset WHERE id = ?${sql}`,
+  ).get(id, ...params) as { id: number; name: string; storedFile: string } | undefined;
+  return row ? { id: Number(row.id), name: String(row.name), storedFile: String(row.storedFile) } : null;
+};
+
 export const deleteDanjingScoped = (id: number, s: DanjingAccessScope): string | null => {
   const file = getDanjingFileScoped(id, s);
   if (!file) return null; // 不存在或无权 → 调用方返回 404

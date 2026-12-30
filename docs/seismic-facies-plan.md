@@ -46,13 +46,16 @@
 - 字节级语义与源项目一致：卷头字段（3217 dt / 3221 ns / 3225 格式码 / 3505 扩展头）、
   道头 115/117/109/215 兜底、dt 推断规则与 segyio 1.9 对齐（矛盾回退 4000μs）。
 - `ibmToF32`：尾数（24 位整数）× 2^(4E-280)，位运算精确；尾数全 0 → 0（IBM 硬件语义，不复刻 segyio bug）。
-- (il,xl) 字节位候选 [189/193 标准, 9/21, 17/21]：第一个构成规整体的入选；全不规整 → 有效道最多的
-  散布回退（缺道补零，`meta.scatter=true`）。
+- (il,xl) 字节位候选 [189/193 标准, 9/21, 17/21]：第一个构成规整体的入选；多测线缺道 → 有效道最多的
+  散布回退（缺道补零，`meta.scatter=true`）。**二维单测线**：nIl 或 nXl 为 1 即标记
+  `dimension='2d'`；道头没有可用 Inline/Crossline（全 0 或整条线复用同一组线号、道数对不上网格）时
+  按物理道序回退（`traceOrdered=true`，内部存为 1×nTraces，横向道序 1..N，不覆盖重复线号的道）。
 - 两遍按道界对齐分块扫描（A 遍道头探测 / B 遍解码写 cube），不整卷载入内存；`cube.f32`
   形状 [n_il, n_xl, n_samp] 小端 float32，tmp→rename 原子落盘。
 - `CubeReader`：inlineSection/xlineSection/timeSlice/pathSection（双线性，逐段等距铺列仅末段含终点）/
   globalClip（中部 slab ~2M 样点分位裁剪，按 pct 缓存）。
-- 自测：`npm run test:segy`（58 项：IBM 往返、ns 回退、候选探测、散布、双线性、钳边、幂等）。
+- 自测：`npm run test:segy`（87 项：IBM 往返、ns 回退、候选探测、散布、双线性、钳边、幂等，
+  及二维单测线有/无 Inline/Crossline 道头、同线号重复道按道序保留）。
 
 ## 3. 属性计算（server/seismicAttr.ts）
 
@@ -110,6 +113,8 @@ certainty, status, …）+ 索引；写操作走 `enqueue()` 单写者队列。
 - `.sgy/.segy/.seg` 按扩展名在 `/api/datasets/dizhen` 拦截为**流式写盘 + 字节计数**
   （默认上限 `SEGY_MAX_MB=2048`，超限 413 并清理 .part 临时文件）；非 SEG-Y `next()` 走通用 express.raw 路径。
 - 仍登记 `file_dataset(dizhen)`，数据管理页地震数据标签无需改动即可见。
+- 地震数据上传仅接受二维/三维 SEG-Y（`.sgy/.segy/.seg`）与剖面图片（`.png/.jpg/.jpeg`）；
+  「数据与样本管理 → 地震数据」的工具栏下方与导入选项目弹窗中给出可导入类型提示，文件选择器同白名单过滤。
 
 ## 9. 前端结构（seismic/ 模块，仿 welllog/ 自包含布局）
 
@@ -194,7 +199,7 @@ seismic/
 - 训练导出：按源 `training_export.py` 契约（完备区 → mask/npy + manifest，行列换算与本 §10 契约一致）。
 - 比例锁定、多剖面并排、导出图片等 UX 增强。
 
-## 16. 标注导出（地震数据标注结果）JSON 契约 v4：坐标尺度 + 2D 剖面 SEG-Y 对齐
+## 16. 标注导出（地震数据标注结果）JSON 契约 v5：坐标尺度 + 2D 剖面 SEG-Y 对齐
 
 工作台「导出标注数据」把当前剖面成组写入「地震数据标注结果」（`qiepian`）：
 `<源名>__<剖面片段>.png`（全幅剖面图）+ `.json`（FeatureCollection + metadata），
@@ -213,7 +218,7 @@ SEG-Y 来源剖面另带 `<源名>__<剖面片段>.sgy`（2D 剖面 SEG-Y，图�
 | `scale.pixelsPerCol` / `scale.pixelsPerRow` | 1 道 / 1 采样在 PNG 上占的像素跨度（按显示比例重采样时 ≠ 1，取 patch 窗用） |
 | `pathColumns` | 任意测线剖面逐道 (Inline, Xline)，来自 `X-Cols-Il`/`X-Cols-Xl` 头；il/xl 剖面的线号由 `traceAxis` 直接给出 |
 | `registration` | 图片剖面：配准记录（原图尺寸、标定点、裁切框、边缘轴值）+ 原图像素 → 线号/TWT 的仿射 |
-| `sgy` / `sgyInfo` | 配对 2D 剖面 SEG-Y 文件名；`sgyInfo` 给出格式（rev1、大端、IBM float32 码 1）、道头字节位、`traces`/`samplesPerTrace`/`sampleIntervalUs`/`t0Ms`、逐道 `traceColumns`（Inline/Xline）与道序号/采样序号换算公式（均 0-based） |
+| `sgy` / `sgyInfo` | 配对 2D 剖面 SEG-Y 文件名；`sgyInfo` 给出格式（rev1、大端、IBM float32 码 1）、道头字节位、`traces`/`samplesPerTrace`/`sampleIntervalUs`/`t0Ms`、逐道 `traceColumns`（Inline/Xline）与道序号/采样序号换算公式（均 0-based）；v5 另有 `traceOrdered` / `lineHeaderMode` |
 
 坐标约定不变（GIS 栅格：左上原点，x 向右 y 向下，像素中心在 `i+0.5`）。`metadata.pixelCoord`
 里的两步公式与 `scale.*.toValue` 严格等价（自测逐点对拍）；用真实剖面（200P_seismic il 1380）
@@ -248,7 +253,71 @@ SEG-Y rev1（大端、4 字节 IBM 浮点）：3600 B 卷头 + 每道 240 B 道�
 自测用同一份数据/参数写出 SEG-Y 后按上述公式定位道/采样并核对道头与样值；真实四个 `il` 切面的
 `sgyInfo` 与 `openSegyHeader` 读出的头、全部 641 道 Inline/Xline 和所有标注顶点的样值已逐项对拍通过。
 
+**v5（二维单测线的 JSON ↔ SEG-Y 对齐）**：二维单测线可能有真实 Inline/Crossline，也可能没有。
+为避免把内部虚拟的 `ilines=[1]` / `xlines=[1..N]` 当成真实线号，元数据显式区分两种来源：
+
+- **有真实线号的二维线**（以及三维剖面）：`metadata.traceOrdered=false`，`sgyInfo.traceOrdered=false`、
+  `lineHeaderMode='actual'`；`traceColumns` 逐道给出真实 IL/XL，导出的 SEG-Y 道头与其逐道一致。
+- **无 Inline/Crossline 道头的二维线**：`metadata.traceOrdered=true`，横轴改称 `道号`（`scale.x.unit='道'`），
+  `sgyInfo.traceOrdered=true`、`lineHeaderMode='zero'`、`traceHeaderRounding='none'`，**不输出 `traceColumns`**
+  （没有真实线号可写）；导出的 SEG-Y 189–196 字节位清零，文本卷头写明 `2D TRACE-ORDERED PROFILE`，
+  道序与源剖面物理道序一致，JSON/SEG-Y 共用 `traceIndex = (traceX - traceAxis[0]) / scale.x.perDataStep`
+  与 `sampleIndex = (twt - yAxis[0]) / scale.sampleIntervalMs` 定位。
+- 工作台的 `/section.bin` 响应带 `X-Trace-Ordered: 1|0`，导出时写入 JSON；服务端写出器读取同一
+  `CubeMeta.traceOrdered`，因此 JSON 的声明与 `.sgy` 文件实际写出必然同源。
+- 自测 `npm run test:seismic-2d-export` 真实生成四类二维源文件（无道头 / IL 固定 / XL 固定 / 同线号重复道），
+  走完整导入解析 → JSON → `buildSectionSegy` 导出流程，并按 JSON 公式逐道读取导出的 SEG-Y
+  校验道头与样值，44 项全部通过。
+
 结果列表与预览页提供 PNG / JSON / SEG-Y 分别下载；删除时同组文件一并删除（图片剖面无原始地震道，
 界面显示 SEG-Y 不可用，旧版导出重新导出后补齐）。已标注的 SEG-Y 切面 il 1380 / 1400 / 1442 / 1520
-已批量补齐 PNG + JSON(v4) + SEG-Y（各 641 道 × 901 采样，2 ms，2,467,604 B）；自测
+已批量补齐 PNG + JSON(v5) + SEG-Y（各 641 道 × 901 采样，2 ms，2,467,604 B）；自测
 `npm run test:segy-write`（写出器/IBM 浮点/道头）与 `npm run test:seismic-export`（元数据与配对）覆盖。
+
+## 17. 二维 SEG-Y 单测线导入
+
+地震数据导入支持三类来源：剖面图片、三维 SEG-Y、二维 SEG-Y（单条测线）。
+数据管理页「地震数据」页签给出格式说明，按钮选择器与后端上传路由都按同一白名单校验：
+`.sgy / .segy / .seg`、`.png / .jpg / .jpeg`。
+
+- **有 Inline/Crossline 的二维线**：一条轴固定（nIl=1 或 nXl=1）、另一轴随道变化时，
+  沿用标准 (il,xl) 探测并按真实线号存为单行/单列网格；`meta.dimension='2d'`，`traceOrdered=false`。
+- **没有 Inline/Crossline 的二维线**：道头候选全为无效线号（常见为 0），或整条线复用同一组
+  Inline/Crossline 且道数对不上网格时，不再报「无法解读 (il,xl) 网格」，而是按文件中的物理道序
+  回退为 1×N 单条剖面（`meta.dimension='2d'`、`traceOrdered=true`、虚拟 `ilines=[1]`、
+  `xlines=[1..N]`）；每一道都会被保留，同线号重复道不会互相覆盖。
+- **工作台表现**：`GET /api/seismic/info` 返回 `dimension` 与 `traceOrdered`。二维文件只显示一条
+  剖面，不显示三维切片按钮与工区平面图；Xline 固定时默认选 Xline 剖面（否则选 Inline 剖面），
+  无道头回退时 HUD/轴标题以「道号」显示横轴，避免把虚拟线号误读为真实 Inline/Xline。
+- **验证**：`npm run test:segy` 覆盖无道头回退、IL 固定、XL 固定、同线号重复道四种单测线情况；
+  二维数据仍可正常标注；导出时 JSON v5 与 2D SEG-Y 按道序/真实线号对齐（无道头时 SEG-Y 的 IL/XL 清零，
+  不伪造线号），见 §16 与 `npm run test:seismic-2d-export`。
+
+## 18. 数据标注页：三个页签批量导出
+
+「数据标注」页的三个页签均支持多选批量导出，勾选框统一放在每行最右侧的「选择」列：
+
+- 工具栏/卡片头部提供「全选当前列表」「清空选择」与「批量导出（N）」；未选择时禁用，打包中显示
+  「打包中…」并禁用选择，成功后清空选择并提示条数。刷新/切换项目/删除后自动剔除失效选择。
+- **单井数据**：勾选要导出的单井数据（按 id 选择，重名数据的复选框标签用 id 区分），
+  「批量导出」下载选中数据的 xlsx 原文件 ZIP。服务端接口 `POST /api/datasets/batch/zip`
+  `{key:'danjing', ids:[...]}`，逐条走 `getDanjingExportMetaScoped` 项目范围校验；ZIP 内用友好名
+  `<名称>.xlsx`，重名时追加 `(<id>)`。
+- **地震数据**：勾选要导出的原始地震数据（SEG-Y 或剖面图片），下载原始文件 ZIP。
+  同一接口 `{key:'dizhen', names:[...]}`，逐条 `findFileDatasetScoped('dizhen', ...)` 校验；
+  ZIP 内为该数据原始文件名。ZIP 流式写出，不在服务端整包装载大 SEG-Y。
+- **地震数据标注结果**：接口 `POST /api/seismic/exports/zip`，请求体 `{names: [结果基名]}`。
+  每个基名逐文件用 `findFileDatasetScoped('qiepian', filename, scope)` 校验：必须同时存在 PNG + JSON，
+  `<基名>.sgy` 存在才加入（图片剖面/旧导出不会伪造 SEG-Y）。ZIP 内每条结果一个独立文件夹：
+  `<基名>/<基名>.png`、`.json`，有 SEG-Y 时再带 `.sgy`。
+- 两个接口均一次最多 200 条，名称校验拒绝 `..`/斜杠/反斜杠；结果 ZIP 名
+  `seismic-annotation-results-YYYYMMDD-HHmmss.zip`，源数据 ZIP 名 `danjing-export-…` / `dizhen-export-…`。
+- ZIP 写出器为自研纯 Node 流式实现（`server/zipWrite.ts`，store 不压缩、UTF-8 文件名、ZIP32）：
+  先计算 CRC32/大小（用于 `Content-Length`），再以异步生成器流式输出本地头 + 数据 + 中央目录 + EOCD，
+  不把整包或大 SEG-Y 载入内存；总内容超过 4GB 返回 413 并提示分批选择。结果与源数据下载共用
+  `server/zipDownload.ts` 的 `sendZipDownload`。
+- 验证：`npm run test:zip-write`（28 项：CRC32 标准向量、UTF-8 名称、内存/磁盘条目、中央目录、
+  长度一致、非法路径与 ZIP32 上限）；页面端到端实际在三个页签分别导出：
+  单井 2 条 xlsx、ZIP 2 条；地震 4 个原始文件（含 SEG-Y/PNG/XML）、ZIP 4 条；
+  标注结果「1 条带 SEG-Y + 1 条图片剖面（无 SEG-Y）」、ZIP 5 个文件。解包校验每个条目 SHA-256 与源文件一致；
+  勾选框均位于最右列，空选择/未知数据/非法名称等接口校验返回 400/404/400；全选 39/5/6 条与清空选择状态正常。

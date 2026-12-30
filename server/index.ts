@@ -12,6 +12,7 @@ import {
   findFileDatasetScoped,
   addFileDataset,
   deleteFileDatasetScoped,
+  getDanjingExportMetaScoped,
   closeDb,
   db,
   deletePredictionResultDatasets,
@@ -32,8 +33,11 @@ import {
   checkProjectRole,
 } from './authz';
 import { makeUploadLimiter } from './uploadLimiter';
+import { sendZipDownload } from './zipDownload';
+import type { ZipSource } from './zipWrite';
 import { annotationRouter, sweepExpiredLocks } from './annotation';
 import { seismicRouter } from './seismic';
+import { isImageExt } from '../shared/seismicImage';
 import {
   mlInternalRouter,
   modelRouter,
@@ -72,6 +76,115 @@ const uploadLimiter = makeUploadLimiter(MAX_CONCURRENT_UPLOADS);
 // 所有 /api/datasets 需登录，且鉴权必须在任何 body 解析之前（plan §6.4.1/§6.4.4）：
 // 未认证请求在读取主体前返回 401，避免大请求体撑大进程 RSS。
 app.use('/api/datasets', requireAuth);
+
+// POST /api/datasets/batch/zip —— 数据标注页批量导出原始数据：
+// 单井按 ids（导出友好名 .xlsx），地震按 names（导出原始文件，含大 SEG-Y 时流式打包）。
+// 每个条目仍按项目成员范围校验；ZIP 内为扁平文件，单井重名时追加 (id) 防覆盖。
+const batchZipStamp = (): string => {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const d = new Date();
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+};
+const zipSafeSegment = (raw: string, fallback: string): string => {
+  const s = String(raw ?? '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  return s && s !== '.' && s !== '..' ? s : fallback;
+};
+app.post('/api/datasets/batch/zip', express.json({ limit: '64kb' }), async (req, res) => {
+  try {
+    const body = req.body as { key?: unknown; ids?: unknown; names?: unknown } | null;
+    const key = body?.key;
+    if (key !== 'danjing' && key !== 'dizhen') {
+      return send(res, 400, { error: '批量导出仅支持单井数据与地震数据' });
+    }
+    const scope = resolveProjectScope(req.user!.id);
+    const access = toDanjingAccessScope(scope);
+    const dir = path.join(DATA_DIR, key);
+    const sources: ZipSource[] = [];
+    const usedNames = new Set<string>();
+    const MAX_BATCH = 200;
+
+    if (key === 'danjing') {
+      const raw = body?.ids;
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return send(res, 400, { error: '请选择要导出的单井数据' });
+      }
+      if (raw.length > MAX_BATCH) {
+        return send(res, 400, { error: `一次最多导出 ${MAX_BATCH} 条数据，请分批选择` });
+      }
+      const ids: number[] = [];
+      for (const v of raw) {
+        if (typeof v !== 'number' || !Number.isInteger(v) || v <= 0) {
+          return send(res, 400, { error: '单井数据 ID 格式错误' });
+        }
+        if (!ids.includes(v)) ids.push(v);
+      }
+      for (const id of ids) {
+        const meta = getDanjingExportMetaScoped(id, access);
+        if (!meta) return send(res, 404, { error: '部分数据不存在或无权访问' });
+        const safeStored = path.basename(meta.storedFile);
+        if (!safeStored || safeStored !== meta.storedFile || safeStored.includes('..')) {
+          return send(res, 400, { error: '非法数据文件名' });
+        }
+        const fp = path.join(dir, safeStored);
+        if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+          return send(res, 404, { error: `数据文件不存在：${safeStored}` });
+        }
+        const friendly = zipSafeSegment(meta.name, String(id));
+        let entryName = `${friendly}.xlsx`;
+        if (usedNames.has(entryName)) entryName = `${friendly} (${id}).xlsx`;
+        usedNames.add(entryName);
+        sources.push({ name: entryName, filePath: fp });
+      }
+    } else {
+      const raw = body?.names;
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return send(res, 400, { error: '请选择要导出的地震数据' });
+      }
+      if (raw.length > MAX_BATCH) {
+        return send(res, 400, { error: `一次最多导出 ${MAX_BATCH} 条数据，请分批选择` });
+      }
+      for (const v of raw) {
+        if (typeof v !== 'string') return send(res, 400, { error: '地震数据名称格式错误' });
+        const name = v.trim();
+        if (
+          !name ||
+          name.length > 240 ||
+          name !== path.basename(name) ||
+          name.includes('..') ||
+          name.includes('/') ||
+          name.includes('\\') ||
+          name.includes('\0')
+        ) {
+          return send(res, 400, { error: '地震数据名称格式错误' });
+        }
+        if (usedNames.has(name)) continue;
+        const found = findFileDatasetScoped('dizhen', name, access);
+        if (!found) return send(res, 404, { error: '部分数据不存在或无权访问' });
+        const safe = path.basename(found);
+        if (!safe || safe !== found || safe.includes('..')) {
+          return send(res, 400, { error: '非法数据文件名' });
+        }
+        const fp = path.join(dir, safe);
+        if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) {
+          return send(res, 404, { error: `数据文件不存在：${safe}` });
+        }
+        usedNames.add(name);
+        sources.push({ name, filePath: fp });
+      }
+    }
+    if (sources.length === 0) return send(res, 400, { error: '请选择要导出的数据' });
+    const zipName = `${key}-export-${batchZipStamp()}.zip`;
+    await sendZipDownload(res, sources, { zipName, count: sources.length });
+  } catch (e) {
+    if (!res.headersSent) {
+      return send(res, 500, { error: `批量导出失败：${e instanceof Error ? e.message : String(e)}` });
+    }
+    res.destroy();
+  }
+});
 
 // SEG-Y 流式上传（地震相功能 §7）：体数据可达数 GB，express.raw 的内存缓冲不适用——
 // 按扩展名拦截流式写盘 + 字节计数；非 SEG-Y 扩展名 next() 走下方通用 raw 上传。
@@ -381,6 +494,12 @@ app.post('/api/datasets/:key', uploadLimiter, express.raw({ type: '*/*', limit: 
     if (!project) return send(res, 400, { error: '项目名称不能为空' });
     const denied = checkProjectRole(scope, project, 'maintainer');
     if (denied) return send(res, denied.status, { error: denied.error });
+    if (key === 'dizhen' && !SEGY_EXTS.has(ext) && !isImageExt(ext)) {
+      return send(res, 400, {
+        error:
+          '地震数据仅支持二维 / 三维 SEG-Y（.sgy / .segy / .seg）或剖面图片（.png / .jpg / .jpeg）',
+      });
+    }
     const outName = sanitize(filename);
     await enqueue(() => {
       const dir = path.join(DATA_DIR, key);

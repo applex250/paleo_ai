@@ -65,13 +65,15 @@ interface SectionCanvasProps {
   srcCanvas?: HTMLCanvasElement;
   /** 图片模式：无振幅数据——HUD 不读振幅、不显示色标。 */
   imageMode?: boolean;
+  /** 无 Inline/Crossline 道头的二维单测线：横轴为道序号，HUD/轴标题不写 Xline/Inline */
+  traceOrdered?: boolean;
 }
 
 export default function SectionCanvas(props: SectionCanvasProps) {
   const {
     filename, panel, sel, cols, tool, km, cmap, size, win, setWin,
     annotations, onAnnotationsChanged, prefillSf, onToolDone, onCrosshair, readOnly,
-    srcCanvas, imageMode,
+    srcCanvas, imageMode, traceOrdered,
   } = props;
   const [cursor, setCursor] = useState<{ col: number; row: number } | null>(null);
   const [draft, setDraft] = useState<Array<[number, number]>>([]);
@@ -601,6 +603,9 @@ export default function SectionCanvas(props: SectionCanvasProps) {
     if (isPath && cols) {
       const ci = Math.min(Math.max(Math.round(cursor.col - 0.5), 0), cols.length - 1);
       loc = `IL ${cols[ci][0]} / XL ${cols[ci][1]}`;
+    } else if (traceOrdered) {
+      const t = clampTrace(colToTrace(cursor.col), panel);
+      loc = `道 ${imageMode ? t.toFixed(2) : Math.round(t)}`;
     } else {
       const t = clampTrace(colToTrace(cursor.col), panel);
       // 图片剖面线号是连续量，显示两位小数；SEG-Y 按整道
@@ -642,11 +647,13 @@ export default function SectionCanvas(props: SectionCanvasProps) {
     (t) => t >= msLo && t <= msHi,
   );
 
-  const axisTitle = isPath
-    ? '任意测线 — 道序号 →'
-    : sel.kind === 'il'
-      ? `Inline ${(sel as { pos: number }).pos} — Xline →`
-      : `Xline ${(sel as { pos: number }).pos} — Inline →`;
+  const axisTitle = traceOrdered
+    ? '二维测线 — 道号 →'
+    : isPath
+      ? '任意测线 — 道序号 →'
+      : sel.kind === 'il'
+        ? `Inline ${(sel as { pos: number }).pos} — Xline →`
+        : `Xline ${(sel as { pos: number }).pos} — Inline →`;
 
   // 绘制提示条（错误红显）
   const hint = drawError

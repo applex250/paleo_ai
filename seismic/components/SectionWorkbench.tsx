@@ -57,6 +57,23 @@ const liveRowRange = (p: SeismicPanelData): [number, number] => {
   return [r0, Math.min(r1 + 1, rows)];
 };
 
+/** 二维单测线：nIl/nXl 有一轴只有一个值（含无 Inline/Crossline 时的道序回退）。 */
+const isSingleLineInfo = (info: SeismicInfo): boolean =>
+  info.dimension === '2d' ||
+  info.ilines[0] === info.ilines[1] ||
+  info.xlines[0] === info.xlines[1];
+
+/** 初始剖面：二维线若沿 inline 方向展开（Xline 固定），要选 Xline 剖面才能看到整条线。 */
+const initialSectionFor = (info: SeismicInfo): SectionSel => {
+  const ilFixed = info.ilines[0] === info.ilines[1];
+  const xlFixed = info.xlines[0] === info.xlines[1];
+  if (isSingleLineInfo(info)) {
+    if (xlFixed && !ilFixed) return { kind: 'xl', pos: info.xlines[0] };
+    if (ilFixed) return { kind: 'il', pos: info.ilines[0] };
+  }
+  return { kind: 'il', pos: Math.round((info.ilines[0] + info.ilines[1]) / 2) };
+};
+
 interface WorkbenchProps {
   filename: string;
   info: SeismicInfo;
@@ -67,10 +84,8 @@ interface WorkbenchProps {
 }
 
 export default function SectionWorkbench({ filename, info, mode = 'edit', project }: WorkbenchProps) {
-  const [section, setSection] = useState<SectionSel>({
-    kind: 'il',
-    pos: Math.round((info.ilines[0] + info.ilines[1]) / 2),
-  });
+  const singleLine = isSingleLineInfo(info);
+  const [section, setSection] = useState<SectionSel>(() => initialSectionFor(info));
   const [panel, setPanel] = useState<SeismicPanelData | null>(null);
   const [cols, setCols] = useState<Array<[number, number]> | null>(null);
   const [win, setWin] = useState<ViewWin | null>(null);
@@ -214,6 +229,8 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
         annotations,
         // 任意测线剖面：逐道 (Inline, Xline) 一并导出（道序号 → 实际线号的地图坐标溯源）
         pathColumns: parsePathColumns(rawPanel.headers),
+        // 二维无 Inline/Crossline 道头：JSON 横轴用道号，配对 SEG-Y 的 IL/XL 清零
+        traceOrdered: rawPanel.headers.get('X-Trace-Ordered') === '1',
         render: RENDER_NOTE_SEGY,
       });
       showNotice(
@@ -269,7 +286,7 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
     }
   };
 
-  if (dim3) {
+  if (dim3 && !singleLine) {
     return (
       <div className="flex-1 flex flex-col min-h-0">
         <div className="flex items-center gap-2 px-3 py-2 border-b border-stone-200 bg-white">
@@ -305,29 +322,49 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
     <div className="flex-1 flex flex-col min-h-0 bg-white">
       {/* 工具栏 */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 border-b border-stone-200 bg-white text-xs">
-        <div className="flex rounded overflow-hidden border border-stone-300">
-          <button type="button" className={segBtn(true)}>二维剖面</button>
-          <button type="button" className={segBtn(false)} onClick={() => setDim3(true)}>三维切片</button>
-        </div>
-        {section.kind !== 'path' && (
+        {singleLine ? (
+          <span
+            className="rounded border border-stone-300 bg-stone-50 px-2.5 py-1 text-stone-700"
+            title={
+              info.traceOrdered
+                ? '道头没有可用的 Inline/Crossline，横向按物理道序显示'
+                : '该文件只有一条测线，仅显示这条二维剖面'
+            }
+          >
+            二维单测线
+            {info.traceOrdered
+              ? ` · 道号 1–${info.n_traces}`
+              : section.kind !== 'path'
+                ? ` · ${section.kind === 'il' ? 'IL' : 'XL'} ${section.pos}`
+                : ''}
+          </span>
+        ) : (
           <>
             <div className="flex rounded overflow-hidden border border-stone-300">
-              <button type="button" className={segBtn(section.kind === 'il')}
-                onClick={() => setSection({ kind: 'il', pos: clampPos('il', section.pos) })}>主测线</button>
-              <button type="button" className={segBtn(section.kind === 'xl')}
-                onClick={() => setSection({ kind: 'xl', pos: clampPos('xl', section.pos) })}>联络测线</button>
+              <button type="button" className={segBtn(true)}>二维剖面</button>
+              <button type="button" className={segBtn(false)} onClick={() => setDim3(true)}>三维切片</button>
             </div>
-            <label className="flex items-center gap-1 text-stone-600">
-              {section.kind === 'il' ? 'IL' : 'XL'}
-              <input type="number" className="w-20 rounded border border-stone-300 px-1.5 py-1" value={posText}
-                onChange={(e) => setPosText(e.target.value)} onBlur={commitPos}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                }} />
-            </label>
+            {section.kind !== 'path' && (
+              <>
+                <div className="flex rounded overflow-hidden border border-stone-300">
+                  <button type="button" className={segBtn(section.kind === 'il')}
+                    onClick={() => setSection({ kind: 'il', pos: clampPos('il', section.pos) })}>主测线</button>
+                  <button type="button" className={segBtn(section.kind === 'xl')}
+                    onClick={() => setSection({ kind: 'xl', pos: clampPos('xl', section.pos) })}>联络测线</button>
+                </div>
+                <label className="flex items-center gap-1 text-stone-600">
+                  {section.kind === 'il' ? 'IL' : 'XL'}
+                  <input type="number" className="w-20 rounded border border-stone-300 px-1.5 py-1" value={posText}
+                    onChange={(e) => setPosText(e.target.value)} onBlur={commitPos}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                    }} />
+                </label>
+              </>
+            )}
           </>
         )}
-        {section.kind === 'path' && (
+        {!singleLine && section.kind === 'path' && (
           <span className="text-amber-700 bg-amber-50 rounded px-2 py-1">
             任意测线 · {section.points.length} 路径点{panel ? ` · ${panel.cols} 道` : ''}（在左侧地图重画）
           </span>
@@ -442,15 +479,17 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
 
       {/* 主区：左平面图 + 右剖面 */}
       <div className="flex flex-1 min-h-0 bg-white">
-        <div className="w-[30%] min-w-[280px] max-w-[420px] border-r border-stone-200 bg-stone-50 flex flex-col">
-          <MapPanel
-            ilines={info.ilines}
-            xlines={info.xlines}
-            section={section}
-            setSection={setSection}
-            crosshair={crosshair}
-          />
-        </div>
+        {!singleLine && (
+          <div className="w-[30%] min-w-[280px] max-w-[420px] border-r border-stone-200 bg-stone-50 flex flex-col">
+            <MapPanel
+              ilines={info.ilines}
+              xlines={info.xlines}
+              section={section}
+              setSection={setSection}
+              crosshair={crosshair}
+            />
+          </div>
+        )}
         <div className="flex-1 min-w-0 relative overflow-hidden bg-white" ref={boxRef}>
           {/* overflow-hidden：画布自适应容器并自带平移/缩放，页面滚动条只会与
               ResizeObserver 形成出现/消失振荡（窗口模式下不停抖动的根源）。 */}
@@ -475,6 +514,7 @@ export default function SectionWorkbench({ filename, info, mode = 'edit', projec
               annotations={annotations}
               onAnnotationsChanged={reloadAnnotations}
               prefillSf={mode === 'view' ? undefined : prefillSf}
+              traceOrdered={info.traceOrdered}
               onToolDone={() => {
                 setTool('view');
                 setPrefillSf(undefined);

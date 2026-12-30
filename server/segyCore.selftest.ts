@@ -75,6 +75,8 @@ interface WriteOpts {
   /** 跳过的 (ilIdx, xlIdx) 列表（构造散布体） */
   skip?: Array<[number, number]>;
   shuffle?: boolean; // 打乱道序（触发 crossline 排序/散布路径）
+  /** 不写 Inline/Crossline 道头（构造无道头二维单测线） */
+  noLineHeaders?: boolean;
 }
 
 const writeSegy = (fp: string, o: WriteOpts): void => {
@@ -105,8 +107,10 @@ const writeSegy = (fp: string, o: WriteOpts): void => {
   traces.forEach((tr, t) => {
     const off = t * stride;
     const hb = out.subarray(off, off + 240);
-    hb.writeInt32BE(tr.il, ilByte - 1);
-    hb.writeInt32BE(tr.xl, xlByte - 1);
+    if (!o.noLineHeaders) {
+      hb.writeInt32BE(tr.il, ilByte - 1);
+      hb.writeInt32BE(tr.xl, xlByte - 1);
+    }
     hb.writeInt16BE(o.ns, 114); // 115–116（binNsZero 时由道头兜底）
     hb.writeInt16BE(dtUs, 116); // 117–118
     for (let r = 0; r < o.ns; r++) {
@@ -190,6 +194,8 @@ console.log('--- 规整体构建 + CubeReader（标准字节位 189/193）---');
   assertEq(meta.nSamp, 32, 'nSamp = 32');
   assertEq(meta.dtMs, 2, 'dtMs = 2');
   assert(meta.regular && !meta.scatter, '规整体（inline 排序）');
+  assertEq(meta.dimension, '3d', '多测线规整体 → 三维');
+  assertEq(meta.traceOrdered, false, '三维体不走道序回退');
   assertEq(meta.ilByte, 189, '选中标准字节位 189/193');
   assertEq(meta.ilines[0], 1000, 'ilines 起点 1000');
   assertEq(meta.xlines[0], 500, 'xlines 起点 500');
@@ -217,6 +223,106 @@ console.log('--- 规整体构建 + CubeReader（标准字节位 189/193）---');
     miss = true;
   }
   assert(miss, '越界 inline 抛 SegyError');
+  c.close();
+}
+
+console.log('--- 二维单测线：道头无 Inline/Crossline → 按道序回退 ---');
+{
+  const cache = path.join(tmpRoot, 'cache-2d-nohdr');
+  const fp = path.join(tmpRoot, 'line2d-nohdr.sgy');
+  const nTraces = 7;
+  writeSegy(fp, {
+    nIl: 1,
+    nXl: nTraces,
+    ns: 16,
+    noLineHeaders: true,
+    value: (_il, xl, r) => (xl - 500) * 10 + r,
+  });
+  const meta = buildCube(fp, cache);
+  assertEq(meta.dimension, '2d', '无道头二维文件 → 二维');
+  assertEq(meta.traceOrdered, true, '无道头二维文件 → 道序回退标记');
+  assertEq(meta.nIl, 1, '道序回退虚拟 nIl = 1');
+  assertEq(meta.nXl, nTraces, '横向道数 = 文件道数');
+  assertEq(meta.ilines, [1], '虚拟 ilines = [1]');
+  assertEq(meta.xlines, [1, 2, 3, 4, 5, 6, 7], '横向为道序 1..N');
+  assertEq(meta.ilByte, 0, '道头无可用线号（ilByte=0）');
+  assertEq(meta.nTraces, nTraces, '保留原始道数');
+  const c = new CubeReader(cache);
+  const sec = c.inlineSection(1);
+  assertEq(sec.rows, 16, '二维剖面 rows = 采样数');
+  assertEq(sec.cols, nTraces, '二维剖面 cols = 道数');
+  let allOk = true;
+  for (let t = 0; t < nTraces; t++) {
+    for (let r = 0; r < 16; r++) {
+      if (Math.abs(sec.data[r * nTraces + t] - (t * 10 + r)) > 1e-6) allOk = false;
+    }
+  }
+  assert(allOk, '按物理道序完整保留全部样值');
+  c.close();
+}
+
+console.log('--- 二维单测线：有 Inline/Crossline（IL 固定 / XL 固定）---');
+{
+  const cache = path.join(tmpRoot, 'cache-2d-il');
+  const fp = path.join(tmpRoot, 'line2d-il.sgy');
+  const nTraces = 5;
+  writeSegy(fp, { nIl: 1, nXl: nTraces, ns: 8, value: (_il, xl, r) => xl * 10 + r });
+  const meta = buildCube(fp, cache);
+  assertEq(meta.dimension, '2d', 'IL 固定、XL 唯一 → 二维');
+  assertEq(meta.traceOrdered, false, '有可用线号时不走道序回退');
+  assertEq(meta.nIl, 1, 'IL 固定：nIl=1');
+  assertEq(meta.nXl, nTraces, 'XL 唯一：nXl=5');
+  const c = new CubeReader(cache);
+  const sec = c.inlineSection(1000);
+  assertEq(sec.cols, nTraces, 'inline(1000) 显示整条二维线');
+  assertEq(sec.data[2 * nTraces + 4], 504 * 10 + 2, '线号与样值正确');
+  c.close();
+}
+{
+  const cache = path.join(tmpRoot, 'cache-2d-xl');
+  const fp = path.join(tmpRoot, 'line2d-xl.sgy');
+  const nTraces = 5;
+  writeSegy(fp, { nIl: nTraces, nXl: 1, ns: 8, value: (il, _xl, r) => il * 10 + r });
+  const meta = buildCube(fp, cache);
+  assertEq(meta.dimension, '2d', 'XL 固定、IL 唯一 → 二维');
+  assertEq(meta.traceOrdered, false, 'XL 固定：仍用真实线号');
+  assertEq(meta.nIl, nTraces, 'IL 唯一：nIl=5');
+  assertEq(meta.nXl, 1, 'XL 固定：nXl=1');
+  const c = new CubeReader(cache);
+  const sec = c.xlineSection(500);
+  assertEq(sec.cols, nTraces, 'xline(500) 显示整条二维线');
+  assertEq(sec.data[1 * nTraces + 3], 1003 * 10 + 1, '线号与样值正确');
+  c.close();
+}
+
+console.log('--- 二维单测线：整条线复用同一 Inline/Crossline → 按道序保留 ---');
+{
+  const cache = path.join(tmpRoot, 'cache-2d-same');
+  const fp = path.join(tmpRoot, 'line2d-same.sgy');
+  const nTraces = 5;
+  const ns = 8;
+  writeSegy(fp, { nIl: 1, nXl: nTraces, ns, value: (_il, xl, r) => (xl - 500) * 10 + r });
+  // 把所有道的 IL/XL 改成同一组值（模拟只有线标识、不区分道的二维道头）
+  const buf = fs.readFileSync(fp);
+  const stride = 240 + ns * 4;
+  for (let t = 0; t < nTraces; t++) {
+    buf.writeInt32BE(1000, 3600 + t * stride + 188);
+    buf.writeInt32BE(500, 3600 + t * stride + 192);
+  }
+  fs.writeFileSync(fp, buf);
+  const meta = buildCube(fp, cache);
+  assertEq(meta.dimension, '2d', '同线号重复道 → 二维');
+  assertEq(meta.traceOrdered, true, '同线号重复道 → 道序回退，避免覆盖');
+  assertEq(meta.nXl, nTraces, '回退后保留全部道');
+  const c = new CubeReader(cache);
+  const sec = c.inlineSection(1);
+  let allOk = true;
+  for (let t = 0; t < nTraces; t++) {
+    for (let r = 0; r < ns; r++) {
+      if (Math.abs(sec.data[r * nTraces + t] - (t * 10 + r)) > 1e-6) allOk = false;
+    }
+  }
+  assert(allOk, '重复线号下仍按道序保留每一道数据');
   c.close();
 }
 

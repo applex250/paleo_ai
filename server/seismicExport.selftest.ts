@@ -152,7 +152,7 @@ console.log('--- 坐标尺度 v2（每像素/每道/每采样增量 + 双向仿�
     imageName: 'demo__il_1500.png', render: 'x',
   });
   const s = json.metadata.scale;
-  assert(SLICE_EXPORT_VERSION === 4 && json.metadata.version === 4, '导出格式版本 4（v2 坐标尺度 + v3 SEG-Y + v4 sgyInfo）');
+  assert(SLICE_EXPORT_VERSION === 5 && json.metadata.version === 5, '导出格式版本 5（v4 sgyInfo + v5 traceOrdered 二维道序对齐）');
   assert(s.x.from === 2000 && s.x.to === 2800 && s.x.pixels === 800 && s.x.dataSteps === 800, '横轴端点/像素数/道数');
   assert(s.y.from === 0 && s.y.to === 2000 && s.y.pixels === 500 && s.y.dataSteps === 500, '纵轴端点/像素数/采样数');
   assert(s.x.label === 'Xline' && s.x.unit === '线号' && s.y.label === 'TWT' && s.y.unit === 'ms', '轴名与单位');
@@ -360,6 +360,7 @@ console.log('--- JSON ↔ 2D SEG-Y 对齐（sgyInfo）---');
   const info = json.metadata.sgyInfo!;
   assert(!!info, '有 sgy 时附带 sgyInfo');
   assert(info.traces === json.metadata.dataCols && info.samplesPerTrace === json.metadata.dataRows && info.traces === 2 && info.samplesPerTrace === 3, 'sgyInfo 道数/采样数与 metadata 一致');
+  assert(json.metadata.traceOrdered === false && info.traceOrdered === false && info.lineHeaderMode === 'actual', '有真实线号的剖面：traceOrdered=false、lineHeaderMode=actual');
   assert(info.revision === 1 && info.byteOrder === 'big-endian' && info.formatCode === 1 && info.sampleFormat === '4-byte IBM float', 'SEG-Y 格式约定与写出器一致');
   assert(info.sampleIntervalUs === Math.round(json.metadata.scale.sampleIntervalMs * 1000) && info.sampleIntervalUs === 3000, `采样间隔换算 ${info.sampleIntervalUs} μs`);
   assert(info.t0Ms === Math.round(json.metadata.yAxis[0]) && info.t0Ms === 10, '延迟时间 = yAxis[0] 取整');
@@ -399,6 +400,19 @@ console.log('--- JSON ↔ 2D SEG-Y 对齐（sgyInfo）---');
   };
   checkPoint(json.features[0], 0, 0, 11);
   checkPoint(json.features[1], 1, 2, 23);
+  // 二维无 Inline/Crossline：JSON 横轴=道号，SEG-Y 道头线号清零，按 trace 顺序对齐
+  const orderedPanel = { rows: 3, cols: 2, traceAxis: [1, 2] as [number, number], yAxis: [10, 16] as [number, number] };
+  const orderedJson = buildSliceExportJson({
+    source: 'ordered.sgy', sourceFormat: 'segy', sel: { kind: 'il', pos: 1 }, panel: orderedPanel,
+    annotations: [anno({ id: 9, kind: 'point', pts: [[1, 10]], section: { kind: 'il', pos: 1 } })],
+    imageName: 'ordered__il_1.png', sgy: 'ordered__il_1.sgy', traceOrdered: true, render: 'x',
+  });
+  const oi = orderedJson.metadata.sgyInfo!;
+  assert(orderedJson.metadata.traceOrdered === true, 'traceOrdered 写入 metadata');
+  assert(orderedJson.metadata.traceAxisLabel === '道号' && orderedJson.metadata.scale.x.label === '道号' && orderedJson.metadata.scale.x.unit === '道', '无道头二维：横轴名/单位改为道号/道');
+  assert(orderedJson.metadata.scale.x.perDataStep === 1, '无道头二维：每道横轴增量为 1 道号');
+  assert(oi.traceOrdered === true && oi.lineHeaderMode === 'zero' && oi.traceColumns === undefined && oi.traceHeaderRounding === 'none', 'sgyInfo 标记道头线号清零且不输出虚拟 traceColumns');
+  assert(oi.traceIndexFormula.includes('traceOrdered') && orderedJson.metadata.pixelCoord.includes('道头 189–196'), 'traceOrdered 公式与清零说明写入 JSON');
   // path：sectionCoords x = 道序号（0-based），JSON 保留分数线号，道头取整
   const pathPanel = { rows: 2, cols: 2, traceAxis: [0, 1] as [number, number], yAxis: [0, 2] as [number, number] };
   const pathJson = buildSliceExportJson({

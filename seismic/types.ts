@@ -72,6 +72,10 @@ export interface SeismicInfo {
   scatter: boolean;
   n_traces: number;
   format: string;
+  /** 2d=二维单测线（仅一条剖面）；3d=三维体数据 */
+  dimension: '2d' | '3d';
+  /** 二维 SEG-Y 无可用 Inline/Crossline 道头：横轴为道序号（1..n_traces） */
+  traceOrdered: boolean;
 }
 
 /** 解析任务状态（GET/POST /api/seismic/cubes）。 */
@@ -87,6 +91,8 @@ export interface CubeStatus {
     dtMs?: number;
     formatName?: string;
     scatter?: boolean;
+    dimension?: '2d' | '3d';
+    traceOrdered?: boolean;
   } | null;
   error: string | null;
 }

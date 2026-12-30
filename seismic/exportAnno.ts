@@ -109,6 +109,8 @@ export interface ExportSliceInput {
   pathColumns?: ExportPathColumns;
   /** 图片剖面：配准记录，随导出写入 metadata.registration */
   registration?: ImageRegistration;
+  /** 二维单测线无可用 Inline/Crossline 道头：JSON 用道号，配对 SEG-Y 的 IL/XL 清零 */
+  traceOrdered?: boolean;
   render: string;
 }
 
@@ -149,6 +151,7 @@ export const exportSlicePair = async (input: ExportSliceInput): Promise<ExportSl
     pathColumns: input.pathColumns,
     registration: input.registration,
     sgy: sgyName,
+    traceOrdered: input.traceOrdered,
     render: input.render,
   });
   if (json.features.length === 0) return { ok: false, error: '当前剖面没有可导出的标注' };

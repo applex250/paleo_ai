@@ -2,7 +2,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   UploadCloud, Download, FileText, Activity, Waves, LayoutGrid,
-  CheckCircle2, AlertCircle, Loader2, Trash2, RefreshCw, FolderOpen,
+  CheckCircle2, AlertCircle, Info, Loader2, Trash2, RefreshCw, FolderOpen,
 } from 'lucide-react';
 import { DataType, DatasetFile, STATUS_STYLE } from '../types';
 import { apiFetch } from '../services/http';
@@ -27,6 +27,11 @@ const TO_XLSX: Record<DataType, boolean> = {
   '地震数据': false,
   '地震数据标注结果': false,
 };
+// 地震数据导入：二维/三维 SEG-Y 与剖面图片
+const SEISMIC_IMPORT_EXTS = new Set(['sgy', 'segy', 'seg', 'png', 'jpg', 'jpeg']);
+const SEISMIC_IMPORT_ACCEPT = '.sgy,.segy,.seg,.png,.jpg,.jpeg';
+const SEISMIC_IMPORT_HINT =
+  '支持导入二维 SEG-Y、三维 SEG-Y（.sgy / .segy / .seg）和剖面图片（.png / .jpg / .jpeg）';
 
 interface Msg {
   type: 'success' | 'error';
@@ -104,6 +109,7 @@ const DataManager: React.FC = () => {
     }
     const key = TYPE_KEY[activeType];
     const isDanjing = activeType === '单井数据';
+    const isSeismic = activeType === '地震数据';
     // 三类数据均须归属项目：单井走工作簿校验，地震/切片按 file_dataset 的 owner+project 授权
     const project = (pendingProject ?? '').trim();
     if (!project) {
@@ -140,7 +146,21 @@ const DataManager: React.FC = () => {
     };
     // 并发上传池：后端并发上传上限为 4（MAX_CONCURRENT_UPLOADS），前端用 3 并发
     // 留余量。旧实现逐个 await，20 个文件的导入耗时≈各文件之和；并发后≈最长 3 路。
-    const files = Array.from(list);
+    const selectedFiles = Array.from(list);
+    if (isSeismic) {
+      for (const f of selectedFiles) {
+        const ext = f.name.includes('.') ? (f.name.split('.').pop() as string).toLowerCase() : '';
+        if (!SEISMIC_IMPORT_EXTS.has(ext)) {
+          failures.push(`「${f.name}」：不是支持的文件类型`);
+        }
+      }
+    }
+    const files = isSeismic
+      ? selectedFiles.filter((f) => {
+          const ext = f.name.includes('.') ? (f.name.split('.').pop() as string).toLowerCase() : '';
+          return SEISMIC_IMPORT_EXTS.has(ext);
+        })
+      : selectedFiles;
     let next = 0;
     const runners = Array.from(
       { length: Math.min(3, files.length) },
@@ -175,7 +195,9 @@ const DataManager: React.FC = () => {
         type: 'error',
         text: isDanjing
           ? `导入失败。单井仅支持 .xls / .xlsx。${failDetail || '请检查文件后重试。'}`
-          : `导入失败。${failDetail || '请检查文件后重试。'}`,
+          : isSeismic
+            ? `导入失败。${SEISMIC_IMPORT_HINT}。${failDetail || '请检查文件后重试。'}`
+            : `导入失败。${failDetail || '请检查文件后重试。'}`,
       });
     }
   };
@@ -363,7 +385,13 @@ const DataManager: React.FC = () => {
             <input
               ref={fileInputRef}
               type="file"
-              accept={activeType === '单井数据' ? '.xls,.xlsx' : undefined}
+              accept={
+                activeType === '单井数据'
+                  ? '.xls,.xlsx'
+                  : activeType === '地震数据'
+                    ? SEISMIC_IMPORT_ACCEPT
+                    : undefined
+              }
               multiple
               onChange={handleFileChange}
               className="hidden"
@@ -374,13 +402,39 @@ const DataManager: React.FC = () => {
               title={
                 activeType === '单井数据'
                   ? '仅支持 .xls 和 .xlsx 文件'
-                  : '选择要导入的文件'
+                  : activeType === '地震数据'
+                    ? SEISMIC_IMPORT_HINT
+                    : '选择要导入的文件'
               }
             >
               数据导入
             </PrimaryButton>
           </div>
         </div>
+
+        {/* 地震数据导入说明：三种来源与格式 */}
+        {activeType === '地震数据' && (
+          <div className="px-4 py-3 border-b border-slate-100 bg-sky-50/70 flex items-start gap-2.5">
+            <Info size={16} className="text-sky-600 mt-0.5 shrink-0" />
+            <div className="text-xs leading-5 text-slate-600">
+              <p className="font-medium text-slate-700">
+                可导入的地震数据（SEG-Y：.sgy / .segy / .seg；图片：.png / .jpg / .jpeg）
+              </p>
+              <p>
+                <span className="font-medium">二维 SEG-Y：</span>
+                单条测线，道头有无 Inline/Crossline 均可；没有该道头时按道序显示。
+              </p>
+              <p>
+                <span className="font-medium">三维 SEG-Y：</span>
+                多测线数据体，自动按 Inline/Crossline 解析为三维数据。
+              </p>
+              <p>
+                <span className="font-medium">剖面图片：</span>
+                .png / .jpg / .jpeg，导入后在工作台完成二维剖面配准再标注。
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* 提示消息 */}
         {msg && (
@@ -416,6 +470,8 @@ const DataManager: React.FC = () => {
             <p className="text-xs mt-1">
               {activeType === '单井数据'
                 ? '点击右上角「数据导入」上传本地 .xls / .xlsx 文件（.xls 将转换为 .xlsx 存储，.xlsx 原样保留）'
+                : activeType === '地震数据'
+                  ? '点击右上角「数据导入」上传二维 / 三维 SEG-Y（.sgy / .segy / .seg）或剖面图片（.png / .jpg / .jpeg）'
                 : '点击右上角「数据导入」上传本地文件'}
             </p>
           </div>
@@ -441,6 +497,11 @@ const DataManager: React.FC = () => {
                 <p className="text-sm text-slate-500 mt-1.5 leading-relaxed">
                   本次导入的文件将归属同一项目。项目在「我的项目」页统一创建与管理。
                 </p>
+                {activeType === '地震数据' && (
+                  <p className="mt-2 text-xs text-sky-700 bg-sky-50 border border-sky-100 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                    {SEISMIC_IMPORT_HINT}；二维 SEG-Y 无论是否带 Inline/Crossline 道头均可导入。
+                  </p>
+                )}
               </div>
             </div>
 
